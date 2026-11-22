@@ -40,6 +40,7 @@ interface Case {
   name: string;
   /** 崩溃点：事件类型#第几次。 */
   killAt: string;
+  measurementTools?: string[];
   /** 期望走到的 §18.2 分支。 */
   expectBranch: string;
   script: unknown[];
@@ -90,6 +91,13 @@ const END = { text: "做完了。", toolCalls: [] };
 
 const CASES: Case[] = [
   {
+    name: "模型请求未声明的工具：批已计划、尚未检查注册表",
+    killAt: "ActionBatchPlanned#1",
+    expectBranch: "UNKNOWN_TOOL",
+    script: [{ toolCalls: [{ toolCallId: "unknown1", name: "unlisted_fixture", input: {} }] }, END],
+    resumeOffset: 1,
+  },
+  {
     name: "窗口 A ＋ 分支一：只读工具执行前崩溃 → 直接重跑",
     killAt: "AttemptStarted#1",
     expectBranch: "IDEMPOTENT_RETRY",
@@ -130,6 +138,7 @@ const CASES: Case[] = [
   },
   {
     name: "窗口 A ＋ 分支三：追加且拍不到前置指纹 → 停在 RECOVERY_REQUIRED",
+    measurementTools: ["append_log"],
     killAt: "AttemptStarted#1",
     expectBranch: "RECOVERY_REQUIRED",
     script: [A("c1", "log.txt", "一行"), END],
@@ -140,6 +149,7 @@ const CASES: Case[] = [
   },
   {
     name: "同一个 append_log，拍到了指纹 → 落分支二（决 6 的判别力）",
+    measurementTools: ["append_log"],
     killAt: "AttemptStarted#1",
     expectBranch: "OBSERVE_FIRST",
     script: [A("c1", "log.txt", "一行"), END],
@@ -151,7 +161,7 @@ const CASES: Case[] = [
 async function main(): Promise<void> {
   banner(
     "verify:crash —— 真 kill -9 下的崩溃窗口与恢复分支（阶段 2 批 3）",
-    "三个窗口、三条分支，在进程被真正打死之后是不是都还成立？",
+    "三个执行窗口和未知工具窗口，进程崩溃后能否按冻结声明恢复？",
   );
 
   const tmp = mkdtempSync(join(tmpdir(), "workagent-crash-"));
@@ -182,6 +192,7 @@ async function main(): Promise<void> {
         workspace: ws,
         mode: "start",
         script: c.script,
+        measurementTools: c.measurementTools,
         killAt: c.killAt,
         ...(c.disableObservation ? { disableObservation: true } : {}),
       });
@@ -203,6 +214,7 @@ async function main(): Promise<void> {
         mode: "resume",
         runId: String(runId),
         script: c.script,
+        measurementTools: c.measurementTools,
         scriptOffset: c.resumeOffset,
         ...(c.disableObservation ? { disableObservation: true } : {}),
       });
@@ -232,6 +244,7 @@ async function main(): Promise<void> {
             mode: "resume",
             runId: String(runId),
             script: c.script,
+            measurementTools: c.measurementTools,
             scriptOffset: c.resumeOffset,
             recoveryDecision: c.decision,
             ...(c.disableObservation ? { disableObservation: true } : {}),
@@ -245,13 +258,21 @@ async function main(): Promise<void> {
       const finalMsgs = messagesOf(await readEntries(dbPath, runId));
       const unpaired = findUnpairedToolUses(finalMsgs);
       fact("   最终未配对 tool_use", unpaired.length);
+      if (c.expectBranch === "UNKNOWN_TOOL") {
+        const lastFacts = readRunFacts(await readEntries(dbPath, runId));
+        const blocked = seg2.terminal === "RECOVERY_REQUIRED" && lastFacts?.recoveryItems.some(
+          (item) => item.toolCallId === "unknown1" && item.what.includes("冻结工具表未声明该工具"),
+        );
+        // 注入：缺声明时改走普通 RECOVERY_REQUIRED 分支，配对仍会完成但分支事实不符。
+        finalOk = hit && blocked === true;
+      }
       caseResults.push({ name: c.name, ok: finalOk && unpaired.length === 0 });
     }
 
     verdict(
       caseResults.every((r) => r.ok),
       caseResults.every((r) => r.ok)
-        ? "三个窗口、三条分支各自命中，且每次恢复之后配对不变量都完好"
+        ? "三个执行窗口和未知工具窗口各自命中，且每次恢复后配对完整"
         : `未通过：${caseResults.filter((r) => !r.ok).map((r) => r.name).join(" / ")}`,
     );
 
@@ -326,7 +347,7 @@ async function main(): Promise<void> {
     verdict(
       cOk,
       cOk
-        ? `三条分支都有计数，且 Facade 的 inspect() 导出的分布与直读 RUN_META 逐条一致` +
+        ? `各个恢复分支都有计数，且 Facade 的 inspect() 导出的分布与直读 RUN_META 逐条一致` +
             `（覆盖 ${Object.keys(branchTally).length} 条分支）—— Eval 现在真的拿得到这个数`
         : !exportMatches
           ? `Facade 导出与直读 RUN_META 不一致：${fmtTally(viaFacade)} vs ${fmtTally(branchTally)}`

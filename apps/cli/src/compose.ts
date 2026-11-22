@@ -24,6 +24,7 @@ import {
   freezeWorkspace,
   loadProfileFromFile,
   makeError,
+  parseProfile,
   warnIfAssumed,
   type AgentSpecId,
   type ApprovalDecider,
@@ -156,30 +157,9 @@ export function workspaceStorage(workspaceRoot: string): {
   };
 }
 
-/**
- * 默认装配的工具集（阶段 3 §2.1 的工具账）。
- *
- * ```text
- * tools/common  场景工具  list_dir stat read_file search write_file edit_file
- *                         fetch_url now run_shell            ← 9（run_shell 见下）
- *               机制工具  read_resource materialize_resource
- *                         request_handoff ask_user             ← 4
- * micro-cases   测量工具  append_log slow_write               ← 2
- * ```
- *
- * ⚠️ 【定】`run_shell` **必须列在这张表里**。它此前漏了，于是这段注释报的是
- * 默认共 15 个，固定开销约 15 × 180 ≈ 2700 token。
- * 阶段 3.5 加它的时候只改了 `tools/common/src/index.ts` 的那份清单。
- *
- * ⚠️ 【定】`run_shell` 只在 `isSandboxAvailable()` 为真时进工具面
- * （见 `commonSceneTools`），所以**非 darwin 上这个数组是 13 个**，
- * 固定开销少 180 —— 跨平台比对 token 数据时要记得这一条。
- *
- * 【定】它是全仓唯一一处「工具清单」。固定开销基线（每工具约 180 token，
- * §16.1【定·实测】）随这个数组长度线性增长 —— **这是随时可读的过拟合警报**：
- * 「一个 Case 一套工具」会直接反映在每次请求的起步价上。
- */
-export const DEFAULT_TOOLS: ToolSnapshot[] = [...commonTools, ...microCaseTools];
+/** 日常入口装入通用工具。测量夹具通过 ComposeOptions.tools 显式选择。 */
+export const DEFAULT_TOOLS = [...commonTools];
+const measurementIds = new Set(microCaseTools.map((tool) => tool.toolId));
 
 /**
  * 解析库路径。`--db` 覆盖默认值，`:memory:` 原样透传。
@@ -805,13 +785,7 @@ export interface ComposeOptions {
    * （这正是 Compact 曾经「写了但没被真跑过」的直接成因）。
    */
   contextPolicy?: typeof DEFAULT_CONTEXT_POLICY;
-  /**
-   * 装配哪些工具。默认 `[...commonTools, ...microCaseTools]`。
-   *
-   * 【定】验收脚本传子集时**不需要跨包 import** —— 从 `DEFAULT_TOOLS` 里筛
-   * 即可。让每条 verify 脚本各自拼一份工具列表，会在加工具时留下
-   * 「有的脚本装了、有的没装」的不一致，而那种不一致在绿灯下看不出来。
-   */
+  /** 日常装配通用工具；测量夹具显式传入所需快照，可与通用工具组合。 */
   tools?: ToolSnapshot[];
   /**
    * SQLite 库路径。默认 `<workspace>/.workagent/runs.db`。
@@ -931,6 +905,7 @@ export interface Composed {
    * 一个「唯一出处」在加功能时长出第二个出处，是本仓反复清理的形态。
    */
   tools: ToolSnapshot[];
+  readonly startupBudgets: Readonly<RunSpec["budgets"]>;
   /**
    * 实际配置的 baseUrl（S1）。
    *
@@ -990,6 +965,7 @@ export interface Notice {
 
 /** 可直接展示给用户的配置诊断。消息只带字段名、声明身份和修复线索。 */
 export class EndpointConfigError extends Error {}
+export class ResumeToolsetMismatchError extends Error {}
 
 function requireEndpointFields(cfg: EndpointConfig): void {
   const spec = ENDPOINT_SELECTIONS[cfg.choice];
@@ -1013,34 +989,45 @@ export interface PreparedEndpoint {
   notices: Notice[];
 }
 
+function readSelectedProfile(cfg: EndpointConfig, override?: EndpointCapabilityProfile) {
+  const profile = override ? parseProfile({ ...override }) : loadProfileFromFile(cfg.profilePath);
+  const spec = ENDPOINT_SELECTIONS[cfg.choice];
+  const modelMismatch = cfg.modelId !== profile.modelId
+    ? `${spec.label}：检查 .env 的 ${spec.modelKey}，可选模型为 ${cfg.supportedModelIds.join("、")}。`
+    : undefined;
+  return { profile, modelMismatch };
+}
+
+/** 真实连接先核对本机配置，再核对声明和凭证目的地。注入的 ModelPort 自行管理连接。 */
+function readConnectedProfile(cfg: EndpointConfig, override?: EndpointCapabilityProfile) {
+  requireEndpointFields(cfg);
+  const selected = readSelectedProfile(cfg, override);
+  const { profile, modelMismatch } = selected;
+  const spec = ENDPOINT_SELECTIONS[cfg.choice];
+  if (modelMismatch) throw new EndpointConfigError(modelMismatch);
+  if (!URL.canParse(cfg.baseUrl)) {
+    throw new EndpointConfigError(`${spec.label}：.env 的 ${spec.urlKey} 不是合法 URL。`);
+  }
+  try {
+    assertProfileMatchesEndpoint(profile, cfg.baseUrl);
+  } catch {
+    throw new EndpointConfigError(`${spec.label}：.env 的 ${spec.urlKey} 与声明 ${profile.id} 不匹配，请检查主机（预期 ${profile.expectedBaseUrlHost}）。`);
+  }
+  try {
+    assertCredentialGoesWhereIntended({ ...cfg, endpointId: profile.endpointId });
+  } catch {
+    throw new EndpointConfigError(`${spec.label}：${spec.keyKey} 的凭证类型与 ${spec.urlKey} 的目标不匹配。`);
+  }
+  return selected;
+}
+
 export function prepareEndpoint(
   cfg: EndpointConfig,
   opts: Pick<ComposeOptions, "profileOverride" | "modelPortOverride" | "computer" | "contextPolicy">,
 ): PreparedEndpoint {
-  const spec = ENDPOINT_SELECTIONS[cfg.choice];
-  if (!opts.modelPortOverride) requireEndpointFields(cfg);
-  const profile = opts.profileOverride ?? loadProfileFromFile(cfg.profilePath);
-  const modelMismatch = !opts.profileOverride && cfg.modelId !== profile.modelId
-    ? `${spec.label}：检查 .env 的 ${spec.modelKey}，可选模型为 ${cfg.supportedModelIds.join("、")}。`
-    : undefined;
-  if (!opts.modelPortOverride) {
-    if (modelMismatch) throw new EndpointConfigError(modelMismatch);
-    if (!URL.canParse(cfg.baseUrl)) {
-      throw new EndpointConfigError(`${spec.label}：.env 的 ${spec.urlKey} 不是合法 URL。`);
-    }
-    if (!opts.profileOverride) {
-      try {
-        assertProfileMatchesEndpoint(profile, cfg.baseUrl);
-      } catch {
-        throw new EndpointConfigError(`${spec.label}：.env 的 ${spec.urlKey} 与声明 ${profile.id} 不匹配，请检查主机（预期 ${profile.expectedBaseUrlHost}）。`);
-      }
-    }
-    try {
-      assertCredentialGoesWhereIntended({ ...cfg, endpointId: profile.endpointId });
-    } catch {
-      throw new EndpointConfigError(`${spec.label}：${spec.keyKey} 的凭证类型与 ${spec.urlKey} 的目标不匹配。`);
-    }
-  }
+  const { profile, modelMismatch } = opts.modelPortOverride
+    ? readSelectedProfile(cfg, opts.profileOverride)
+    : readConnectedProfile(cfg, opts.profileOverride);
   if (opts.computer && opts.computer.config.level !== "off") requireVision(profile);
   const requestedContextPolicy = opts.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
   const endpointContextLimit = profile.limits?.maxContextTokens;
@@ -1060,7 +1047,7 @@ export function prepareEndpoint(
   const notices: Notice[] = [
     // 这两条本来就是一句话，没有可折叠的第二层 —— 只填 text。
     ...warnIfAssumed(profile).map((text) => ({ text })),
-    ...(modelMismatch ? [{ text: modelMismatch }] : []),
+    ...(modelMismatch && !opts.profileOverride ? [{ text: modelMismatch }] : []),
     ...(endpointContextLimit !== undefined
       ? [{
           text:
@@ -1096,6 +1083,8 @@ export function compose(opts: ComposeOptions): Composed {
     return prepareEndpoint(readEndpointConfig(false, opts.endpoint), opts);
   })();
   const { cfg, profile, contextPolicy } = endpoint;
+  // 启动值在打开数据库前校验。展示预算与创建新 Run 共用这一份基准。
+  const startupBudgets = Object.freeze(applyBudgetOverrides(DEFAULT_BUDGETS, opts.budgetOverrides ?? {}));
   const toolNotices = [...(opts.mcp?.notices ?? [])];
 
   /**
@@ -1130,8 +1119,12 @@ export function compose(opts: ComposeOptions): Composed {
     });
     toolNotices.push(...cloudSandbox.notices);
   }
+  const localTools = opts.tools ?? DEFAULT_TOOLS;
+  const selectedMeasurements = new Set(
+    localTools.filter((tool) => measurementIds.has(tool.toolId)).map((tool) => tool.toolId),
+  );
   const tools = [
-    ...(opts.tools ?? DEFAULT_TOOLS),
+    ...localTools,
     ...(opts.mcp?.snapshots ?? []),
     ...(computer?.snapshots ?? []),
     ...(cloudSandbox?.snapshots ?? []),
@@ -1197,9 +1190,8 @@ export function compose(opts: ComposeOptions): Composed {
           ...(opts.handoff ? { handoff: opts.handoff } : {}),
           ...(opts.question ? { question: opts.question } : {}),
         }),
-        new MicroCaseToolHandler(),
-        // 外部 MCP。放最后 —— 前两个包的 `handles()` 认的是自家固定工具名，
-        // 而 MCP 的名字带 `mcp__` 前缀，三者不可能撞。
+        ...(selectedMeasurements.size > 0 ? [new MicroCaseToolHandler()] : []),
+        // 外部 MCP 工具带命名空间，由已建立的连接处理。
         ...(opts.mcp ? [opts.mcp.handler] : []),
         // computer use（ADR-0013）。`screenshot` / `computer` 两个名字不与任何包重名。
         ...(computer ? [computer.handler] : []),
@@ -1243,7 +1235,9 @@ export function compose(opts: ComposeOptions): Composed {
       opts.portOverrides?.verification ??
       new CompositeVerifier([
         new CommonVerifier({ recoveryObservationEnabled: !opts.disableRecoveryObservation }),
-        new MicroCaseVerifier({ recoveryObservationEnabled: !opts.disableRecoveryObservation }),
+        ...(selectedMeasurements.size > 0
+          ? [new MicroCaseVerifier({ recoveryObservationEnabled: !opts.disableRecoveryObservation })]
+          : []),
         // 如实 SKIPPED，不冒充核实过（见 ComputerVerifier）。
         ...(computer ? [computer.verifier] : []),
         // 云沙箱：verify 一律 SKIPPED，但 observePre 按**本次调用开没开网**
@@ -1283,19 +1277,24 @@ export function compose(opts: ComposeOptions): Composed {
     // 同上，第二维：resume 时用来判断冻结快照里的**外部工具**有没有漂移。
     // 【定】只比对，不顶替 —— §18.2 的分支判定读的永远是冻结的那份。
     currentToolSnapshots: tools,
+    assertResumeTools(frozen) {
+      const frozenIds = new Set(frozen.map((tool) => tool.toolId));
+      // 模型请求来自当前装配，执行注册表来自冻结快照；增减测量工具都可能让二者分叉。
+      const different = microCaseTools.filter(({ toolId }) =>
+        frozenIds.has(toolId) !== selectedMeasurements.has(toolId),
+      );
+      if (different.length === 0) return;
+      const changes = different.map(({ toolId, definition }) =>
+        `${definition.name}（${frozenIds.has(toolId) ? "当前缺少" : "当前新增"}）`,
+      );
+      throw new ResumeToolsetMismatchError(
+        `拒绝 resume：测量工具与冻结工具表不一致，${changes.join("、")}。请用原测量装配或原版本恢复，或新建任务。`,
+      );
+    },
     // 同上，第三维（ADR-0012）。它同时是 `ShellEffectResolver` 那个
     // 构造期档位的正确性前提：闸门保证 resolver 与冻结值必然相等。
     currentExecutionPrivilege: executionPrivilege,
   });
-
-  /**
-   * 启动档预算 —— 在 compose 这一刻算一次，非法值当场抛。
-   *
-   * 【定】算在这里而不是每次 `makeRunSpec()` 里，是为了让
-   * `--max-turns abc` 在**服务起得来之前**就失败。留到起 Run 那一刻才报，
-   * 用户会看到一个正常启动的服务，然后每次提交任务都 500。
-   */
-  const startupBudgets = applyBudgetOverrides(DEFAULT_BUDGETS, opts.budgetOverrides ?? {});
 
   const makeRunSpec = (
     task: string,
@@ -1376,6 +1375,7 @@ export function compose(opts: ComposeOptions): Composed {
     tools,
     endpointBaseUrl: cfg.baseUrl,
     makeRunSpec,
+    startupBudgets,
     notices: [...endpoint.notices, ...toolNotices],
     toolNotices,
     ...(computer ? { computer } : {}),
@@ -1408,7 +1408,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "你是 WorkAgent 的执行体。你能读文件、找内容、改文件、取网页，并产出交付物。",
   "",
   "工作边界：",
-  "- 写操作（write_file / edit_file / append_log / materialize_resource）必须落在 workspace 内，越界会被直接拒绝；",
+  "- 写操作（write_file / edit_file / materialize_resource）必须落在 workspace 内，越界会被直接拒绝；",
   "- 读操作（read_file / stat / search / list_dir）可以越出 workspace，路径可以是绝对路径；",
   "- 凭证类文件（.env*、.git/、.ssh/ 等）一律读不到，这是有意为之，不要绕道尝试；",
   "",
@@ -1419,7 +1419,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "- search 的结果自带行号与前后文，可以直接接 read_file 的 start_line 或 edit_file；",
   "- 只改文件里的一小段 → edit_file，不要用 write_file 把整个文件重写一遍；",
   "- edit_file 的 old_string 必须唯一匹配；报「不唯一」时往前后多带几行，不要反复重试同一个短串；",
-  "- 整份产出或新建文件 → write_file；往日志末尾追加一行 → append_log；",
+  "- 整份产出或新建文件 → write_file；",
   "- 结果太大被外置成 ref 时 → 用 read_resource 按 ref 分页取回，不要重新执行那个工具；",
   "- 要保留外部结果原文或原始字节时 → 优先 ResourceRef → materialize_resource，不要让模型重写大段内容；",
   "- 看到 Compact 恢复索引时 → 先用 read_resource 读取索引，再读取或物化其中的 ResourceRef；不要假定移出的内容仍在上下文；",

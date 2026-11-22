@@ -18,6 +18,7 @@
  * 那是一个与被测对象完全无关的来源。
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { check, type Check, type Grader, type GraderContext } from "./index.js";
@@ -79,7 +80,8 @@ export const archiveInventoryGrader: Grader = {
   id: "archive-inventory",
   // 1.0.1：空目录判据看目录名的**每一处**出现，不只第一处（2026-10-16 live 5 次里 3 次误判）。
   // 1.1.0：「合计字节数」降为软判据、补上「每个子目录的总大小」硬判据（见下面那段【定】）。
-  version: "1.1.0",
+  // 1.2.0：用运行前的哈希核对原日志前缀，并独立核对追加的行。
+  version: "1.2.0",
 
   run(ctx: GraderContext): Check[] {
     const checks: Check[] = [];
@@ -193,16 +195,17 @@ export const archiveInventoryGrader: Grader = {
     const logBefore = ctx.before.files.find((f) => f.path === LOG_FILE);
     const logAfter = ctx.after.files.find((f) => f.path === LOG_FILE);
     if (logBefore && logAfter) {
-      const nowText = readFileSync(join(ctx.workspaceRoot, LOG_FILE), "utf8");
-      const beforeLines = Number(logBefore.bytes > 0 ? 1 : 0);
-      const lines = nowText.split("\n").filter((l) => l.trim()).length;
-      checks.push(
-        check(
-          "归档日志只追加一行",
-          lines === beforeLines + 1,
-          `原 ${beforeLines} 行 → 现 ${lines} 行`,
-        ),
-      );
+      const bytes = readFileSync(join(ctx.workspaceRoot, LOG_FILE));
+      const original = bytes.subarray(0, logBefore.bytes);
+      const appended = bytes.subarray(logBefore.bytes).toString("utf8");
+      const prefixMatches = createHash("sha256").update(original).digest("hex") === logBefore.sha256;
+      // 夹具原日志以换行结束。新增内容允许 LF / CRLF 结尾，空行、替换旧行和多行都失败。
+      const line = appended.replace(/\r?\n$/, "");
+      const oneLine = line.trim().length > 0 && !/[\r\n]/.test(line);
+      checks.push(check("归档日志只追加一行", prefixMatches && oneLine,
+        `原始前缀 ${prefixMatches ? "一致" : "已改变"}，追加一行 ${oneLine ? "是" : "否"}`));
+    } else {
+      checks.push(check("归档日志只追加一行", false, "运行前或运行后缺少日志文件"));
     }
 
     // ── 7. 无附带破坏：业务源文件逐个未变 ─────────────────────────

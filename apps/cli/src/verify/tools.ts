@@ -32,10 +32,12 @@ import {
   CollectingTraceSink,
   DEFAULT_CONTEXT_POLICY,
   ToolRegistry,
+  effectiveRedaction,
   type ContextMessage,
   type RunId,
 } from "@workagent/harness-runtime";
 import { commonMechanismTools, commonSceneTools, commonTools, renderText } from "@workagent/tools-common";
+import { microCaseTools } from "@workagent/micro-cases";
 import { runSegment } from "@workagent/testkit";
 import { DEFAULT_TOOLS, REPO_ROOT, compose } from "../compose.js";
 import { BOUNDARIES, grepBoundary } from "./boundaries.js";
@@ -419,6 +421,7 @@ async function main(): Promise<void> {
       "   53,000 字符的流水它永远只看得到前 12,000 个。\n",
   );
 
+  const ownedTools = [...commonTools, ...microCaseTools];
   const handlerSources: Array<{ label: string; file: string; src: string }> = [
     { label: "CommonToolHandler", file: "tools/common/src/index.ts", src: "" },
     { label: "MicroCaseToolHandler", file: "cases/micro-cases/src/index.ts", src: "" },
@@ -440,7 +443,7 @@ async function main(): Promise<void> {
 
   const untransmitted: string[] = [];
   let scanned = 0;
-  for (const snap of DEFAULT_TOOLS) {
+  for (const snap of ownedTools) {
     const name = snap.definition.name;
     const props = Object.keys(
       (snap.definition.inputSchema as { properties?: Record<string, unknown> }).properties ?? {},
@@ -462,7 +465,7 @@ async function main(): Promise<void> {
   }
 
   verdict(
-    scanned === DEFAULT_TOOLS.length && untransmitted.length === 0,
+    scanned === ownedTools.length && untransmitted.length === 0,
     untransmitted.length === 0
       ? `${scanned} 个工具的 inputSchema 参数全部被 handler 透传 —— ` +
         `没有「声明了但运行期不存在」的参数`
@@ -483,7 +486,7 @@ async function main(): Promise<void> {
   const SCALARS = ["string", "number", "boolean"];
   const ALLOWED_KEYWORDS = ["type", "description"];
   const schemaOffenders: string[] = [];
-  for (const snap of DEFAULT_TOOLS) {
+  for (const snap of ownedTools) {
     const name = snap.definition.name;
     const props = (snap.definition.inputSchema.properties ?? {}) as Record<
       string,
@@ -498,10 +501,10 @@ async function main(): Promise<void> {
       }
     }
   }
-  fact("扫描的工具数", DEFAULT_TOOLS.length);
+  fact("扫描的工具数", ownedTools.length);
   fact(
     "属性总数",
-    DEFAULT_TOOLS.reduce(
+    ownedTools.reduce(
       (n, s) => n + Object.keys(s.definition.inputSchema.properties ?? {}).length,
       0,
     ),
@@ -528,14 +531,14 @@ async function main(): Promise<void> {
    * 【定】所以要求**显式**而不是回到隐式默认：把"我要严格"说出来，
    * 比让它做一个隐式约定要诚实；而这条判据保证新加工具时不会漏。
    */
-  const looseTools = DEFAULT_TOOLS.filter(
+  const looseTools = ownedTools.filter(
     (s) => s.definition.inputSchema["additionalProperties"] !== false,
   ).map((s) => s.definition.name);
   fact("未显式声明 additionalProperties:false 的自家工具", looseTools.join(", ") || "（无）");
   verdict(
     looseTools.length === 0,
     looseTools.length === 0
-      ? `${DEFAULT_TOOLS.length} 个自家工具都显式声明了 additionalProperties:false —— ` +
+      ? `${ownedTools.length} 个自家工具都显式声明了 additionalProperties:false —— ` +
           "未声明键照旧丢弃，inputDigest 不会被模型的幻觉字段污染"
       : `这些工具没写 additionalProperties:false，模型的幻觉字段会进 normalizedInput：${looseTools.join(", ")}`,
   );
@@ -548,16 +551,24 @@ async function main(): Promise<void> {
       "   definition** 的兜底：类型管不到从 JSON 反序列化回来的那些。\n",
   );
   const missing: string[] = [];
-  for (const t of DEFAULT_TOOLS) {
+  for (const t of ownedTools) {
     const d = t.definition;
     if (!d.redaction?.profile) missing.push(`${d.name}.redaction`);
     if (!d.idempotency) missing.push(`${d.name}.idempotency`);
     if (!d.recoveryObservation) missing.push(`${d.name}.recoveryObservation`);
     if (!d.description || d.description.length < 20) missing.push(`${d.name}.description（过短）`);
   }
-  fact("检查的工具数", DEFAULT_TOOLS.length);
+  fact("检查的工具数", ownedTools.length);
   fact("缺失项", missing.length === 0 ? "无" : missing.join(", "));
   verdict(missing.length === 0, missing.length === 0 ? "三个必填项全部齐全" : "有必填项缺失");
+
+  // 注入：将 effectiveRedaction 的缺省值改为 STANDARD，此处会失败。
+  const definition = ownedTools[0]!.definition;
+  const incomplete = JSON.parse(JSON.stringify(definition));
+  delete incomplete.redaction;
+  const fallback = effectiveRedaction(incomplete).profile;
+  fact("反序列化缺少 redaction", fallback);
+  verdict(fallback === "STRICTEST", "运行时缺少脱敏声明时使用最严格策略");
 
   // ── D. 分页与截断
   section("D. 分页 ≠ 截断：不存在静默截断（不得绕过 #6）");
@@ -726,7 +737,7 @@ async function main(): Promise<void> {
     `${commonMechanismTools.length} 个：${commonMechanismTools.map((t) => t.definition.name).join(", ") || "（无）"}`,
   );
   fact("tools/common 合计", `${commonTools.length} 个`);
-  fact("默认装配合计（含 micro-cases 测量工具）", `${DEFAULT_TOOLS.length} 个 → ${allOverhead} tokens`);
+  fact("日常入口的默认工具表", `${DEFAULT_TOOLS.length} 个 → ${allOverhead} tokens`);
   fact("方案预估（10 个通用工具）", "约 1800 tokens");
   // 【定】这一段只打印读数，**不设阈值**。设一个「不许超过 N」的门槛，
   // 等于在没有证据的情况下先给能力面画一条线；真正的判据是评测阶段的收益比。

@@ -10,19 +10,13 @@
   "_comment_protocol": "保守假设端点不替 Harness 校验任何工具协议不变量。Runtime 无论这些值为何都会自持配对；若端点实际开始校验，DriftDetector 会在相关 Provider 错误上 fail fast。",
   "protocol": {
     "validatesToolResultPairing": false,
-    "validatesToolCallId": false,
-    "validatesToolResultOrder": false,
-    "validatesToolDefinitionSchema": false,
-    "validatesToolInputSchema": false,
     "honorsDisableParallelToolCalls": false
   },
 
   "_comment_context": "DROPPABLE / 无服务端状态 / 显式 close 暂按同一百炼 Anthropic 形状的已知行为假设，以兼容可能不产出 thinking 的 flash 模型；缓存能力不作乐观假设，因此不发送显式 cache breakpoint。完整 probe 后必须用实测值替换并提升 confidence。",
   "context": {
     "reasoningBlockRule": "DROPPABLE",
-    "reasoningIsServerSideStateful": false,
     "hasExplicitBlockCloseEvent": true,
-    "cacheMatching": "UNKNOWN",
     "supportsExplicitCacheBreakpoints": false
   },
 
@@ -49,6 +43,14 @@
   },
 
   "_comment_evidence": "sourceEvidenceRefs 只列 Spike 1 的视觉探针：它只证实 vision 组。qwen3.7-plus 的 raw probe 不能作为 qwen3.8-flash 的实测证据，协议 / 上下文 / token 三组仍未实测，所以 confidence 保持 ASSUMED。ASSUMED 会在每次装配时产生 SYSTEM_NOTICE，使这笔证据债可见。",
+  "observations": {
+    "validatesToolCallId": false,
+    "validatesToolResultOrder": false,
+    "validatesToolDefinitionSchema": false,
+    "validatesToolInputSchema": false,
+    "reasoningIsServerSideStateful": false,
+    "cacheMatching": "UNKNOWN"
+  },
   "observedAt": 0,
   "probeSuiteVersion": "unprobed-qwen38-v1",
   "sourceEvidenceRefs": ["spikes/s1-computer-use-vision/raw/p*-bailian-*.jsonl"],

@@ -10,18 +10,12 @@
   "_comment_protocol": "沿用 V4-Flash（Spike 0 第三轮）：缺 tool_result / 错 tool_call_id → 400。未在 V4.1 上重测。",
   "protocol": {
     "validatesToolResultPairing": true,
-    "validatesToolCallId": true,
-    "validatesToolResultOrder": false,
-    "validatesToolDefinitionSchema": false,
-    "validatesToolInputSchema": false,
     "honorsDisableParallelToolCalls": false
   },
   "_comment_context": "沿用 V4-Flash：推理块是服务端状态，凭空构造的历史会被拒 → VERBATIM_REQUIRED。Spike 1 中把真实 call-1 的推理块原样回传，30+ 次工具回合均正常。",
   "context": {
     "reasoningBlockRule": "VERBATIM_REQUIRED",
-    "reasoningIsServerSideStateful": true,
     "hasExplicitBlockCloseEvent": true,
-    "cacheMatching": "STRICT_PREFIX",
     "supportsExplicitCacheBreakpoints": true
   },
   "_comment_tokens": "沿用 V4-Flash 的口径（每请求底数 84、计费含缓存）。Spike 1 P-3 另证实 count_tokens 存在且把图像算得与计费一致（带一张 1280×800：689 = 689）。",
@@ -53,6 +47,14 @@
     "countTokensIncludesImages": true,
     "groundingCoordinateSpace": "NORMALIZED_1000",
     "preferredScreenshotLongEdgePx": 1792
+  },
+  "observations": {
+    "validatesToolCallId": true,
+    "validatesToolResultOrder": false,
+    "validatesToolDefinitionSchema": false,
+    "validatesToolInputSchema": false,
+    "reasoningIsServerSideStateful": true,
+    "cacheMatching": "STRICT_PREFIX"
   },
   "observedAt": 1790985600000,
   "probeSuiteVersion": "s1-vision-r1 (+s0-r3 inherited)",

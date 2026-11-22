@@ -12,8 +12,6 @@
 
 import { resolve } from "node:path";
 import {
-  BUDGET_VALUE_FLAGS,
-  budgetFlagHelp,
   parseApprovalMode,
   parseBudgetFlags,
   parseEndpointArg,
@@ -31,110 +29,40 @@ import {
   ensureHelperBuilt,
   parseComputerFlags,
 } from "@workagent/tools-computer";
+import { assertKnownArgs, argValue } from "../../cli/src/entry-args.js";
 import { startService } from "./server.js";
 import { selectStartupWorkspace } from "./workspace-registry.js";
 
-function arg(argv: string[], name: string): string | undefined {
-  // 只在 `assertKnownArgs(argv)` 成功后调用；届时下一项已确认存在且不是另一个 flag。
-  const i = argv.indexOf(`--${name}`);
-  return i >= 0 ? argv[i + 1] : undefined;
-}
-
-/**
- * 这个入口认识的参数。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】未知参数**必须让命令失败** —— 与 CLI 那条是同一条纪律，
- * 而这里此前**没有**：`arg()` 就是一个裸 `indexOf`，认不出来的参数
- * 悄悄什么都不做。
- *
- * ADR-0012 之前它的代价还只是「`--protx 7788` 起在随机端口上」（看得见，
- * URL 就打在屏幕上）。加了 `--sandbox` 之后代价变了性质：
- * `--sandbx off` 会静默地让服务**带着沙箱**起来，而用户以为自己关掉了；
- * 或者反过来 —— 一个拼错的 `--sandbox of` 会被下面的枚举挡下，
- * 但一个拼错的**参数名**在此前会一路绿灯。
- * 这正是 M-5 那条「静默忽略用户配置比不支持更糟」，而这次被忽略的
- * 那个开关关的是边界。
- * ══════════════════════════════════════════════════════════════════════
- */
-const VALUE_FLAGS = [
-  "workspace", "port", "endpoint", "mcp-config", "cloud-sandbox-config", "approval", "sandbox",
-  "computer", "computer-apps",
-  // 【定】名字表只从 compose 来 —— 这个文件与 `apps/cli/src/main.ts` 各有一份
-  // VALUE_FLAGS（既有的重复）。手打的后果是一个入口认得、另一个报"不认识的参数"。
-  ...BUDGET_VALUE_FLAGS,
-];
-
-function assertKnownArgs(argv: string[]): void {
-  for (let i = 0; i < argv.length; i += 1) {
-    const raw = argv[i]!;
-    if (!raw.startsWith("--")) continue;
-    const name = raw.slice(2);
-    if (name === "computer-allow-browsers") {
-      /**
-       * 【定】Web 入口**不接受**这个开关（ADR-0015）。浏览器被硬拒绝的首要理由是
-       * 「Atlas 的审批卡片就在浏览器里」—— 在 Web 入口那正是字面事实：放开浏览器 = 让模型
-       * 点得到自己的「批准」按钮。CLI 入口的审批在终端，终端仍是硬拒绝。
-       */
-      throw new Error(
-        "Web 入口不接受 --computer-allow-browsers：这里的审批卡片就显示在浏览器里，放开浏览器等于让模型能点到自己的「批准」按钮。" +
-          "需要 GUI 操作浏览器请用 CLI 入口（npm run dev），见 ADR-0015。",
-      );
-    }
-    if (VALUE_FLAGS.includes(name)) {
-      /**
-       * ── 【定】带值参数**必须真的带一个值**（二次评审 P2-4）────────────────
-       *
-       * 此前是无条件 `i += 1`：参数写在末尾（或后面紧跟另一个 `--flag`）时，
-       * `get()` 拿到 undefined，于是**静默回落到默认档**。
-       *
-       *   npm run … --approval        → 悄悄跑 DEFAULT（用户以为是 auto）
-       *   npm run … --sandbox         → 悄悄**带着沙箱**跑（用户以为关掉了）
-       *
-       * 这正是 M-5 那条「一个被静默吞掉的参数与一个生效的参数不可区分」，
-       * 而这次被吞掉的那个开关关的是边界。旧参数（--endpoint / --workspace）
-       * 一直有同一个洞，一并堵上。
-       */
-      const value = argv[i + 1];
-      if (value === undefined || value.startsWith("--")) {
-        throw new Error(
-          `参数 ${raw} 需要一个值，但${value === undefined ? "它是最后一个参数" : `后面紧跟着 ${value}`}。`,
-        );
-      }
-      i += 1; // 跳过它的值，免得值本身被当成参数
-      continue;
-    }
-    throw new Error(
-      `不认识的参数 ${raw}。\n` +
-        `可用：${VALUE_FLAGS.map((f) => `--${f}`).join(" ")}\n` +
-        `  --approval confirm|default|auto   审批档位（默认 default，界面上可随时改）\n` +
-        `  --sandbox  on|off                 执行特权（默认 on，**运行中不可改**）\n` +
-        `  --computer off|view|control       本机屏幕（默认 off；ADR-0013）\n` +
-        `  --computer-apps A,B               允许截图 / 操作的应用（名字或 bundle id）\n` +
-        // 【定】由表推出，不手写 —— 与 CLI 那一处同源。
-        `${budgetFlagHelp()}\n` +
-        `  （预算轴也可以在界面「新任务」栏里逐 Run 覆盖）`,
-    );
-  }
-}
+const serviceFlags = {
+  valueFlags: ["port"],
+  // Web 审批在浏览器里，允许桌面工具点击浏览器会让模型触及自己的审批卡。
+  rejected: new Map([["computer-allow-browsers",
+    "Web 入口不接受 --computer-allow-browsers：审批卡显示在浏览器里。需要 GUI 操作浏览器请用 CLI 入口（npm run dev），见 ADR-0015。",
+  ]]),
+  help: "  --approval confirm|default|auto   审批档位（默认 default，界面上可随时改）\n" +
+    "  --sandbox  on|off                 执行特权（默认 on，运行中不可改）\n" +
+    "  --computer off|view|control       本机屏幕（默认 off；ADR-0013）\n" +
+    "  --computer-apps A,B               允许截图 / 操作的应用（名字或 bundle id）\n" +
+    "  预算轴也可以在界面「新任务」栏里逐 Run 覆盖。",
+};
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  assertKnownArgs(argv);
+  assertKnownArgs(argv, serviceFlags);
   const registryFile = resolve(REPO_ROOT, DEFAULT_STATE_DIR, "workspaces.json");
-  const requestedWorkspace = arg(argv, "workspace");
+  const requestedWorkspace = argValue(argv, "workspace");
   const workspaceRoot = selectStartupWorkspace({
     registryFile,
     fallbackPath: resolve(REPO_ROOT, ".workagent-workspace"),
     ...(requestedWorkspace ? { requestedPath: resolve(requestedWorkspace) } : {}),
   }).realPath;
   const endpoint = parseEndpointArg(argv);
-  const portArg = arg(argv, "port");
+  const portArg = argValue(argv, "port");
   // ADR-0012：两条轴，与 CLI 同一份解析函数（抄一份就会分叉）。
-  const approvalMode = parseApprovalMode(arg(argv, "approval"));
-  const executionPrivilege = parseSandboxArg(arg(argv, "sandbox"));
+  const approvalMode = parseApprovalMode(argValue(argv, "approval"));
+  const executionPrivilege = parseSandboxArg(argValue(argv, "sandbox"));
   // ADR-0013：与 CLI 同一个解析函数（白名单为空、命中硬拒绝名单都在这里就抛）。
-  const computerConfig = parseComputerFlags(arg(argv, "computer"), arg(argv, "computer-apps"));
+  const computerConfig = parseComputerFlags(argValue(argv, "computer"), argValue(argv, "computer-apps"));
 
   // 【定】没有 `--db` / `--trace-dir`：存储位置由 workspace 唯一推出
   // （`workspaceStorage()`），CLI 与界面同一条规则。目录已由上面的启动选择
@@ -154,7 +82,7 @@ async function main(): Promise<void> {
    * 形态特别难查：同一句任务昨天能开浏览器今天不能，而 Run 照常跑到底。
    */
   const mcp = await connectMcpServers({
-    configPath: arg(argv, "mcp-config") ?? defaultMcpConfigPath(),
+    configPath: argValue(argv, "mcp-config") ?? defaultMcpConfigPath(),
     workspaceRoot,
   });
 
@@ -172,7 +100,7 @@ async function main(): Promise<void> {
   let cloudSandboxConfig;
   try {
     cloudSandboxConfig = loadCloudSandboxConfig(
-      arg(argv, "cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
+      argValue(argv, "cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
     );
   } catch (err) {
     await mcp.close();

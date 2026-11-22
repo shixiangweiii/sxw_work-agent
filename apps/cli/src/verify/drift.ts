@@ -17,11 +17,12 @@
  */
 
 import { join, resolve } from "node:path";
-import type { RunEvent } from "@workagent/harness-runtime";
+import type { EndpointCapabilityProfile, RunEvent } from "@workagent/harness-runtime";
 import {
   CollectingTraceSink,
   DriftDetector,
   assertProfileMatchesEndpoint,
+  assertResumeEndpointMatches,
   loadProfileFromFile,
 } from "@workagent/harness-runtime";
 import { createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
@@ -49,6 +50,40 @@ async function main(): Promise<void> {
     "verify:drift —— 端点漂移检测与对照端点装配（阶段 2 批 4）",
     "声明与实际行为不符时，Runtime 会不会静默继续？",
   );
+
+  section("恢复指纹只比较执行行为");
+  const original = loadProfileFromFile(resolve(REPO_ROOT, "adapters/endpoint-profiles/bailian-anthropic.json"));
+  const observations = original.observations!;
+  const mismatch = (was: EndpointCapabilityProfile, now: EndpointCapabilityProfile): string | undefined => {
+    try {
+      assertResumeEndpointMatches({ model: was, profile: was }, now);
+      return undefined;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+
+  const allowed = Object.entries(observations).filter(([field, value]) => {
+    const edited = { ...observations, [field]: typeof value === "boolean" ? !value : "UNKNOWN" };
+    return !mismatch(original, { ...original, observations: edited });
+  }).map(([field]) => field);
+  const { cacheMatching, reasoningIsServerSideStateful, ...protocolObservations } = observations;
+  const formerLayout = {
+    ...original, observations: undefined,
+    protocol: { ...original.protocol, ...protocolObservations },
+    context: { ...original.context, cacheMatching, reasoningIsServerSideStateful },
+  };
+  const oldLayoutAccepted = !mismatch(formerLayout, original);
+  const usageFieldMap = Object.fromEntries(Object.entries(original.tokens.usageFieldMap).reverse());
+  const reordered = !mismatch(original, { ...original, tokens: { ...original.tokens, usageFieldMap } });
+  const billingRejected = mismatch(original, {
+    ...original, tokens: { ...original.tokens, billedInputFormula: "INPUT_ONLY" },
+  })?.includes("冻结时指纹") === true;
+  fact("逐项变化后可恢复的观测", allowed.join("、"));
+  fact("观测原布局放行 / 仅调键序放行 / 改计费拒绝", [oldLayoutAccepted, reordered, billingRejected]);
+  // 注入：将 observations 纳入 behaviorFingerprint 会阻断六个正例；整段比较 protocol 会误拒旧布局。
+  verdict(allowed.length === 6 && oldLayoutAccepted && reordered && billingRejected,
+    "恢复指纹区分探针观测、JSON 键序与计费行为");
 
   const live = process.argv.includes("--live");
 
@@ -435,7 +470,7 @@ async function main(): Promise<void> {
     fact("声明内容被改过再 resume", changedBehavior);
 
     eOk =
-      same === "放行" && changedModel.startsWith("拒绝") && changedBehavior.startsWith("拒绝");
+      same === "放行" && changedModel.includes("端点身份") && changedBehavior.includes("内容自这个 Run 启动后被改过");
     verdict(
       eOk,
       eOk

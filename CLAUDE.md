@@ -16,6 +16,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 当前状态
 
+2026-11-22 起，CLI 与 Web 日常装配 13 个通用工具，有 `sandbox-exec` 的 macOS 装配 14 个。测量夹具显式选择 `append_log` 和 `slow_write`。验收入口与当前清单见 [README](README.md)。
+
 ### ADR-0019（2026-10-16）：S5-7 任务级完成契约 —— 结算看完它已经记下的事实，模型能结构化地说「这条没做到」
 
 依据 [ADR-0019](sxw_aicoding/ADR/0019-任务级完成契约-重开通用Completion-Gate.md)（**已实施、待用户复核**；
@@ -1348,7 +1350,7 @@ npm run ui        # → http://127.0.0.1:<随机端口>/?t=<会话 Token>
 - **13 条验收脚本 115 条判据全绿**（**那是当时的数**；阶段 4 后是 14 条 / 163 条，见本文件开头），`tsc --noEmit` 干净
   （办公任务实跑 bugfix 批后 86 → 91；阶段 3.5 累计 +24：`verify:shell` 19、
   `verify:progress` +3、`verify:tools` +1、`verify:pairing` +1）
-- 新增 `tools/` 层；当前默认装配 **15 个工具**（9 场景 ＋ 4 机制 ＋ 2 测量），固定开销起步价 ≈ 2700 token
+- 新增 `tools/` 层；当时默认装配 **15 个工具**（9 场景 ＋ 4 机制 ＋ 2 测量），固定开销起步价 ≈ 2700 token
   （`fixedOverheadTokens()` = 工具数 × 180。此前各处文档写的「11 个 / 1980」是同一处算术错误：
   8＋2＋2 = 12，收口批统一更正。阶段 3.5 加 `run_shell` ＋ `ask_user` 后是 9＋3＋2 = 14）
 - `ResourceStorePort` ＋ 文本/二进制 ResourceRef ＋ `read_resource` / `materialize_resource`；
@@ -2244,7 +2246,7 @@ tools/computer/              ★ADR-0013。本机 computer use（@workagent/tool
   src/helper-driver.ts       open -n -g -a 启动助手（独立 TCC 身份）＋ 0700 目录里的 Unix socket
   helper/AtlasGUIHelper.swift  只供原语；投递前再判一次硬拒绝；LOCAL_PEERPID ＋ 看门狗
 cases/micro-cases/           只剩 append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root（compose.ts）＋ 终端入口 ＋ 18 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root（compose.ts）＋ 终端入口 ＋ 19 条验收脚本 ＋ 一次性探针
   src/composite.ts           ★阶段 3。工具包组合器。【定】必须路由 Verifier 的**三个**方法
   src/stdin-channel.ts       ★阶段 3。**单一** readline，按「谁在等」分派三种语义
   src/trace/file-sink.ts     事件流落 JSONL（header / event / footer 三种行）

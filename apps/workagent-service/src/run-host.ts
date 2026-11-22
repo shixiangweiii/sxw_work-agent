@@ -420,7 +420,7 @@ export class RunHost {
        * 那边是「这个 Run 冻结的限额与用掉多少」，这边是「下一个 Run 起步用什么」。
        * 调大 `--max-turns` 之后两者会不一样，而那正是正确的。
        */
-      budgetDefaults: readBudgetLimits(this.defaultEnvironment.makeRunSpec("(预算探针)").budgets).map(
+      budgetDefaults: readBudgetLimits(this.defaultEnvironment.startupBudgets).map(
         ({ axis, field, limit, unit }) => ({
           axis: String(axis),
           field: String(field),

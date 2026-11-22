@@ -22,6 +22,8 @@ export interface RunSegmentOptions {
   /** 脚本化模型的轮次序列，会 base64 后经 argv 传给子进程。 */
   script: unknown;
   tracePath?: string;
+  /** 各段使用同一份显式选择的测量工具。 */
+  measurementTools?: readonly string[];
   /** `"ToolAttemptStarted#2"`：第 2 个该类型事件到达时 SIGKILL。 */
   killAt?: string;
   recoveryDecision?: "CONTINUE" | "ABORT";
@@ -87,6 +89,7 @@ export function runSegment(opts: RunSegmentOptions): SegmentResult {
   ];
   if (opts.runId) args.push("--run-id", opts.runId);
   if (opts.tracePath) args.push("--trace", opts.tracePath);
+  if (opts.measurementTools?.length) args.push("--measurement-tools", opts.measurementTools.join(","));
   if (opts.killAt) args.push("--kill-at", opts.killAt);
   if (opts.recoveryDecision) args.push("--recovery-decision", opts.recoveryDecision);
   if (opts.scriptOffset !== undefined) args.push("--script-offset", String(opts.scriptOffset));

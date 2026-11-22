@@ -53,7 +53,6 @@ import {
   autoGrantVerdict,
   type AutoGrantOptions,
   BUDGET_VALUE_FLAGS,
-  budgetFlagHelp,
   compose,
   DEFAULT_STATE_DIR,
   defaultCloudSandboxConfigPath,
@@ -74,6 +73,7 @@ import {
   type AutoGrantVerdict,
   type EndpointChoice,
 } from "./compose.js";
+import { assertKnownArgs, argValue, RUN_VALUE_FLAGS } from "./entry-args.js";
 import { FileTraceSink } from "./trace/file-sink.js";
 import { finishRendering, renderEvent } from "./render.js";
 import { StdinChannel } from "./stdin-channel.js";
@@ -159,72 +159,12 @@ interface Args {
   computer: ComputerUseConfig;
 }
 
-/**
- * 认识的参数。**带值的与开关分开列**，因为拒绝未知参数要跳过被消费的那个值。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】未知参数**必须让命令失败**，不能静默忽略。
- *
- * 这条是 `--yes` 那件事的收尾：那个开关从来没有被解析过，
- * 打上去之所以「能用」纯粹因为默认档位本来就是它。一个被静默吞掉的
- * 参数与一个生效的参数，在用户那里完全不可区分 ——
- * 而这正是本仓反复记的「静默忽略用户配置比不支持更糟」（M-5 的形态）。
- * ══════════════════════════════════════════════════════════════════════
- */
-const VALUE_FLAGS = [
-  "task", "workspace", "trace", "db", "resume", "recovery-decision", "recovery-note",
-  "endpoint", "mcp-config", "cloud-sandbox-config", "approval", "sandbox", "computer", "computer-apps",
-  /**
-   * 八条预算轴（`--max-turns` …）。
-   *
-   * 【定】名字表**只从 compose 来**，不在这里手打。这个文件与
-   * `workagent-service/src/main.ts` 各有一份 `VALUE_FLAGS`（既有的重复），
-   * 手打的后果是「加了一条参数、只有一个入口认识它」—— 而两个入口都不报错：
-   * 一边正常生效，另一边告诉你"不认识的参数"。
-   */
-  ...BUDGET_VALUE_FLAGS,
-];
-const BOOL_FLAGS = ["no-trace", "list-runs", "computer-allow-browsers"];
-
-function assertKnownArgs(argv: string[]): void {
-  for (let i = 0; i < argv.length; i += 1) {
-    const raw = argv[i]!;
-    if (!raw.startsWith("--")) continue;
-    const name = raw.slice(2);
-    if (BOOL_FLAGS.includes(name)) continue;
-    if (VALUE_FLAGS.includes(name)) {
-      /**
-       * ── 【定】带值参数**必须真的带一个值**（二次评审 P2-4）────────────────
-       *
-       * 此前是无条件 `i += 1`：参数写在末尾（或后面紧跟另一个 `--flag`）时，
-       * `get()` 拿到 undefined，于是**静默回落到默认档**。
-       *
-       *   npm run … --approval        → 悄悄跑 DEFAULT（用户以为是 auto）
-       *   npm run … --sandbox         → 悄悄**带着沙箱**跑（用户以为关掉了）
-       *
-       * 这正是 M-5 那条「一个被静默吞掉的参数与一个生效的参数不可区分」，
-       * 而这次被吞掉的那个开关关的是边界。旧参数（--endpoint / --workspace）
-       * 一直有同一个洞，一并堵上。
-       */
-      const value = argv[i + 1];
-      if (value === undefined || value.startsWith("--")) {
-        throw new Error(
-          `参数 ${raw} 需要一个值，但${value === undefined ? "它是最后一个参数" : `后面紧跟着 ${value}`}。`,
-        );
-      }
-      i += 1; // 跳过它的值，免得值本身被当成参数
-      continue;
-    }
-    throw new Error(
-      `不认识的参数 ${raw}。\n` +
-        `可用：${[...BOOL_FLAGS, ...VALUE_FLAGS].map((f) => `--${f}`).join(" ")}\n` +
-        `  --approval confirm|default|auto   审批档位（默认 default）\n` +
-        `  --sandbox  on|off                 执行特权（默认 on）\n` +
-        // 【定】由表推出，不手写 —— 加一条轴时说明不会漏。
-        `${budgetFlagHelp()}\n`,
-    );
-  }
-}
+const cliFlags = {
+  valueFlags: ["task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
+  switches: ["no-trace", "list-runs", "computer-allow-browsers"],
+  help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
+    "  --sandbox  on|off                 执行特权（默认 on）",
+};
 
 function assertModeArgs(argv: string[], mode: Mode): void {
   const supplied = new Set(
@@ -235,14 +175,13 @@ function assertModeArgs(argv: string[], mode: Mode): void {
     list: [...common, "list-runs"],
     start: [
       ...common,
-      "task", "trace", "no-trace", "endpoint", "mcp-config", "cloud-sandbox-config", "approval", "sandbox",
-      "computer", "computer-apps", "computer-allow-browsers",
+      "task", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
       ...BUDGET_VALUE_FLAGS,
     ],
     resume: [
       ...common,
       "resume", "trace", "no-trace", "recovery-decision", "recovery-note",
-      "endpoint", "mcp-config", "cloud-sandbox-config", "approval", "sandbox", "computer", "computer-apps", "computer-allow-browsers",
+      "computer-allow-browsers", ...RUN_VALUE_FLAGS,
     ],
   };
   const ignored = [...supplied].filter((name) => !allowed[mode].includes(name));
@@ -261,13 +200,8 @@ function assertModeArgs(argv: string[], mode: Mode): void {
 }
 
 function parseArgs(argv: string[]): Args {
-  assertKnownArgs(argv);
-  // 安全前置由上一行保证：每个带值参数的下一项都存在且不是另一个 `--flag`。
-  // `get()` 不单独承担校验，避免两处规则分叉。
-  const get = (name: string): string | undefined => {
-    const i = argv.indexOf(`--${name}`);
-    return i >= 0 ? argv[i + 1] : undefined;
-  };
+  assertKnownArgs(argv, cliFlags);
+  const get = (name: string): string | undefined => argValue(argv, name);
 
   const workspace = resolve(get("workspace") ?? resolve(REPO_ROOT, ".workagent-workspace"));
   const resumeId = get("resume");
@@ -936,8 +870,7 @@ async function main(): Promise<void> {
      */
     const overridden = Object.keys(args.budgets);
     if (overridden.length > 0) {
-      const spec = composed.makeRunSpec("(预算探针)");
-      const line = readBudgetLimits(spec.budgets)
+      const line = readBudgetLimits(composed.startupBudgets)
         .filter((a) => overridden.includes(String(a.axis)))
         .map((a) => `${a.field} ${a.limit}（默认 ${DEFAULT_BUDGETS[a.field] ?? "未设"}）`)
         .join("，");

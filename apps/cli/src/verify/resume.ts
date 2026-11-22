@@ -42,7 +42,8 @@ import {
   type RunId,
   type TranscriptEntry,
 } from "@workagent/harness-runtime";
-import { compose } from "../compose.js";
+import { appendLogSnapshot } from "@workagent/micro-cases";
+import { compose, DEFAULT_TOOLS } from "../compose.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
 /**
@@ -516,6 +517,7 @@ async function simulateHardCrash(decision: "CONTINUE" | "ABORT" = "CONTINUE"): P
       workspaceRoot: ws.root,
       approvalDecider: async () => ({ approved: true }),
       trace,
+      tools: [...DEFAULT_TOOLS, appendLogSnapshot],
       // 恢复之后模型直接收尾。它**不应该被调用到** —— 第三条分支必须先把 Run 停住。
       modelPortOverride: new ScriptedModelPort([{ text: "我看到上次没做完，已了解情况。", toolCalls: [] }]),
     });

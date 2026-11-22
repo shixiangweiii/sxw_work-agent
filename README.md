@@ -46,6 +46,8 @@ dashscope_api_key=...
 因此会在启动信息中明确提示，并暂用本地 token 估算、不开显式缓存断点。完成同套 probe 后
 再把这些临时值升级为实测结论。
 
+声明的 `shape` 必须是 `ANTHROPIC_MESSAGES`。六项探针观测记录在 `observations` 中，随 RunSpec 保存。补充观测或调整 JSON 对象的键序后可以续跑；修改计费、推理块或图像计数等行为会触发恢复校验。
+
 ### 网页按任务选择模型
 
 在「新任务 → 本次任务模型」选择百炼或 DeepSeek。每个端点展示根 `.env` 配置的一个模型，运行 `npm run ui` 时默认选中百炼，运行 `npm run ui -- --endpoint deepseek` 时默认选中 DeepSeek。提交成功后表单恢复到服务默认项。选择器下方显示本次所选模型的声明 ID、可信度和已知限制。已创建的 Run 会保存自己的模型，服务重启后点击恢复仍使用原端点和原模型。配置改动在重启服务后生效；原配置不可用时，恢复会提示原因。
@@ -100,7 +102,7 @@ image/resource 块不会进入上下文，但会明确提示模型发生了丢�
 
 | `--approval` | 含义 |
 |---|---|
-| `default`（默认） | **自动放行** workspace 内、非 IRREVERSIBLE 的写；`append_log` 这类不可逆操作与 EXECUTE 仍逐次问 |
+| `default`（默认） | **自动放行** workspace 内、非 IRREVERSIBLE 的写；不可逆操作与 EXECUTE 仍逐次问 |
 | `confirm` | 每一个**需要审批的**操作都问（不做有限自动放行）。注意读操作与 `fetch_url` 在任何档位下都不问 —— 那是决 3 的设计，换来的是三条护栏 |
 | `auto` | 所有抵达审批器的操作自动批准，不会停下来问；Policy 的硬拒绝和沙箱边界不因此消失 |
 
@@ -247,12 +249,12 @@ RUNNING 敲一句话回车 = 插话；等审批时回车 = 应答；等接管时
 
 ---
 
-## 18 条验收脚本
+## 19 条验收脚本
 
 不写单测（D-25）。验收以**可运行脚本**交付，输出可读证据供人判断，与 Spike 0 的探针形态一致。
 
 ```bash
-npm run verify:all                 # 18 条脚本；每条打印可读证据与判据合计
+npm run verify:all                 # 19 条脚本；每条打印可读证据与判据合计
 ```
 
 | 脚本 | 挂了意味着 |
@@ -272,6 +274,7 @@ npm run verify:all                 # 18 条脚本；每条打印可读证据与�
 | `verify:ui` | ★阶段 4：Layer 2 开始推进执行语义、投影自己算数、本地通信边界破了、自动放行的正分支回退、失败的 resume 留幻影、或 RECOVERY_REQUIRED 的项看不见 |
 | `verify:mcp` | ★ADR-0011：MCP 跑进 Runtime、默认档不保守、开放 schema 被裁剪、分页/失败分流/生命周期/resume 漂移处理失效 |
 | `verify:computer` | ★ADR-0013：图像没进 `tool_result` 或无 vision 也发图、图像 token 算错、活图窗口逐张移出、坐标换算错、执行前复核 / 白名单 / 安全输入失守、失败后同批照常执行、审计落了图像字节、resume 不说「核对不了」；同批截图顶替了复核依据、审批批的应用与执行的应用不是同一个、取消之后照样投递、拖拽终点不比画面、审批只给半截文字、vision 改了照样 resume、助手重连吞掉响应；全程假驱动，不截真屏、不动鼠标 |
+| `verify:cloud` | 云沙箱的配置、出网约束、审批、执行或恢复观察失效（本地假池） |
 | `verify:model-audit` | 实际请求、SDK 解码 Provider 事件或独立错误没有落盘，或审计故障改变了 Run |
 | `verify:resource` | Resource 字节不保真、批量外置失效、二进制泄漏进模型轨道，或原样物化失去来源 |
 | `verify:scenarios` | 三个场景不再共用同一套工具（过拟合警报） |
@@ -330,19 +333,19 @@ packages/testkit/            fake-endpoint-profile、fake-clock、crash-harness�
 eval/                        graders / suite / fixtures —— 只经 Facade
 adapters/shape-anthropic-messages/   唯一允许 import Provider SDK 的地方
 adapters/endpoint-profiles/  端点行为的**数据**形态，不是代码
-tools/common/                Case 无关的通用能力面（9 场景 ＋ 4 机制工具）
+tools/common/                Case 无关的通用能力面（8–9 场景 ＋ 5 机制工具）
 tools/mcp/                   通用本地 stdio MCP 客户端；配置、生命周期、工具桥接与 handler
 tools/computer/              ★ADR-0013。本机 computer use：工具定义、坐标换算与**全部判定**（TS）
   helper/                    Atlas GUI Helper（Swift，只供原语：截图、窗口表、区域比对、投递事件）
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root ＋ 终端入口 ＋ 18 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root ＋ 终端入口 ＋ 19 条验收脚本 ＋ 一次性探针
 apps/workagent-service/      ★阶段 4。Layer 2：投影 / Runtime Host / 三条人机通道 / HTTP ＋ SSE
 apps/workagent-ui/public/    ★阶段 4。Layer 1：**没有 src/、没有构建、没有一行 import**
 ```
 
-不配置 MCP 时默认装配 **15 个工具**（9 场景 ＋ 4 机制 ＋ 2 测量），固定开销起步价 ≈ 2700 token
-（§16.1【定·实测】每工具约 180 token）。启用 MCP 后会追加服务器在启动时声明的工具，
-固定开销随工具数线性增加；工具数是随时可读的过拟合警报。
+日常 CLI 和 Web 默认装配 5 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **14** 个，其他环境合计 **13** 个。按仓内每工具约 180 token 的估算，两档分别约为 2520 和 2340 token。启用 MCP、桌面或云沙箱会追加各自的工具。
+
+`append_log` 和 `slow_write` 由测量夹具显式装配。恢复时会核对这两件工具的选择是否与 Run 冻结时一致，并列出当前新增或缺少的工具。历史详情仍可查看，续跑可使用原测量装配或原版本。
 
 ### ResourceRef 与可恢复 Context
 
@@ -415,7 +418,7 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | MCP resource link 只保留链接元数据，不主动拉取链接目标 | 出现需要递归获取的真实服务器需求时再扩协议面 |
 | MCP 登录态、cwd 与磁盘残留位于 transcript/workspace 边界之外 | 保持显式提示；需要会话身份与清理需求时再建机制 |
 | Eval Inspector 独立视图（Trace Inspector 已做） | 评测阶段有多份报告要横向比时 |
-| Session 与配置管理（无 Session 概念，`SESSION_MESSAGE` 至今零产出点） | 有真实多轮会话需求时 |
+| Session 与配置管理（尚无跨 Run 的 Session） | 有真实多轮会话需求时 |
 | Case 02 反证抽象 | 阶段 4 的另一半 |
 | computer use **真实端点 × 真实桌面**的多步任务没跑过（要花钱、要先授权助手）；验收全程是假驱动 | 授权后 live 复跑 |
 | GUI 任务里模型自己的错误是累计计数；「动作 ＋ 截图」的重复批仍会被判 `NO_PROGRESS`（ADR-0014 剩余盲区） | 需要「观察结果有没有变」这一类判据（V05 §16.2 第二形态） |

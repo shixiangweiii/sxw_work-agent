@@ -74,6 +74,8 @@ export interface HarnessRuntimeDeps {
    * 报不出「其中哪些漂移了」—— 少一半信息，但不会假装验过。
    */
   currentToolSnapshots?: ToolSnapshot[];
+  /** 装配层检查本地工具能否按冻结契约恢复，必须在事件或状态落盘前完成。 */
+  assertResumeTools?: (frozen: readonly ToolSnapshot[]) => void;
   /**
    * 当前进程装配出来的执行特权档位（ADR-0012）。
    *
@@ -97,7 +99,7 @@ export interface StartResult {
   outcome?: RunOutcome;
 }
 
-/** §18.2 三条分支 ＋ 一条「工具已不在 AgentSpec 里」的兜底。 */
+/** §18.2 三条分支 ＋ 模型报出冻结工具表未声明的名字时的恢复分支。 */
 type ResumeBranch = "IDEMPOTENT_RETRY" | "OBSERVE_FIRST" | "RECOVERY_REQUIRED" | "UNKNOWN_TOOL";
 
 export interface ResumeOptions {
@@ -325,6 +327,7 @@ export class HarnessRuntime {
     if (this.running.has(key)) {
       throw new Error(`Run ${runId} 已有一个循环在执行，拒绝并发 resume（一个 Run 只有一个循环）。`);
     }
+    this.deps.assertResumeTools?.(spec.agentSpec.toolSnapshots);
     /**
      * 【定】RECOVERY_REQUIRED 必须拿到一个显式决策才能离开。
      *
@@ -695,7 +698,7 @@ export class HarnessRuntime {
         // ── 分支三：非幂等且不可观察 → 交用户决定
         blocked = true;
         recoveryItems.push({
-          what: `${u.toolName} → ${branch === "UNKNOWN_TOOL" ? "工具已不在 AgentSpec 中" : "非幂等且不可观察"}`,
+          what: `${u.toolName} → ${branch === "UNKNOWN_TOOL" ? "冻结工具表未声明该工具" : "非幂等且不可观察"}`,
           sideEffectState: "UNKNOWN",
           toolCallId: u.toolCallId,
         });

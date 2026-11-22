@@ -15,6 +15,7 @@ import type { EndpointCapabilityProfile } from "@workagent/harness-runtime";
 import { asId } from "@workagent/harness-runtime";
 
 export interface FakeProfileOverrides {
+  observations?: Partial<NonNullable<EndpointCapabilityProfile["observations"]>>;
   protocol?: Partial<EndpointCapabilityProfile["protocol"]>;
   context?: Partial<EndpointCapabilityProfile["context"]>;
   tokens?: Partial<EndpointCapabilityProfile["tokens"]>;
@@ -31,20 +32,23 @@ export function fakeProfile(overrides: FakeProfileOverrides = {}): EndpointCapab
     modelId: overrides.modelId ?? "fake-model",
     protocol: {
       validatesToolResultPairing: false,
-      validatesToolCallId: false,
-      validatesToolResultOrder: false,
-      validatesToolDefinitionSchema: false,
-      validatesToolInputSchema: false,
       honorsDisableParallelToolCalls: false,
       ...overrides.protocol,
     },
     context: {
       reasoningBlockRule: "DROPPABLE",
-      reasoningIsServerSideStateful: false,
       hasExplicitBlockCloseEvent: true,
-      cacheMatching: "STRICT_PREFIX",
       supportsExplicitCacheBreakpoints: true,
       ...overrides.context,
+    },
+    observations: {
+      validatesToolCallId: false,
+      validatesToolResultOrder: false,
+      validatesToolDefinitionSchema: false,
+      validatesToolInputSchema: false,
+      reasoningIsServerSideStateful: false,
+      cacheMatching: "STRICT_PREFIX",
+      ...overrides.observations,
     },
     tokens: {
       hasCountTokensEndpoint: true,
@@ -90,14 +94,16 @@ export function fakeProfile(overrides: FakeProfileOverrides = {}): EndpointCapab
 export function strictFakeProfile(): EndpointCapabilityProfile {
   return fakeProfile({
     modelId: "fake-strict-model",
-    protocol: {
-      validatesToolResultPairing: true,
+    observations: {
       validatesToolCallId: true,
       validatesToolDefinitionSchema: true,
+      reasoningIsServerSideStateful: true,
+    },
+    protocol: {
+      validatesToolResultPairing: true,
     },
     context: {
       reasoningBlockRule: "PLACEHOLDER_REQUIRED",
-      reasoningIsServerSideStateful: true,
     },
   });
 }

@@ -8,7 +8,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
+  ContextCapability,
   EndpointCapabilityProfile,
+  ProtocolEnforcement,
   EndpointCapabilityProfileSnapshot,
   VisionCapability,
 } from "../../types/endpoint.js";
@@ -30,10 +32,14 @@ export function loadProfileFromFile(path: string): EndpointCapabilityProfile {
 }
 
 export function parseProfile(raw: Record<string, unknown>): EndpointCapabilityProfile {
-  const missing = (["id", "endpointId", "shape", "modelId", "protocol", "context", "tokens"] as const)
+  const missing = (["id", "endpointId", "modelId", "protocol", "context", "tokens"] as const)
     .filter((k) => raw[k] === undefined);
   if (missing.length > 0) {
     throw new Error(`端点能力声明缺少必需字段：${missing.join(", ")}`);
+  }
+
+  if (raw["shape"] !== "ANTHROPIC_MESSAGES") {
+    throw new Error("端点能力声明的 shape 必须是 ANTHROPIC_MESSAGES");
   }
 
   const tokens = raw["tokens"] as Record<string, unknown>;
@@ -229,19 +235,30 @@ export function profileMatches(
  * 新加一段声明时必须回到这里：漏掉的那一段，resume 时就是一条不被核对的行为。
  */
 function behaviorFingerprint(p: EndpointCapabilityProfile): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        protocol: p.protocol,
-        context: p.context,
-        tokens: p.tokens,
-        errors: p.errors ?? null,
-        limits: p.limits ?? null,
-        vision: p.vision ?? null,
-      }),
-    )
-    .digest("hex")
-    .slice(0, 16);
+  // 从冻结表与当前表提取同一组行为。旧快照的 protocol/context 还可能带探针观测。
+  const behavior = {
+    shape: p.shape,
+    protocol: {
+      validatesToolResultPairing: p.protocol.validatesToolResultPairing,
+      honorsDisableParallelToolCalls: p.protocol.honorsDisableParallelToolCalls,
+    } satisfies ProtocolEnforcement,
+    context: {
+      reasoningBlockRule: p.context.reasoningBlockRule,
+      hasExplicitBlockCloseEvent: p.context.hasExplicitBlockCloseEvent,
+      supportsExplicitCacheBreakpoints: p.context.supportsExplicitCacheBreakpoints,
+    } satisfies ContextCapability,
+    tokens: p.tokens,
+    errors: p.errors ?? null,
+    limits: p.limits ?? null,
+    vision: p.vision ?? null,
+  };
+  // JSON 对象的字段顺序没有语义；数组保留原序。
+  const canonical = JSON.stringify(behavior, (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  });
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
 }
 
 /**
@@ -292,8 +309,8 @@ export function assertResumeEndpointMatches(
   if (was !== now) {
     throw new Error(
       `拒绝 resume：端点能力声明 ${current.id} 的内容自这个 Run 启动后被改过。\n` +
-        `  冻结时指纹 ${was}，当前 ${now}（只比对 protocol / context / tokens / errors / limits / vision 六段，` +
-        `证据引用与观测日期不计入）。\n` +
+        `  冻结时指纹 ${was}，当前 ${now}（比对 shape 及 protocol / context / tokens / errors / limits / vision 的行为字段，` +
+        `探针观测、证据引用与观测日期不计入）。\n` +
         `恢复必须用启动时的那一份声明 —— 用今天的规则去判一条昨天的 transcript，` +
         `同一条记录会走进不同的分支。`,
     );

@@ -31,7 +31,7 @@ import {
   type GraderResult,
   type WorkspaceManifest,
 } from "../graders/index.js";
-import { ARCHIVE_TASK, materialize } from "../fixtures/archive-inventory.js";
+import { ARCHIVE_TASK, ORIGINAL_LOG_LINE, materialize } from "../fixtures/archive-inventory.js";
 
 /**
  * Trial artifact 的可复现信息（E-5）。
@@ -190,14 +190,19 @@ function scriptedTurns() {
       ],
     },
     {
+      text: "先核对日志末行",
+      toolCalls: [{ toolCallId: "r1", name: "read_file", input: { path: "2026Q2归档/归档日志.txt" } }],
+    },
+    {
       text: "追加日志",
       toolCalls: [
         {
           toolCallId: "a1",
-          name: "append_log",
+          name: "edit_file",
           input: {
             path: "2026Q2归档/归档日志.txt",
-            line: "[盘点] 覆盖 临时、会议纪要、合同、设计稿 共 4 个子目录，合计 6 个文件。",
+            old_string: ORIGINAL_LOG_LINE,
+            new_string: ORIGINAL_LOG_LINE + "\n[盘点] 覆盖 临时、会议纪要、合同、设计稿 共 4 个子目录，合计 6 个文件。",
           },
         },
       ],

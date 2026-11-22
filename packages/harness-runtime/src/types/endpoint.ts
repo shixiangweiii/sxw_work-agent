@@ -12,7 +12,7 @@
 
 import type { EndpointCapabilityProfileId, EndpointId, Timestamp } from "./ids.js";
 
-export type ApiShape = "ANTHROPIC_MESSAGES" | "OPENAI_CHAT" | "OPENAI_RESPONSES";
+export type ApiShape = "ANTHROPIC_MESSAGES";
 
 /**
  * 端点对协议不变量的校验强度。决定错误来源归类与失败时机。
@@ -23,10 +23,6 @@ export type ApiShape = "ANTHROPIC_MESSAGES" | "OPENAI_CHAT" | "OPENAI_RESPONSES"
  */
 export interface ProtocolEnforcement {
   validatesToolResultPairing: boolean;
-  validatesToolCallId: boolean;
-  validatesToolResultOrder: boolean;
-  validatesToolDefinitionSchema: boolean;
-  validatesToolInputSchema: boolean;
   honorsDisableParallelToolCalls: boolean;
 }
 
@@ -40,10 +36,18 @@ export interface ProtocolEnforcement {
  */
 export interface ContextCapability {
   reasoningBlockRule: "DROPPABLE" | "PLACEHOLDER_REQUIRED" | "VERBATIM_REQUIRED";
-  reasoningIsServerSideStateful: boolean;
   hasExplicitBlockCloseEvent: boolean;
-  cacheMatching: "STRICT_PREFIX" | "CHUNKED" | "UNPREDICTABLE" | "UNKNOWN";
   supportsExplicitCacheBreakpoints: boolean;
+}
+
+/** 探针观测随 RunSpec 归档；更新证据不改变请求或恢复条件。 */
+export interface EndpointObservations {
+  validatesToolCallId: boolean;
+  validatesToolResultOrder: boolean;
+  validatesToolDefinitionSchema: boolean;
+  validatesToolInputSchema: boolean;
+  reasoningIsServerSideStateful: boolean;
+  cacheMatching: "STRICT_PREFIX" | "CHUNKED" | "UNPREDICTABLE" | "UNKNOWN";
 }
 
 export interface TokenAccountingCapability {
@@ -193,6 +197,7 @@ export interface EndpointCapabilityProfile {
   /** 视觉能力（ADR-0013）。不声明 = 看不见图；computer use 在这样的端点上拒绝启用。 */
   vision?: VisionCapability;
 
+  observations?: EndpointObservations;
   observedAt: Timestamp;
   probeSuiteVersion: string;
   sourceEvidenceRefs: string[];
@@ -202,28 +207,3 @@ export interface EndpointCapabilityProfile {
 
 /** Run 启动时冻结进 RunSpec 的快照。Replay 使用冻结版本，不使用当前配置。 */
 export type EndpointCapabilityProfileSnapshot = Readonly<EndpointCapabilityProfile>;
-
-/**
- * 端点定义。凭证只存引用，且只能发往它自己的 baseUrl（V05 §22.3）。
- * 这条在 Spike 0 期间被实际违反过一次 —— 环境变量优先级导致第三方 Key 发往官方端点。
- */
-export interface Endpoint {
-  id: EndpointId;
-  name: string;
-  shape: ApiShape;
-  baseUrl: string;
-  /** 只存引用。明文仅在 Adapter 执行阶段短暂解析。 */
-  credentialRef: string;
-  dataBoundary: EndpointDataBoundary;
-  status: "ACTIVE" | "DEGRADED" | "DISABLED";
-}
-
-/**
- * 每一次 ModelInvocation 本身就是一次数据外发（V05 §22.7）。
- * 模型调用不是纯计算 —— 网页正文、本地文件内容不是凭证，不会被脱敏，会完整发给第三方。
- */
-export interface EndpointDataBoundary {
-  region?: string;
-  usedForTraining: "NO" | "YES" | "UNKNOWN";
-  retentionPolicy?: string;
-}

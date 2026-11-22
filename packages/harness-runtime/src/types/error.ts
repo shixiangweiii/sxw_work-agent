@@ -20,11 +20,8 @@ export type ErrorSource =
   | "TOOL_INPUT"
   | "TOOL_HANDLER"
   | "POLICY"
-  | "CAPABILITY"
-  | "RESOURCE"
   | "VERIFICATION"
   | "CONTEXT"
-  | "STORAGE"
   | "RUNTIME"
   | "USER"
   | "UNKNOWN";

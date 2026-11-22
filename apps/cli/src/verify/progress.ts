@@ -50,6 +50,7 @@ import {
 import { SqliteRunStore, openDb } from "@workagent/store-sqlite";
 import { SystemClock, runSegment } from "@workagent/testkit";
 import type { HandoffChannel, QuestionChannel } from "@workagent/tools-common";
+import { slowWriteSnapshot } from "@workagent/micro-cases";
 import { compose } from "../compose.js";
 import { StdinChannel } from "../stdin-channel.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
@@ -100,6 +101,7 @@ async function sectionProgress(): Promise<void> {
   try {
     const trace = new CollectingTraceSink();
     const composed = compose({
+      tools: [slowWriteSnapshot],
       dbPath: ":memory:",
       workspaceRoot: ws.root,
       approvalDecider: async () => ({ approved: true }),

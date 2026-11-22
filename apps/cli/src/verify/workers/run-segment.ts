@@ -33,8 +33,8 @@ import type {
 } from "@workagent/harness-runtime";
 import { NullTraceSink, asId } from "@workagent/harness-runtime";
 import { CommonVerifier, type HandoffChannel } from "@workagent/tools-common";
-import { MicroCaseVerifier } from "@workagent/micro-cases";
-import { compose } from "../../compose.js";
+import { MicroCaseVerifier, microCaseTools } from "@workagent/micro-cases";
+import { compose, DEFAULT_TOOLS } from "../../compose.js";
 import { ScriptedModelPort, estimateFromBody, type ScriptedTurn } from "../harness.js";
 import { FileTraceSink } from "../../trace/file-sink.js";
 
@@ -147,7 +147,14 @@ async function main(): Promise<void> {
       )
     : undefined;
 
+  const extraNames = arg("measurement-tools")?.split(",") ?? [];
+  const extraTools = extraNames.map((name) => {
+    const tool = microCaseTools.find((t) => t.definition.name === name);
+    if (!tool) throw new Error("未知测量工具：" + name);
+    return tool;
+  });
   const composed = compose({
+    tools: [...DEFAULT_TOOLS, ...extraTools],
     workspaceRoot: workspace,
     approvalDecider: async () => ({ approved: true }),
     trace: sink ?? new NullTraceSink(),

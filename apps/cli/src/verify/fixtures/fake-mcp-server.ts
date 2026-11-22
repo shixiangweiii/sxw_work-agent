@@ -78,6 +78,7 @@ const PAGES: Array<Array<Record<string, unknown>>> = [
             description: "嵌套配置",
           },
           mode: { type: "string", enum: ["fast", "slow"], description: "带 enum 的字段" },
+          empty: { type: "null" },
           anything: { description: "**没有 type** —— 真实服务器里 oneOf/$ref 会留下这种" },
         },
       },

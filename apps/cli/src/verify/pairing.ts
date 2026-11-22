@@ -51,6 +51,8 @@ import {
 } from "@workagent/harness-runtime";
 import { approveExcept } from "@workagent/testkit";
 import type { ApprovalDecider, ToolSnapshot } from "@workagent/harness-runtime";
+import { slowWriteSnapshot } from "@workagent/micro-cases";
+import { writeFileSnapshot } from "@workagent/tools-common";
 import { compose, DEFAULT_TOOLS, type ComposeOptions } from "../compose.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
@@ -101,6 +103,7 @@ interface Scenario {
   path: string;
   build(): ScriptedModelPort;
   approvals?: number[];
+  tools?: ToolSnapshot[];
   /** R-4 的注入点：让某个 Port 抛异常，看不变量 8 还守不守得住。 */
   portOverrides?: ComposeOptions["portOverrides"];
   /** 审批器本身抛异常（ApprovalDecider 不是 Port，但同属 R-4 的四个调用点）。 */
@@ -149,6 +152,7 @@ const scenarios: Scenario[] = [
         },
         { text: "收尾", toolCalls: [] },
       ]),
+    tools: [...DEFAULT_TOOLS, slowWriteSnapshot],
     cancelAfterMs: 250,
     expectTerminal: "ABORTED_TOOLS",
     expectOutcome: "CANCELLED",
@@ -319,6 +323,7 @@ async function main(): Promise<void> {
             ? approveExcept(sc.approvals)
             : async () => ({ approved: true }),
         trace,
+        tools: sc.tools,
         modelPortOverride: sc.build(),
         portOverrides: sc.portOverrides,
       });
@@ -683,9 +688,7 @@ async function sectionCancelledCause(): Promise<void> {
         },
         { text: "收尾", toolCalls: [] },
       ]),
-      tools: DEFAULT_TOOLS.filter((t: ToolSnapshot) =>
-        ["slow_write", "write_file"].includes(t.definition.name),
-      ),
+      tools: [slowWriteSnapshot, writeFileSnapshot],
     });
 
     const gen = composed.runtime.start(composed.makeRunSpec("取消归责夹具"));

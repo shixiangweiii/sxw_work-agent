@@ -28,6 +28,7 @@ import { DEFAULT_BUDGETS, applyBudgetOverrides } from "@workagent/harness-runtim
 import { join } from "node:path";
 import {
   parseApprovalMode,
+  ResumeToolsetMismatchError,
   workspaceStorage,
   type ApprovalMode,
   type EndpointChoice,
@@ -130,7 +131,7 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
         return;
       }
       // 【定】错误原文交给界面，不翻译成某个状态码之外的语义（决 6）。
-      sendJson(res, 500, { error: (err as Error).message });
+      sendJson(res, err instanceof ResumeToolsetMismatchError ? 409 : 500, { error: (err as Error).message });
     });
   });
 

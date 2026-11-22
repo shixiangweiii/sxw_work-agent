@@ -42,7 +42,12 @@ import {
   type ToolSnapshot,
   type TranscriptEntry,
 } from "@workagent/harness-runtime";
-import { compose, DEFAULT_TOOLS, REPO_ROOT, loadEnv, type Composed } from "../compose.js";
+import { RandomIdGenerator } from "@workagent/testkit";
+import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
+import { commonTools } from "@workagent/tools-common";
+import type { UiServiceInfo } from "../../../workagent-service/src/api-types.js";
+import { appendLogSnapshot, microCaseTools } from "@workagent/micro-cases";
+import { compose, DEFAULT_TOOLS, REPO_ROOT, loadEnv, workspaceStorage, type Composed } from "../compose.js";
 import {
   projectTimeline,
   projectTurns,
@@ -61,7 +66,7 @@ const TOKEN = "verify-ui-fixed-token-0123456789abcdef";
 
 /** 只装 D 段真正要用的工具。少一个工具就少 180 token，也少一堆无关噪声。 */
 function toolsFor(names: string[]): ToolSnapshot[] {
-  return DEFAULT_TOOLS.filter((t) => names.includes(t.definition.name));
+  return [...DEFAULT_TOOLS, ...microCaseTools].filter((t) => names.includes(t.definition.name));
 }
 
 /** 只给 Trace 隔离验收：同时产生请求事实、Provider metadata/event 与规范化结果。 */
@@ -422,8 +427,85 @@ async function verifyModelSelection(): Promise<void> {
     // 注入：跳过 prepareEndpoint 的必填字段校验，凭证类型错误将掩盖缺失字段。
     verdict(configError.includes("根 .env 缺少 dashscope_api_key"), "默认端点配置错误指明缺少的 .env 字段");
 
-    const first = await submit({});
+    const invalid = { unsupportedShape: "bailian" } as const;
+    const alternateOnly = loopbackModelCatalog(root, "deepseek", urls, invalid);
+    const brokenOption = alternateOnly.options.find((option) => option.endpoint === "bailian");
+    let failedDefault = false;
+    try {
+      loopbackModelCatalog(root, "bailian", urls, invalid);
+    } catch (error) {
+      failedDefault = String((error as Error).cause).includes("shape");
+    }
+    fact("错误 shape 作默认 / 作备用", [failedDefault, brokenOption?.available]);
+    // 注入：放行未支持的 shape，则默认端点能启动且备用项仍可选。
+    verdict(failedDefault && brokenOption?.available === false && !!brokenOption.reason &&
+      alternateOnly.options.some((option) => option.endpoint === "deepseek" && option.available),
+      "不支持的文件 shape 阻止默认端点启动，备用端点只禁用对应选项");
+
+    // 在这个串行夹具里计数，保留原生成器；finally 还原可避免影响后续服务。
+    const nextId = RandomIdGenerator.prototype.next;
+    let specIds = 0;
+    let stateInfo: UiServiceInfo;
+    let first: Awaited<ReturnType<typeof submit>>;
+    try {
+      RandomIdGenerator.prototype.next = function (prefix) {
+        if (prefix === "rs") specIds++;
+        return nextId.call(this, prefix);
+      };
+      const state1 = await call(service, "/api/state");
+      const state2 = await call(service, "/api/state");
+      stateInfo = state2.body["service"] as UiServiceInfo;
+      const queryIds = specIds;
+      first = await submit({});
+      fact("两次查询 / 随后创建分配的 RunSpec ID", [queryIds, specIds - queryIds]);
+      // 注入：info() 改回从 makeRunSpec().budgets 读默认预算，前两次查询会分配两个 ID。
+      verdict(state1.status === 200 && state2.status === 200 && queryIds === 0 && specIds === 1,
+        "状态查询生成零个 RunSpec，创建任务只生成一个");
+    } finally {
+      RandomIdGenerator.prototype.next = nextId;
+    }
     const d = await settled(String(first.body["runId"]));
+    const db = openDb({ path: workspaceStorage(workspaceRoot).dbPath });
+    const legacyId = asId<RunId>("run_old_measurement_fixture");
+    try {
+      const runs = new SqliteRunStore(db);
+      const spec = await runs.getRunSpec(asId<RunId>(String(first.body.runId)));
+      if (!spec) throw new Error("首次提交未冻结 RunSpec");
+      const wire = alternate.messageBodies[0] as { tools: Array<{ name: string }>; system: unknown };
+      const names = [
+        stateInfo.toolNames,
+        spec.agentSpec.toolSnapshots.map((tool) => tool.definition.name),
+        wire.tools.map((tool) => tool.name),
+      ];
+      const expected = commonTools.map((tool) => tool.definition.name);
+      const advertised = names.every((list) => JSON.stringify(list) === JSON.stringify(expected));
+      const prompt = JSON.stringify(wire.system);
+      const noMeasurement = microCaseTools.every((tool) =>
+        !expected.includes(tool.definition.name) && !prompt.includes(tool.definition.name) &&
+        !spec.agentSpec.systemPrompt.includes(tool.definition.name));
+      fact("界面 / SQLite / Provider 工具数", names.map((list) => list.length));
+      // 注入：把 microCaseTools 加回 DEFAULT_TOOLS，三处会一起多出测量工具。
+      verdict(advertised && noMeasurement, "日常工具表和系统提示在界面、冻结声明及实际请求上排除了测量工具");
+
+      await runs.createRun({
+        runId: legacyId, status: "CANCELLED", now: Date.now(),
+        spec: { ...spec, id: asId("rs_old_measurement_fixture"), agentSpec: {
+          ...spec.agentSpec, toolSnapshots: [...spec.agentSpec.toolSnapshots, ...microCaseTools],
+        } },
+      });
+      const callsBefore = alternate.messageBodies.length;
+      const refused = await post("/api/runs/" + legacyId + "/resume", {});
+      const old = await service.host.detail(legacyId);
+      const entries = await new SqliteTranscriptStore(db).readAll(legacyId);
+      fact("旧任务恢复 / 历史状态 / 新写条目", [refused.status, old?.status, entries.length]);
+      // 注入：去掉 Facade 的装配检查，恢复会写入事件并调用模型。
+      verdict(refused.status === 409 && microCaseTools.every((tool) => refused.raw.includes(tool.definition.name)) &&
+        old?.status === "CANCELLED" && entries.length === 0 && alternate.messageBodies.length === callsBefore,
+        "缺少冻结测量工具的旧任务可查，恢复在写入和模型调用前被拒绝");
+    } finally {
+      db.close();
+    }
+    // 紧接着提交并完成下一个任务，同时验证拒绝路径释放了前台槽。
     const second = await submit({ modelSelection: selection, approvalMode: "CONFIRM" });
     const id = String(second.body["runId"]);
     const approval = await nextPending(service, "APPROVAL");
@@ -459,6 +541,21 @@ async function verifyModelSelection(): Promise<void> {
     // 注入：resume 跳过行为指纹比对。
     verdict(drifted.status >= 400 && drifted.raw.includes("冻结时指纹") && afterDrift.status === 200,
       "Web 拒绝用新声明恢复，随后可提交新任务");
+
+    await service.close();
+    service = await startService({
+      workspaceRoot, endpoint: "deepseek", token: TOKEN,
+      modelCatalog: loopbackModelCatalog(root, "deepseek", urls),
+      composeOverrides: { tools: [...DEFAULT_TOOLS, appendLogSnapshot] },
+    });
+    const beforeExtra = primary.messageBodies.length;
+    const extra = await post(`/api/runs/${id}/resume`, {});
+    const afterExtra = await service.host.detail(id);
+    fact("恢复环境新增 append_log", `HTTP ${extra.status} · ${extra.body.error ?? afterExtra?.status}`);
+    // 注入：只检查当前缺少的测量工具，就会把新增的 append_log 发给模型。
+    verdict(extra.status === 409 && extra.raw.includes("append_log") && afterExtra?.status === "CANCELLED" &&
+      primary.messageBodies.length === beforeExtra && headers(id).length === 1,
+      "恢复环境新增测量工具时，在创建续段和调用模型之前拒绝；原 Run 仍可按原装配恢复");
 
     await service.close();
     service = await boot("deepseek");

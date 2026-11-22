@@ -21,6 +21,7 @@ import {
   loadProfileFromFile,
   parseProfile,
   type ContextItem,
+  type EndpointCapabilityProfile,
 } from "@workagent/harness-runtime";
 import {
   createAnthropicProtocol,
@@ -34,6 +35,7 @@ import {
   compose,
   REPO_ROOT,
   readEndpointConfig,
+  prepareEndpoint,
 } from "../compose.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
@@ -111,6 +113,55 @@ async function main(): Promise<void> {
       qwen37.modelId === qwen37Config.modelId,
     "配置 qwen3.8-flash 会选中独立的 ASSUMED profile；不会覆盖或冒充 qwen3.7-plus 的 PROBED 声明",
   );
+
+  section("A3. 文件声明与注入声明使用同一形状约束");
+  const refused: string[] = [];
+  for (const shape of [undefined, "OPENAI_CHAT"]) {
+    const raw = { ...real, shape };
+    const checks = {
+      文件: () => parseProfile(raw),
+      注入: () => prepareEndpoint(qwen37Config, {
+        modelPortOverride: new ScriptedModelPort([]),
+        profileOverride: raw as unknown as EndpointCapabilityProfile,
+      }),
+    };
+    for (const [entry, load] of Object.entries(checks)) {
+      try {
+        load();
+      } catch (error) {
+        if (String(error).includes("shape")) refused.push(entry + "/" + String(shape));
+      }
+    }
+  }
+  fact("拒绝的入口/shape", refused.join("、"));
+  // 注入：删除 parseProfile 的 shape 检查，两条入口都会接受错误声明。
+  verdict(refused.length === 4, "缺失及未支持的 shape 在文件和显式注入入口都被拒绝");
+
+  const connected = {
+    ...qwen37Config, modelId: qwen37.modelId, apiKey: "local-fixture",
+    baseUrl: "https://fixture.maas.aliyuncs.com/anthropic",
+  };
+  const invalidConfigs = [
+    { cfg: { ...connected, modelId: "other-model" }, expected: "dashscope_model" },
+    { cfg: { ...connected, baseUrl: "https://other.invalid" }, expected: "不匹配，请检查主机" },
+  ];
+  let rejectedConfigs = 0;
+  for (const { cfg, expected } of invalidConfigs) {
+    try {
+      prepareEndpoint(cfg, { profileOverride: qwen37 });
+    } catch (error) {
+      const message = (error as Error).message;
+      fact("显式声明的连接诊断", message);
+      if (message.includes(expected)) rejectedConfigs++;
+    }
+  }
+  const injected = prepareEndpoint({ ...connected, apiKey: "", baseUrl: "" }, {
+    profileOverride: fake, modelPortOverride: new ScriptedModelPort([]),
+  });
+  fact("真实连接拒绝模型/主机错配，注入模型使用的声明", [rejectedConfigs, injected.profile.id]);
+  // 注入：传入显式声明时跳过模型一致性检查，错误模型会获准装配。
+  verdict(rejectedConfigs === 2 && injected.profile.id === fake.id,
+    "真实连接同样校验显式声明的模型与主机，脚本模型无需连接凭证");
 
   // ── B. protocolRoleOf 的判定必须随声明改变
   section("B. 同一个推理块，两个端点下的协议角色");

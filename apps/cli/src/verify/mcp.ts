@@ -380,20 +380,25 @@ async function main(): Promise<void> {
   );
 
   const objTool = tiered.snapshots.find((s) => s.definition.name.endsWith("wants_object"))!;
-  const objArgs = { config: { host: "h", port: 1 }, mode: "fast", anything: "任意" };
+  const objArgs = { config: { host: "h", port: 1 }, mode: "fast", empty: null, anything: "任意" };
   const objValidated = validateAndNormalize(objArgs, objTool.definition.inputSchema, objTool.definition.name);
   const objOut = await tiered.handler.execute(
     actionFor(objTool.definition.name, (objValidated.normalized ?? {}) as Record<string, unknown>),
     ctxFor(ws.root),
   );
   const objEcho = objOut.ok ? (JSON.parse(objOut.output) as { received?: unknown }) : undefined;
+  const emptyType = objTool.definition.inputSchema.properties?.["empty"]?.type;
+  const objectRoundTrip = emptyType === "null" && objValidated.ok && objOut.ok &&
+    JSON.stringify(objEcho?.received) === JSON.stringify(objArgs);
+  fact("empty 属性声明", emptyType);
   fact("校验器是否放行嵌套对象", objValidated.ok ? "放行" : `拒绝：${objValidated.error?.safeMessage}`);
   fact("嵌套对象实际收到", JSON.stringify(objEcho?.received));
+  // 注入：typeMismatch 对声明为 null 的属性返回错误，服务器就收不到原样入参。
   verdict(
-    objValidated.ok && objOut.ok && JSON.stringify(objEcho?.received) === JSON.stringify(objArgs),
-    objValidated.ok && objOut.ok && JSON.stringify(objEcho?.received) === JSON.stringify(objArgs)
-      ? "嵌套对象、enum 字段、以及一个**没有 type** 的属性，过了校验器又原样送达"
-      : `嵌套对象没能走通：${!objValidated.ok ? objValidated.error?.safeMessage : objOut.ok ? JSON.stringify(objEcho?.received) : objOut.error?.safeMessage}`,
+    objectRoundTrip,
+    objectRoundTrip
+      ? "嵌套对象、enum 字段、无 type 属性和 null 值通过校验并原样送达"
+      : "wants_object 的声明、入参校验或服务器回显与夹具不符",
   );
 
   // ══════════════════════ D2. 参数不在根 properties 里的四种开放 schema

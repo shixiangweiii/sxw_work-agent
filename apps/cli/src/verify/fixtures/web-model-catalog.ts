@@ -10,6 +10,7 @@ export function loopbackModelCatalog(
   urls: Record<EndpointChoice, string>,
   options: {
     missingKey?: EndpointChoice;
+    unsupportedShape?: EndpointChoice;
     textOnly?: boolean;
     drift?: boolean;
     computer?: ComposeOptions["computer"];
@@ -22,6 +23,7 @@ export function loopbackModelCatalog(
     if (options.drift && endpoint === "bailian") {
       profile.protocol.validatesToolResultPairing = !profile.protocol.validatesToolResultPairing;
     }
+    if (options.unsupportedShape === endpoint) profile.shape = "OPENAI_CHAT";
     profile.expectedBaseUrlHost = new URL(urls[endpoint]).host;
     const profilePath = join(root, file);
     writeFileSync(profilePath, JSON.stringify(profile));

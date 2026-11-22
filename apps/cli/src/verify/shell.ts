@@ -1056,6 +1056,21 @@ async function main(): Promise<void> {
     "缺值、模式无关参数、互斥开关一律在装配前报出对应错误，不静默吞掉",
   );
 
+  const sharedErrors = [
+    { argv: ["--approval", "--sandbox", "invalid"], expected: "需要一个值" },
+    { argv: ["--sandbx", "off", "--approval", "invalid"], expected: "不认识的参数 --sandbx" },
+  ];
+  const entryErrors: string[] = [];
+  for (const entry of ["apps/cli/src/main.ts", "apps/workagent-service/src/main.ts"]) {
+    for (const { argv, expected } of sharedErrors) {
+      const proc = spawnSync(process.execPath, ["--import", "tsx", entry, ...argv], { cwd: REPO_ROOT, encoding: "utf8" });
+      if (proc.status !== 0 && (proc.stderr + proc.stdout).includes(expected)) entryErrors.push(entry + " " + argv[0]);
+    }
+  }
+  fact("两入口拒绝缺值 / 未知公共参数", entryErrors.join("、"));
+  // 注入：将 sandbx 当作开关接受，会漏报未知参数。
+  verdict(entryErrors.length === 4, "CLI 和 Web 对未知参数与缺值使用同一诊断");
+
   const privilegeCases: unknown[] = [undefined, null, "UNKNOWN_LEGACY", "sandboxed"];
   const rejectedPrivileges = privilegeCases.filter((value) => {
     try {
