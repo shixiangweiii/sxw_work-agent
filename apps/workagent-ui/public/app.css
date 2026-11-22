@@ -768,3 +768,5 @@ h4 { margin: 18px 0 6px; font-size: 12px; color: var(--fg-dim); font-weight: 500
 #wsform[hidden] { display: none; }
 #wsform .row { display: flex; gap: 6px; }
 .ws-warn { color: var(--warn); font-size: 12px; margin-top: 6px; }
+
+#runmodelinfo { white-space: pre-line; overflow-wrap: anywhere; }

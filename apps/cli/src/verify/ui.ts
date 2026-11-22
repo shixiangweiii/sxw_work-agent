@@ -52,6 +52,11 @@ import { selectStartupWorkspace } from "../../../workagent-service/src/workspace
 import { BOUNDARIES, grepBoundary, type Boundary } from "./boundaries.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, verdict } from "./harness.js";
 
+import { closeServer, startFakeProvider } from "./fixtures/fake-provider.js";
+import { parseComputerFlags } from "@workagent/tools-computer";
+import { FakeGuiDriver, refOf, TEXTEDIT, TERMINAL } from "./fixtures/fake-gui-driver.js";
+import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
+
 const TOKEN = "verify-ui-fixed-token-0123456789abcdef";
 
 /** 只装 D 段真正要用的工具。少一个工具就少 180 token，也少一堆无关噪声。 */
@@ -387,11 +392,204 @@ async function buildRecoveryFixture(
 
 // ══════════════════════════════════════════════════════════════ main
 
+async function verifyModelSelection(): Promise<void> {
+  section("逐 Run 模型：两台回环端点，真实 HTTP 请求与重启恢复");
+  const root = mkdtempSync(join(tmpdir(), "workagent-models-"));
+  const primary = await startFakeProvider({ name: "write_file", input: { path: "draft.txt", content: "demo" } });
+  const alternate = await startFakeProvider();
+  const urls = { bailian: primary.baseUrl, deepseek: alternate.baseUrl };
+  const workspaceRoot = join(root, "workspace");
+  const boot = (endpoint: "bailian" | "deepseek", options?: Parameters<typeof loopbackModelCatalog>[3]) => startService({
+    workspaceRoot, token: TOKEN, endpoint,
+    modelCatalog: loopbackModelCatalog(root, endpoint, urls, options),
+  });
+  let service = await boot("deepseek");
+  const post = (path: string, body: object) => call(service, path, { method: "POST", body });
+  const submit = (body: object) => post("/api/runs", { task: "核对本次任务模型", ...body });
+  const settled = (id: string) => waitFor(async () => {
+    const detail = await service.host.detail(id);
+    return detail && !detail.liveInThisProcess ? detail : undefined;
+  });
+  const selection = { endpoint: "bailian", modelId: "qwen3.8-flash" };
+  try {
+    let configError = "";
+    try {
+      loopbackModelCatalog(root, "bailian", urls, { missingKey: "bailian" });
+    } catch (error) {
+      configError = (error as Error).message;
+    }
+    fact("默认百炼缺少凭证", configError);
+    // 注入：跳过 prepareEndpoint 的必填字段校验，凭证类型错误将掩盖缺失字段。
+    verdict(configError.includes("根 .env 缺少 dashscope_api_key"), "默认端点配置错误指明缺少的 .env 字段");
+
+    const first = await submit({});
+    const d = await settled(String(first.body["runId"]));
+    const second = await submit({ modelSelection: selection, approvalMode: "CONFIRM" });
+    const id = String(second.body["runId"]);
+    const approval = await nextPending(service, "APPROVAL");
+    const rejected = await submit({ approvalMode: "AUTO" });
+    await post(`/api/runs/${id}/cancel`, {});
+    const b = await settled(id);
+    const headers = (runId: string) => readFileSync(join(workspaceRoot, ".workagent", "runs", runId + ".jsonl"), "utf8")
+      .trim().split("\n").map((line) => JSON.parse(line)).filter((line) => line.kind === "header");
+    const modelsReceived = (bodies: unknown[]) => [...new Set(bodies.map((b) => (b as { model: string }).model))];
+    const primaryModels = modelsReceived(primary.messageBodies);
+    const alternateModels = modelsReceived(alternate.messageBodies);
+    fact("请求 / 冻结 / Trace（百炼）", [primaryModels, b?.spec.modelId, headers(id)[0]?.modelId].join(" / "));
+    fact("请求 / 冻结 / Trace（DeepSeek）", [alternateModels, d?.spec.modelId, headers(String(first.body.runId))[0]?.modelId].join(" / "));
+    // 注入：startRun 把显式模型换成默认模型。
+    verdict(primaryModels.join() === selection.modelId && alternateModels.join() === "deepseek-flash" &&
+      b?.spec.modelId === selection.modelId && d?.spec.modelId === "deepseek-flash" &&
+      headers(id)[0]?.modelId === selection.modelId && headers(String(first.body.runId))[0]?.modelId === "deepseek-flash",
+      "两个端点各自收到的模型与该 Run 的 SQLite 详情、Trace 一致");
+    fact("并发拒绝", `HTTP ${rejected.status} · ${rejected.body.error} · 当前审批 ${service.host.info().approvalModeId}`);
+    // 注入：失败提交也修改审批档位。
+    verdict(rejected.status >= 400 && rejected.raw.includes("已有一个 Run 在跑") &&
+      approval?.runId === id && service.host.info().approvalModeId === "CONFIRM",
+      "审批等待时第二次提交因前台被占用而失败，原审批档位仍有效");
+    fact("取消备用模型 Run", String(b?.status));
+    verdict(b?.status === "CANCELLED", "取消送到实际运行的备用模型");
+
+    await service.close();
+    service = await boot("deepseek", { drift: true });
+    const drifted = await post(`/api/runs/${id}/resume`, {});
+    const afterDrift = await submit({});
+    await settled(String(afterDrift.body.runId));
+    fact("声明漂移后的恢复 / 下一次提交", `${drifted.body.error} / HTTP ${afterDrift.status}`);
+    // 注入：resume 跳过行为指纹比对。
+    verdict(drifted.status >= 400 && drifted.raw.includes("冻结时指纹") && afterDrift.status === 200,
+      "Web 拒绝用新声明恢复，随后可提交新任务");
+
+    await service.close();
+    service = await boot("deepseek");
+    const before = primary.messageBodies.length;
+    const other = alternate.messageBodies.length;
+    const resumed = await post(`/api/runs/${id}/resume`, {});
+    const done = await settled(id);
+    fact("恢复段", `HTTP ${resumed.status} · ${done?.status} · 百炼新增 ${primary.messageBodies.length - before} 次`);
+    // 注入：resume 选择当前默认端点 → 身份闸门拒绝且百炼收不到新请求。
+    verdict(resumed.status === 200 && done?.status === "COMPLETED" &&
+      primary.messageBodies.length > before && alternate.messageBodies.length === other &&
+      headers(id).length === 2 && headers(id).every((header) => header.modelId === selection.modelId),
+      "默认 DeepSeek 的新服务从 SQLite 找回百炼 Run，续段仍用百炼并追加第二个 Trace header");
+
+    await service.close();
+    service = await boot("bailian", { missingKey: "deepseek" });
+    const disabled = service.host.info().modelOptions.find((o) => o.endpoint === "deepseek");
+    const unavailable = await submit({ modelSelection: { endpoint: "deepseek", modelId: "deepseek-flash" } });
+    const cannotResume = await post(`/api/runs/${first.body.runId}/resume`, {});
+    const next = await submit({});
+    await settled(String(next.body.runId));
+    const reason = disabled && !disabled.available ? disabled.reason : "";
+    fact("禁用 / 提交 / 恢复", [reason, unavailable.body.error, cannotResume.body.error].join(" / "));
+    // 注入：forResume 丢弃禁用原因，或准备失败后没有释放槽位。
+    verdict(reason.includes("deepseek_api_key") && unavailable.status === 400 &&
+      unavailable.body.error === reason && cannotResume.body.error === "无法恢复：" + reason && next.status === 200,
+      "禁用原因精确到配置字段，提交与恢复都显示它，恢复失败后还能新建任务");
+
+    const beforeStale = (await service.host.listRuns()).length;
+    const stale = await submit({ modelSelection: { ...selection, modelId: "retired" } });
+    fact("过期模型", `HTTP ${stale.status} · ${stale.body.error}`);
+    // 放在最后，避免非法提交意外创建 Run 后扰乱前面各组的请求序号。
+    verdict(stale.status === 400 && stale.raw.includes("模型选择已失效") &&
+      (await service.host.listRuns()).length === beforeStale, "过期的模型组合在落库前被拒");
+  } finally {
+    await service.close();
+    await Promise.all([closeServer(primary.server), closeServer(alternate.server)]);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function verifyAlternateDesktop(): Promise<void> {
+  section("备用模型：内存库、插话与桌面审批");
+  const root = mkdtempSync(join(tmpdir(), "workagent-model-desktop-"));
+  const provider = await startFakeProvider(
+    { name: "screenshot", input: {} },
+    { name: "computer", input: { action: "type", text: "Atlas" } },
+  );
+  const other = await startFakeProvider();
+  const urls = { bailian: provider.baseUrl, deepseek: other.baseUrl };
+  const driver = new FakeGuiDriver();
+  const computer = { config: parseComputerFlags("control", "TextEdit"), driver, handlerOptions: { settleMs: 0 } };
+  const workspaceRoot = join(root, "workspace");
+  const boot = (textOnly: boolean) => startService({
+    workspaceRoot, endpoint: "deepseek", token: TOKEN, approvalMode: "CONFIRM",
+    storageOverride: { dbPath: ":memory:", traceDir: join(root, "trace") },
+    modelCatalog: loopbackModelCatalog(root, "deepseek", urls, { computer, textOnly }),
+    composeOverrides: { computer },
+  });
+  let svc = await boot(false);
+  const post = (path: string, body: object) => call(svc, path, { method: "POST", body });
+  try {
+    const modelSelection = { endpoint: "bailian", modelId: "qwen3.8-flash" };
+    const started = await post("/api/runs", { task: "用桌面写 Atlas", modelSelection });
+    const id = String(started.body.runId);
+    const detail = await svc.host.detail(id);
+    fact("备用 Run / 内存库详情", `${id} / ${detail?.spec.modelId}`);
+    // 注入：备用环境另开 :memory: 连接，公共查询立即读不到这一条。
+    verdict(detail?.spec.modelId === modelSelection.modelId &&
+      (await svc.host.listRuns()).some((run) => run.runId === id), "两个模型共享工作区的内存数据库");
+
+    const approve = (pendingId: string) => post(`/api/pending/${pendingId}`, { kind: "APPROVAL", approved: true });
+    const shot = await nextPending(svc, "APPROVAL");
+    if (shot?.approval?.toolName === "screenshot") await approve(shot.pendingId);
+    const typing = await waitFor(async () => svc.host.pending().find((p) => p.approval?.toolName === "computer"));
+    const marker = "下一轮请核对编号 WX-731";
+    await post(`/api/runs/${id}/interject`, { text: marker });
+    // 点批准时前台变为终端；只有同一 handler 保存了 TextEdit 目标，才会切回并输入。
+    driver.frontmost = refOf(TERMINAL);
+    driver.onPerform = (action) => {
+      if (action.kind === "activate" && action.bundleId === TEXTEDIT.bundleId) driver.frontmost = refOf(TEXTEDIT);
+    };
+    if (typing) await approve(typing.pendingId);
+    await waitFor(async () => !svc.host.hasLiveRun() ? true : undefined);
+    fact("审批目标 / 驱动投递", `${typing?.approval?.gui?.summary} / ${JSON.stringify(driver.performed)}`);
+    // 注入：审批描述改用默认模型的 handler，动作无法恢复批准的目标。
+    verdict(typing?.approval?.gui?.summary.includes("TextEdit") === true &&
+      driver.performed.some((a) => a.kind === "type" && a.pid === TEXTEDIT.pid), "备用模型按审批时看到的目标完成桌面输入");
+    const lastRequest = provider.messageBodies.at(-1) as { messages?: unknown[] } | undefined;
+    const received = JSON.stringify(lastRequest?.messages?.at(-1) ?? "").includes(marker);
+    fact("插话后的请求", `备用端点 ${provider.messageBodies.length} 次，末条消息含插话=${received}，默认端点 ${other.messageBodies.length} 次`);
+    // 注入：interject 发给默认 Runtime，后续请求中没有标记。
+    verdict(received && other.messageBodies.length === 0, "插话进入实际执行模型的下一次请求");
+
+    const textBinding = loopbackModelCatalog(root, "deepseek", urls, { textOnly: true }).get("bailian");
+    let composeError = "";
+    try {
+      compose({
+        workspaceRoot, dbPath: ":memory:", preparedEndpoint: textBinding, computer,
+        approvalDecider: async () => ({ approved: false }), trace: { emit() {} },
+      }).db.close();
+    } catch (error) {
+      composeError = (error as Error).message;
+    }
+    fact("先准备文本模型，再请求 control", composeError);
+    // 注入：最终装配恢复为有 vision 才装 GUI 工具的条件。
+    verdict(composeError.includes("要求模型支持视觉"), "最终装配拒绝与预先准备的模型能力冲突的桌面配置");
+
+    await svc.close();
+    svc = await boot(true);
+    const refused = await post("/api/runs", { task: "需要截图", modelSelection: { endpoint: "bailian", modelId: "qwen3.7-plus" } });
+    fact("纯文本端点开启桌面", `HTTP ${refused.status} · ${refused.body.error}`);
+    // 注入：删掉目录准备阶段的视觉校验，提交无法在创建前返回 400。
+    verdict(refused.status === 400 && refused.raw.includes("要求模型支持视觉") &&
+      (await svc.host.listRuns()).length === 0, "桌面服务在创建 Run 前拒绝无视觉能力的模型");
+  } finally {
+    await svc.close();
+    await Promise.all([closeServer(provider.server), closeServer(other.server)]);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   banner(
     "阶段 4 验收：白盒界面（verify:ui）",
     "执行事实能不能只靠既有的事件流与注入点投影成界面，而 Runtime 一行不改？",
   );
+
+  await verifyModelSelection();
+  await verifyAlternateDesktop();
+  if (process.argv.includes("--models")) return;
 
   // ════════════════════════════════════════════ A. 阶段 4 新增边界的判别力
   section("A. 阶段 4 新增边界的判别力实测（注入即翻红）");

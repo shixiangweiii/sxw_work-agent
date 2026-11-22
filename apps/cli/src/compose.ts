@@ -40,7 +40,7 @@ import {
   type ToolSnapshot,
   type TraceSinkPort,
 } from "@workagent/harness-runtime";
-import { createAnthropicModelPort, createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
+import { assertCredentialGoesWhereIntended, createAnthropicModelPort, createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
 import { FileModelInvocationAuditStore } from "./model-audit/file-store.js";
 import {
   MicroCaseToolHandler,
@@ -203,12 +203,11 @@ export function loadEnv(): void {
 }
 
 export interface EndpointConfig {
+  choice: EndpointChoice;
   baseUrl: string;
   apiKey: string;
   modelId: string;
   profilePath: string;
-  /** 供错配诊断使用，避免 compose 再按 endpoint 名猜一次变量名。 */
-  modelEnvKey: string;
   /** 当前端点已有独立能力声明的模型；未知模型仍由 M-5 在真实请求前挡下。 */
   supportedModelIds: string[];
 }
@@ -223,6 +222,8 @@ export interface EndpointConfig {
 export type EndpointChoice = "bailian" | "deepseek";
 
 interface EndpointSelectionSpec {
+  label: string;
+  endpointId: string;
   urlKey: string;
   keyKey: string;
   modelKey: string;
@@ -238,8 +239,10 @@ interface EndpointSelectionSpec {
   profileByModel: Readonly<Record<string, string>>;
 }
 
-const ENDPOINT_SELECTIONS: Readonly<Record<EndpointChoice, EndpointSelectionSpec>> = {
+export const ENDPOINT_SELECTIONS: Readonly<Record<EndpointChoice, EndpointSelectionSpec>> = {
   deepseek: {
+    label: "DeepSeek",
+    endpointId: "ep_deepseek_anthropic",
     urlKey: "deepseek_base_url_Anthropic",
     keyKey: "deepseek_api_key",
     modelKey: "deepseek_model",
@@ -256,6 +259,8 @@ const ENDPOINT_SELECTIONS: Readonly<Record<EndpointChoice, EndpointSelectionSpec
     },
   },
   bailian: {
+    label: "百炼",
+    endpointId: "ep_bailian_anthropic",
     urlKey: "dashscope_base_url_Anthropic",
     keyKey: "dashscope_api_key",
     modelKey: "dashscope_model",
@@ -267,6 +272,8 @@ const ENDPOINT_SELECTIONS: Readonly<Record<EndpointChoice, EndpointSelectionSpec
     },
   },
 };
+
+export const endpointChoices = Object.keys(ENDPOINT_SELECTIONS) as EndpointChoice[];
 
 /**
  * `.env` 的 modelId → 独立能力声明。
@@ -330,22 +337,16 @@ export function readEndpointConfig(
   const baseUrl = process.env[spec.urlKey] ?? "";
   const apiKey = process.env[spec.keyKey] ?? "";
   const modelId = process.env[spec.modelKey] ?? spec.fallbackModel;
-  if (requireCredentials && (!baseUrl || !apiKey)) {
-    throw new Error(
-      `根 .env 缺少 ${spec.urlKey} / ${spec.keyKey}。\n` +
-        (choice === "deepseek"
-          ? "对照端点是 DeepSeek Anthropic 形状（§24.6）。"
-          : "主力端点是百炼 Anthropic 形状（D-16）。"),
-    );
-  }
-  return {
+  const cfg = {
+    choice,
     baseUrl,
     apiKey,
     modelId,
     profilePath: resolveEndpointProfilePath(choice, modelId),
-    modelEnvKey: spec.modelKey,
     supportedModelIds: Object.keys(spec.profileByModel),
   };
+  if (requireCredentials) requireEndpointFields(cfg);
+  return cfg;
 }
 
 // ═══════════════════════════════════════════════ 自动放行档位（决 3）
@@ -756,6 +757,10 @@ export function gitProvenance(): GitProvenance {
 export type RunEntry = "CLI" | "WEB" | "EVAL";
 
 export interface ComposeOptions {
+  /** Web 服务启动时解析的配置，各 workspace 共用同一份。 */
+  preparedEndpoint?: PreparedEndpoint;
+  /** 借用 workspace 的 SQLite 连接，由创建它的 RunHost 统一关闭。 */
+  sharedDb?: Db;
   workspaceRoot: string;
   approvalDecider: ApprovalDecider;
   trace: TraceSinkPort;
@@ -956,6 +961,7 @@ export interface Composed {
     budgetOverrides?: Readonly<Record<string, unknown>>,
   ): RunSpec;
   notices: Notice[];
+  toolNotices: Notice[];
   /**
    * computer use 运行时（ADR-0013）。审批面用它描述「这一步要点哪」。
    * 驱动不归它关 —— 入口给的驱动由入口关（service 跨 workspace 切换复用同一个）。
@@ -982,57 +988,60 @@ export interface Notice {
   detail?: string;
 }
 
-export function compose(opts: ComposeOptions): Composed {
-  loadEnv();
-  // 用了 modelPortOverride 就不会发真实请求，此时不该要求真凭证。
-  const cfg = readEndpointConfig(opts.modelPortOverride === undefined, opts.endpoint ?? "bailian");
+/** 可直接展示给用户的配置诊断。消息只带字段名、声明身份和修复线索。 */
+export class EndpointConfigError extends Error {}
 
+function requireEndpointFields(cfg: EndpointConfig): void {
+  const spec = ENDPOINT_SELECTIONS[cfg.choice];
+  const missing = [];
+  if (!cfg.baseUrl.trim()) missing.push(spec.urlKey);
+  if (!cfg.apiKey.trim()) missing.push(spec.keyKey);
+  if (missing.length) throw new EndpointConfigError(`${spec.label}：根 .env 缺少 ${missing.join("、")}`);
+}
+
+function requireVision(profile: EndpointCapabilityProfile) {
+  if (!profile.vision) {
+    throw new EndpointConfigError(`端点声明 ${profile.id}（${profile.modelId}）没有 vision 能力；当前桌面工具要求模型支持视觉。`);
+  }
+  return profile.vision;
+}
+
+export interface PreparedEndpoint {
+  cfg: EndpointConfig;
+  profile: EndpointCapabilityProfile;
+  contextPolicy: typeof DEFAULT_CONTEXT_POLICY;
+  notices: Notice[];
+}
+
+export function prepareEndpoint(
+  cfg: EndpointConfig,
+  opts: Pick<ComposeOptions, "profileOverride" | "modelPortOverride" | "computer" | "contextPolicy">,
+): PreparedEndpoint {
+  const spec = ENDPOINT_SELECTIONS[cfg.choice];
+  if (!opts.modelPortOverride) requireEndpointFields(cfg);
   const profile = opts.profileOverride ?? loadProfileFromFile(cfg.profilePath);
-  /**
-   * M-5：`.env` 的 modelId 与声明里的 modelId 必须一致。
-   *
-   * 在此之前它被读进 `cfg.modelId` 之后**没有任何消费点** —— 实际全用
-   * `profile.modelId`。用户在 .env 里改了模型名，什么都不会发生，
-   * 也没有任何提示。这是「静默忽略用户配置」，比不支持更糟。
-   *
-   * 二选一里选「校验一致」而不是「允许覆盖」：声明的粒度是端点 × 模型
-   * （§8.6 不变量 5），换模型就该换声明 —— 允许只换模型名，等于允许
-   * 拿 A 模型的实测事实去驱动 B 模型。
-   */
-  const modelMismatch =
-    !opts.profileOverride && cfg.modelId !== profile.modelId
-      ? `.env 的 ${cfg.modelEnvKey}` +
-        `（${cfg.modelId}）与端点声明里的 modelId（${profile.modelId}）不一致。` +
-        `实际发出的请求用的是**声明里的** ${profile.modelId} —— .env 那个值一直没有生效。`
-      : undefined;
-  /**
-   * 【定】只在**真的要发请求**时硬失败，其余情况响亮地提示。
-   *
-   * 与凭证断言、U-6 的 baseUrl 断言同一个口径：不发请求就没有「发错地方」
-   * 这回事，硬失败只会把验收脚本一起挡住。
-   *
-   * 为什么发请求时必须硬失败：声明的粒度是端点 × 模型（§8.6 不变量 5）。
-   * 拿 A 模型的实测事实（协议校验强度、推理块档位、token 口径）去驱动 B 模型，
-   * 不会报错，只会悄悄跑错 —— 而这正是 M-5 记的那件事：
-   * 这个字段被读进来之后**从来没有消费点**，用户改了它什么都不会发生。
-   */
-  if (modelMismatch && !opts.modelPortOverride) {
-    throw new Error(
-      `${modelMismatch}\n\n` +
-        `可选处理：\n` +
-        `  · 把 ${cfg.modelEnvKey} 改成已有独立声明的模型：${cfg.supportedModelIds.join("、")}；\n` +
-        `  · 或为 ${cfg.modelId} 补一份端点能力声明，并登记 modelId → profile 的选择关系。`,
-    );
+  const modelMismatch = !opts.profileOverride && cfg.modelId !== profile.modelId
+    ? `${spec.label}：检查 .env 的 ${spec.modelKey}，可选模型为 ${cfg.supportedModelIds.join("、")}。`
+    : undefined;
+  if (!opts.modelPortOverride) {
+    if (modelMismatch) throw new EndpointConfigError(modelMismatch);
+    if (!URL.canParse(cfg.baseUrl)) {
+      throw new EndpointConfigError(`${spec.label}：.env 的 ${spec.urlKey} 不是合法 URL。`);
+    }
+    if (!opts.profileOverride) {
+      try {
+        assertProfileMatchesEndpoint(profile, cfg.baseUrl);
+      } catch {
+        throw new EndpointConfigError(`${spec.label}：.env 的 ${spec.urlKey} 与声明 ${profile.id} 不匹配，请检查主机（预期 ${profile.expectedBaseUrlHost}）。`);
+      }
+    }
+    try {
+      assertCredentialGoesWhereIntended({ ...cfg, endpointId: profile.endpointId });
+    } catch {
+      throw new EndpointConfigError(`${spec.label}：${spec.keyKey} 的凭证类型与 ${spec.urlKey} 的目标不匹配。`);
+    }
   }
-  /**
-   * U-6：启动前断言「配置的 baseUrl」与「加载的声明」指向同一个端点。
-   *
-   * 只在真的要发请求时断（有 override 就不发）。与 credential-guard 同一类：
-   * **事发前断言，不是事后记录** —— 声明错配不会报错，只会悄悄跑错。
-   */
-  if (!opts.modelPortOverride && !opts.profileOverride) {
-    assertProfileMatchesEndpoint(profile, cfg.baseUrl);
-  }
+  if (opts.computer && opts.computer.config.level !== "off") requireVision(profile);
   const requestedContextPolicy = opts.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
   const endpointContextLimit = profile.limits?.maxContextTokens;
   const contextPolicy = (() => {
@@ -1072,11 +1081,22 @@ export function compose(opts: ComposeOptions): Composed {
             "端点声明配额可能先于上下文窗口耗尽；QUOTA_EXHAUSTED 需要补充配额或换端点，压缩上下文无效。",
         }]
       : []),
-    // MCP 装了几个工具、几个自动放行 —— 起步价与闸门档位都在这一行里，
-    // 而这两件事恰好是接入外部工具面最该被看见的代价。
-    // 工具原名清单在它的 `detail` 里（顶栏默认折叠，终端照旧全打）。
-    ...(opts.mcp?.notices ?? []),
   ];
+  return { cfg, profile, contextPolicy, notices };
+}
+
+export function openWorkspaceDb(path: string): Db {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  return openDb({ path });
+}
+
+export function compose(opts: ComposeOptions): Composed {
+  const endpoint = opts.preparedEndpoint ?? (() => {
+    loadEnv();
+    return prepareEndpoint(readEndpointConfig(false, opts.endpoint), opts);
+  })();
+  const { cfg, profile, contextPolicy } = endpoint;
+  const toolNotices = [...(opts.mcp?.notices ?? [])];
 
   /**
    * 【定】MCP 的工具**追加在后面**，而不是让调用方自己拼进 `opts.tools`。
@@ -1091,19 +1111,13 @@ export function compose(opts: ComposeOptions): Composed {
    */
   let computer: ComputerRuntime | undefined;
   if (opts.computer && opts.computer.config.level !== "off") {
-    if (!profile.vision) {
-      throw new Error(
-        `端点能力声明 ${profile.id}（${profile.modelId}）没有 vision 能力，不能启用 computer use。` +
-          `它要求模型看得见截图；当前有视觉声明的模型：qwen3.8-flash（百炼）、deepseek-flash（DeepSeek）。`,
-      );
-    }
     computer = createComputerUse({
       config: opts.computer.config,
-      vision: profile.vision,
+      vision: requireVision(profile),
       driver: opts.computer.driver,
       ...(opts.computer.handlerOptions ? { handler: opts.computer.handlerOptions } : {}),
     });
-    notices.push(...computer.notices);
+    toolNotices.push(...computer.notices);
   }
   /**
    * 云沙箱（ADR-0016）。追加在 computer use 之后，理由同上：不让入口自己拼工具表。
@@ -1114,7 +1128,7 @@ export function compose(opts: ComposeOptions): Composed {
       config: opts.cloudSandbox.config,
       ...(opts.cloudSandbox.fetchImpl ? { fetchImpl: opts.cloudSandbox.fetchImpl } : {}),
     });
-    notices.push(...cloudSandbox.notices);
+    toolNotices.push(...cloudSandbox.notices);
   }
   const tools = [
     ...(opts.tools ?? DEFAULT_TOOLS),
@@ -1129,8 +1143,7 @@ export function compose(opts: ComposeOptions): Composed {
     (opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT) + (computer ? `\n\n${COMPUTER_USE_PROMPT}` : "");
 
   const dbPath = opts.dbPath ?? workspaceStorage(opts.workspaceRoot).dbPath;
-  if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
-  const db = openDb({ path: dbPath });
+  const db = opts.sharedDb ?? openWorkspaceDb(dbPath);
 
   const transcript = new SqliteTranscriptStore(db);
   const runStore = new SqliteRunStore(db);
@@ -1363,7 +1376,8 @@ export function compose(opts: ComposeOptions): Composed {
     tools,
     endpointBaseUrl: cfg.baseUrl,
     makeRunSpec,
-    notices,
+    notices: [...endpoint.notices, ...toolNotices],
+    toolNotices,
     ...(computer ? { computer } : {}),
     ...(cloudSandbox ? { cloudSandbox } : {}),
   };

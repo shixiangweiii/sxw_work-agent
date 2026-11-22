@@ -388,7 +388,17 @@ export interface UiPending {
 
 // ═══════════════════════════════════════════════════════ 顶层响应
 
+export type UiModelOption = {
+  endpoint: string;
+  label: string;
+  modelId: string;
+} & (
+  | { available: true; profileId: string; confidence: string; notices: UiNotice[] }
+  | { available: false; reason: string }
+);
+
 export interface UiServiceInfo {
+  modelOptions: ReadonlyArray<UiModelOption>;
   workspaceRoot: string;
   dbPath: string;
   endpoint: string;

@@ -180,6 +180,33 @@ async function api(path, opts) {
 
 // ═══════════════════════════════════════════════════════════ 顶栏与列表
 
+function renderModelOptions(service) {
+  const picker = document.getElementById("runmodel");
+  // 候选项随服务启动冻结，后台刷新时保留草稿和正在展开的菜单。
+  if (picker.options.length) return;
+  for (const model of service.modelOptions) {
+    const label = model.label + " · " + model.modelId;
+    const isDefault = model.endpoint === service.endpoint;
+    const option = new Option(
+      model.available ? label : label + "（" + model.reason + "）",
+      JSON.stringify({ endpoint: model.endpoint, modelId: model.modelId }),
+      isDefault,
+      isDefault,
+    );
+    option.disabled = !model.available;
+    picker.add(option);
+  }
+}
+
+function renderModelInfo() {
+  const picker = document.getElementById("runmodel");
+  const model = S.service?.modelOptions[picker.selectedIndex];
+  const info = document.getElementById("runmodelinfo");
+  info.textContent = model?.available
+    ? [model.profileId + " · " + model.confidence, ...model.notices.map((n) => n.text)].join("\n")
+    : model?.reason || "";
+}
+
 function renderService() {
   const box = document.getElementById("svcinfo");
   clear(box);
@@ -187,9 +214,10 @@ function renderService() {
   if (!s) return;
   const item = (label, value, cls) =>
     el("span", { class: cls || "" }, [label + " ", el("b", { text: value })]);
-  box.appendChild(item("端点", s.endpoint + "（" + s.endpointHost + "）"));
-  box.appendChild(item("模型", s.modelId));
-  box.appendChild(item("声明", s.profileId));
+  box.appendChild(item("默认端点", s.endpoint + "（" + s.endpointHost + "）"));
+  box.appendChild(item("服务默认模型", s.modelId));
+  renderModelOptions(s);
+  renderModelInfo();
   // 工具数 × 180 是 §16.1【定·实测】的固定开销。摆在顶栏是刻意的：
   // 它是随时可读的过拟合警报 ——「一个 Case 一套工具」会直接反映在这个数字上。
   box.appendChild(item("工具", s.toolNames.length + " 个 / 起步价 ≈ " + s.fixedOverheadTokens + " token"));
@@ -3163,6 +3191,8 @@ function truncate(s, n) {
 
 // ═══════════════════════════════════════════════════════════════ 启动
 
+document.getElementById("runmodel").addEventListener("change", renderModelInfo);
+
 document.getElementById("newrun").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const task = document.getElementById("task").value.trim();
@@ -3176,12 +3206,16 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
     // 预算：只送填了值的那几条。一条都没填就整个字段不送 ——
     // 送一个空对象与不送在服务端等价，但少一个字段就少一次"它到底改没改"的疑问。
     const budgets = readBudgetInputs();
+    const picker = document.getElementById("runmodel");
+    const modelSelection = JSON.parse(picker.value);
     const r = await api("/api/runs", {
       method: "POST",
-      body: { task, approvalMode: mode, ...(budgets ? { budgets } : {}) },
+      body: { task, modelSelection, approvalMode: mode, ...(budgets ? { budgets } : {}) },
     });
     state.textContent = "";
     document.getElementById("task").value = "";
+    picker.value = Array.from(picker.options).find((o) => o.defaultSelected).value;
+    renderModelInfo();
     await refresh();
     selectRun(r.runId);
   } catch (err) {

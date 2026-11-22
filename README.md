@@ -46,6 +46,14 @@ dashscope_api_key=...
 因此会在启动信息中明确提示，并暂用本地 token 估算、不开显式缓存断点。完成同套 probe 后
 再把这些临时值升级为实测结论。
 
+### 网页按任务选择模型
+
+在「新任务 → 本次任务模型」选择百炼或 DeepSeek。每个端点展示根 `.env` 配置的一个模型，运行 `npm run ui` 时默认选中百炼，运行 `npm run ui -- --endpoint deepseek` 时默认选中 DeepSeek。提交成功后表单恢复到服务默认项。选择器下方显示本次所选模型的声明 ID、可信度和已知限制。已创建的 Run 会保存自己的模型，服务重启后点击恢复仍使用原端点和原模型。配置改动在重启服务后生效；原配置不可用时，恢复会提示原因。
+
+`GET /api/state` 的 `service.modelOptions` 提供候选项和不可用原因。`POST /api/runs` 可传 `"modelSelection": {"endpoint": "deepseek", "modelId": "deepseek-flash"}`，省略时使用服务默认项。
+
+运行 `npm run verify:ui -- --models` 可单独验证 Web 模型选择、恢复、插话和桌面审批。脚本使用本地模拟端点、临时工作区和假桌面驱动。
+
 ### 外部 MCP 与 Playwright（ADR-0011）
 
 外部 MCP 是通用能力，不是 Playwright 专用适配：生产代码不认识任何 Playwright 工具名，

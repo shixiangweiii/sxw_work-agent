@@ -53,6 +53,9 @@
         <form id="newrun">
           <label for="task">新任务</label>
           <textarea id="task" rows="4" placeholder="例如：盘点 2026Q2归档/ 下的四个子目录，写一份交接清单"></textarea>
+          <label for="runmodel" class="inline">本次任务模型</label>
+          <select id="runmodel" aria-describedby="runmodelinfo" required></select>
+          <p class="hint" id="runmodelinfo" aria-live="polite"></p>
           <!--
             审批档位（ADR-0012）。
 

@@ -426,6 +426,9 @@ async function main(): Promise<void> {
     const same = await tryResume(lenient);
     const changedModel = await tryResume(otherModel);
     const changedBehavior = await tryResume(editedBehavior);
+    // 同端点同模型，但选到了另一份声明。跳过 profile.id 比对，这条会翻红。
+    const renamedProfile = await tryResume({ ...lenient, id: `${lenient.id}-other` as typeof lenient.id });
+    verdict(renamedProfile.includes("端点能力声明换了一份"), "恢复定位到同一模型后仍会核对声明 ID");
 
     fact("同一份声明 resume", same);
     fact("换了 modelId 再 resume", changedModel);

@@ -30,9 +30,11 @@ import {
   parseApprovalMode,
   workspaceStorage,
   type ApprovalMode,
+  type EndpointChoice,
 } from "../../cli/src/compose.js";
 import { RunHost, type RunHostOptions } from "./run-host.js";
 import { WorkspaceHosts } from "./workspace-hosts.js";
+import { ModelCatalog } from "./model-catalog.js";
 import { LocalGuard, SECURITY_HEADERS } from "./security.js";
 import type { UiStateResponse } from "./api-types.js";
 
@@ -50,7 +52,7 @@ const UI_DIR = resolve(
   "../../workagent-ui/public",
 );
 
-export interface ServiceOptions extends Omit<RunHostOptions, "dbPath" | "traceDir" | "modelAuditDir"> {
+export interface ServiceOptions extends Omit<RunHostOptions, "dbPath" | "traceDir" | "modelAuditDir" | "modelCatalog"> {
   /**
    * 覆盖 bootstrap workspace 的存储位置。**只给验收脚本用。**
    *
@@ -63,6 +65,9 @@ export interface ServiceOptions extends Omit<RunHostOptions, "dbPath" | "traceDi
    * 同一个性质：**旋钮长在测量装置这边**。
    */
   storageOverride?: { dbPath: string; traceDir: string; modelAuditDir?: string };
+  /** 验收可提供指向本地 HTTP 夹具的配置快照。 */
+  modelCatalog?: ModelCatalog;
+  endpoint: EndpointChoice;
   /** 0 = 随机端口（§22.6 的「随机端口」）。 */
   port?: number;
   /** 固定 Token。**只给验收脚本用** —— 生产一律随机。 */
@@ -94,9 +99,10 @@ export interface RunningService {
 }
 
 export async function startService(opts: ServiceOptions): Promise<RunningService> {
+  const modelCatalog = opts.modelCatalog ?? new ModelCatalog(opts.endpoint, opts.composeOverrides);
   const workspaces = new WorkspaceHosts({
+    modelCatalog,
     registryFile: opts.registryFile ?? join(opts.workspaceRoot, ".workagent", "workspaces.json"),
-    endpoint: opts.endpoint,
     ...(opts.approvalMode ? { approvalMode: opts.approvalMode } : {}),
     ...(opts.executionPrivilege ? { executionPrivilege: opts.executionPrivilege } : {}),
     ...(opts.composeOverrides ? { composeOverrides: opts.composeOverrides } : {}),
@@ -427,7 +433,16 @@ async function handle(
         return;
       }
     }
-    const r = await host().startRun(task, budgets);
+    let endpoint;
+    if (body["modelSelection"] !== undefined) {
+      try {
+        endpoint = host().selectModel(body["modelSelection"]);
+      } catch (error) {
+        sendJson(res, 400, { error: (error as Error).message });
+        return;
+      }
+    }
+    const r = await host().startRun(task, budgets, endpoint);
     if (requested !== undefined) host().setApprovalMode(requested);
     sendJson(res, 200, r);
     return;

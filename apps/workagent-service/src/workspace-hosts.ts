@@ -30,7 +30,7 @@ import { WorkspaceRegistry, type CreateResult, type WorkspaceEntry } from "./wor
 export interface WorkspaceHostsOptions {
   /** 注册表文件（Layer 2 产品状态，不进 Layer 3 的库）。 */
   registryFile: string;
-  endpoint: RunHostOptions["endpoint"];
+  modelCatalog: RunHostOptions["modelCatalog"];
   /**
    * 两条档位轴（ADR-0012）。
    *
@@ -201,7 +201,7 @@ export class WorkspaceHosts {
       dbPath: storage.dbPath,
       traceDir: storage.traceDir,
       modelAuditDir: storage.modelAuditDir,
-      endpoint: this.opts.endpoint,
+      modelCatalog: this.opts.modelCatalog,
       ...(this.opts.approvalMode ? { approvalMode: this.opts.approvalMode } : {}),
       ...(this.opts.executionPrivilege ? { executionPrivilege: this.opts.executionPrivilege } : {}),
       ...(this.opts.composeOverrides ? { composeOverrides: this.opts.composeOverrides } : {}),

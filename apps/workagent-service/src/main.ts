@@ -266,7 +266,8 @@ async function main(): Promise<void> {
             `（白名单 ${describeAllowlist(computerConfig)}；GUI 动作不在沙箱内，随启动参数固定）`,
         );
       }
-      for (const n of info.notices) {
+      const defaultModel = info.modelOptions.find((o) => o.endpoint === info.endpoint);
+      for (const n of [...(defaultModel?.available ? defaultModel.notices : []), ...info.notices]) {
         console.log(`⚠️  ${n.text}`);
         // 终端照旧全打。折叠是**界面**的处置 —— 顶栏只有几行高，scrollback 没有上限。
         if (n.detail) console.log(`  ${n.detail}`);

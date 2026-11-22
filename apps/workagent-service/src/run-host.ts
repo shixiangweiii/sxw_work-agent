@@ -44,6 +44,7 @@ import { isInsideWorkspace } from "@workagent/tools-common";
 import {
   autoGrantVerdict,
   compose,
+  openWorkspaceDb,
   describeModes,
   fullAccessWarning,
   gitProvenance,
@@ -63,13 +64,14 @@ import type {
   UiRunListItem,
   UiServiceInfo,
 } from "./api-types.js";
+import type { ModelCatalog } from "./model-catalog.js";
 import { PendingHub, type PendingAnswer } from "./human-channels.js";
 import { projectTimeline, projectTurns } from "./projection.js";
 
 export interface RunHostOptions {
   workspaceRoot: string;
   dbPath: string;
-  endpoint: EndpointChoice;
+  modelCatalog: ModelCatalog;
   /** trace JSONL 的目录。与 CLI 同一个约定（`.workagent/runs/<runId>.jsonl`）。 */
   traceDir: string;
   /** 模型调用审计目录；writer 与 Layer 2 reader 必须共用这一份绝对路径。 */
@@ -174,7 +176,10 @@ const STARTING = "\u0000starting";
 type EventListener = (e: RunEvent) => void;
 
 export class RunHost {
-  private readonly composed: Composed;
+  private readonly db: Composed["db"];
+  private readonly defaultEnvironment: Composed;
+  private readonly environments = new Map<EndpointChoice, Composed>();
+  private foregroundEnvironment?: Composed;
   private readonly pendingHub = new PendingHub();
   private readonly runs = new Map<string, LiveRun>();
   private readonly listeners = new Map<string, Set<EventListener>>();
@@ -221,11 +226,29 @@ export class RunHost {
 
   constructor(private readonly opts: RunHostOptions) {
     this.approvalMode = opts.approvalMode ?? "DEFAULT";
-    this.composed = compose({
+    this.db = openWorkspaceDb(opts.dbPath);
+    try {
+      this.defaultEnvironment = this.environment(opts.modelCatalog.defaultEndpoint);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  selectModel(raw: unknown): EndpointChoice {
+    return this.opts.modelCatalog.select(raw);
+  }
+
+  private environment(endpoint: EndpointChoice): Composed {
+    const cached = this.environments.get(endpoint);
+    if (cached) return cached;
+    const opts = this.opts;
+    const composed = compose({
       workspaceRoot: opts.workspaceRoot,
       dbPath: opts.dbPath,
       modelAuditDir: opts.modelAuditDir,
-      endpoint: opts.endpoint,
+      preparedEndpoint: opts.modelCatalog.get(endpoint),
+      sharedDb: this.db,
       // ADR-0012：随 RunSpec 冻结的那一档。服务这一层视为不可变配置。
       executionPrivilege: opts.executionPrivilege ?? "SANDBOXED",
       // 【定】三条通道全部走浏览器，用的是与 CLI 同一批注入点（决 4）。
@@ -243,7 +266,7 @@ export class RunHost {
          * 而 `describeForApproval` 是 compose 的产出 —— 审批发生时它早已就绪。
          * 没开 computer use 时 `computer` 不存在，恒返回 undefined。
          */
-        (a) => this.composed.computer?.describeForApproval(a) ?? Promise.resolve(undefined),
+        (a) => composed.computer?.describeForApproval(a) ?? Promise.resolve(undefined),
       ),
       handoff: this.pendingHub.handoffChannel(() => this.foregroundHolder),
       question: this.pendingHub.questionChannel(
@@ -259,10 +282,12 @@ export class RunHost {
        * 忘记开的那次恰恰是最想回看的那次。
        */
       trace: {
-        emit: (e: RunEvent) => this.onEvent(e),
+        emit: (e: RunEvent) => this.onEvent(e, composed.profile),
       },
       ...(opts.composeOverrides ?? {}),
     });
+    this.environments.set(endpoint, composed);
+    return composed;
   }
 
   // ──────────────────────────────────────── 档位（ADR-0012）
@@ -350,18 +375,19 @@ export class RunHost {
      * 报的工具数与固定开销起步价都偏小，而模型手里拿着的是全量。
      * 这种错看起来很正常（数字合理，只是偏小），最难被发现。
      */
-    const tools = this.composed.tools;
+    const tools = this.defaultEnvironment.tools;
     const privilege = this.executionPrivilege();
     const warning = fullAccessWarning(this.approvalMode, privilege);
     return {
       workspaceRoot: this.opts.workspaceRoot,
       dbPath: this.opts.dbPath,
-      endpoint: this.opts.endpoint,
+      endpoint: this.opts.modelCatalog.defaultEndpoint,
+      modelOptions: this.opts.modelCatalog.options,
       // 【定】只取 host。完整 URL 的路径里有时带部署标识，而这一行会被贴进报告。
       // key 一个字都不出现（§22.3，判据在 verify:ui E 段）。
-      endpointHost: hostOf(this.composed.endpointBaseUrl),
-      profileId: String(this.composed.profile.id),
-      modelId: this.composed.profile.modelId,
+      endpointHost: hostOf(this.defaultEnvironment.endpointBaseUrl),
+      profileId: String(this.defaultEnvironment.profile.id),
+      modelId: this.defaultEnvironment.profile.modelId,
       /**
        * 【定】由档位推出，**不是硬编码描述串**（关掉 S4-6）。
        *
@@ -382,7 +408,7 @@ export class RunHost {
       // `fixedOverheadTokens()` 里 —— 改实现时这一处不会跟着变，
       // 而界面上那个「起步价」是给人读的过拟合警报。
       fixedOverheadTokens: new ToolRegistry(tools).fixedOverheadTokens(),
-      notices: this.composed.notices,
+      notices: this.defaultEnvironment.toolNotices,
       /**
        * 「下一个 Run 的默认预算」—— 界面「新任务」栏那几个输入框的占位值。
        *
@@ -394,7 +420,7 @@ export class RunHost {
        * 那边是「这个 Run 冻结的限额与用掉多少」，这边是「下一个 Run 起步用什么」。
        * 调大 `--max-turns` 之后两者会不一样，而那正是正确的。
        */
-      budgetDefaults: readBudgetLimits(this.composed.makeRunSpec("(预算探针)").budgets).map(
+      budgetDefaults: readBudgetLimits(this.defaultEnvironment.makeRunSpec("(预算探针)").budgets).map(
         ({ axis, field, limit, unit }) => ({
           axis: String(axis),
           field: String(field),
@@ -407,7 +433,7 @@ export class RunHost {
   }
 
   async listRuns(limit = 50): Promise<UiRunListItem[]> {
-    const rows = await this.composed.runtime.list(limit);
+    const rows = await this.defaultEnvironment.runtime.list(limit);
     return rows.map((r) => ({
       runId: String(r.runId),
       status: r.status,
@@ -451,17 +477,17 @@ export class RunHost {
    */
   async detail(runId: string): Promise<UiRunDetail | undefined> {
     const id = asId<RunId>(runId);
-    const spec = await this.composed.ports.runs.getRunSpec(id);
+    const spec = await this.defaultEnvironment.ports.runs.getRunSpec(id);
     if (!spec) return undefined;
 
-    const snapshot = await this.composed.runtime.inspect(id);
+    const snapshot = await this.defaultEnvironment.runtime.inspect(id);
     if (!snapshot) return undefined;
 
-    const entries = await this.composed.ports.transcript.readAll(id);
+    const entries = await this.defaultEnvironment.ports.transcript.readAll(id);
     const live = this.runs.get(runId);
     const traceFile = this.traceFileFor(runId);
     const events = this.eventsFor(runId);
-    const artifacts = await this.composed.ports.artifacts.listByRun(id);
+    const artifacts = await this.defaultEnvironment.ports.artifacts.listByRun(id);
 
     const input = { entries, events };
     const timeline = projectTimeline(input);
@@ -514,7 +540,7 @@ export class RunHost {
       ...events.map((e) => e.occurredAt),
       ...entries.map((e) => e.createdAt),
     );
-    const budgetNow = terminal ? lastFactAt : this.composed.ports.clock.now();
+    const budgetNow = terminal ? lastFactAt : this.defaultEnvironment.ports.clock.now();
 
     return {
       runId,
@@ -623,11 +649,11 @@ export class RunHost {
    * （只经 Facade、不碰 Runtime 私有类）在这里同样适用。
    */
   transcriptEntries(runId: string): Promise<TranscriptEntry[]> {
-    return this.composed.ports.transcript.readAll(asId<RunId>(runId));
+    return this.defaultEnvironment.ports.transcript.readAll(asId<RunId>(runId));
   }
 
   inspectFor(runId: string): Promise<RunSnapshot | undefined> {
-    return this.composed.runtime.inspect(asId<RunId>(runId));
+    return this.defaultEnvironment.runtime.inspect(asId<RunId>(runId));
   }
 
   /** 原始 trace 行（Trace Inspector）。读不到就返回空 —— 不是错误。 */
@@ -649,7 +675,7 @@ export class RunHost {
     invocationId: string,
   ): Promise<UiModelInvocationAudit | undefined> {
     if (!SAFE_MODEL_AUDIT_ID.test(runId) || !SAFE_MODEL_AUDIT_ID.test(invocationId)) return undefined;
-    const spec = await this.composed.ports.runs.getRunSpec(asId<RunId>(runId));
+    const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
     if (!spec) return undefined;
 
     const belongsToRun = this.eventsFor(runId).some((event) =>
@@ -768,7 +794,7 @@ export class RunHost {
     | { ok: true; content: string; sizeBytes: number; truncated: boolean; diskHash: string; hashMatchesRegistration: boolean }
     | { ok: false; why: string }
   > {
-    const record = await this.composed.ports.artifacts.get(artifactId);
+    const record = await this.defaultEnvironment.ports.artifacts.get(artifactId);
     if (!record) return { ok: false, why: "没有这条产物登记" };
     if (String(record.runId) !== runId) {
       return { ok: false, why: "这条产物不属于该 Run" };
@@ -839,6 +865,7 @@ export class RunHost {
      * 而 `claimForeground()` 就在下一行 —— 在这里抛会留下一个被占住的槽位。
      */
     budgetOverrides?: Readonly<Record<string, unknown>>,
+    endpoint = this.opts.modelCatalog.defaultEndpoint,
   ): Promise<{ runId: string }> {
     // 【定】同步占位再 await —— 见 claimForeground 的 TOCTOU 说明。
     this.claimForeground(STARTING);
@@ -861,9 +888,11 @@ export class RunHost {
     try {
       // 【定】入口身份从这里传进去。此前 makeRunSpec 写死 CLI，
       // 于是 Web 起的 Run 在 RunSpec 里自称 CLI，而 trace header 写着 web。
-      const spec: RunSpec = this.composed.makeRunSpec(task, "WEB", budgetOverrides);
+      const environment = this.environment(endpoint);
+      const spec: RunSpec = environment.makeRunSpec(task, "WEB", budgetOverrides);
+      this.foregroundEnvironment = environment;
       this.pendingSpec = spec;
-      const gen = this.composed.runtime.start(spec);
+      const gen = environment.runtime.start(spec);
       const r = await this.drive(gen);
       return r;
     } catch (err) {
@@ -881,17 +910,29 @@ export class RunHost {
     recoveryNote?: string,
   ): Promise<{ runId: string }> {
     this.claimForeground(runId);
-    const spec = await this.composed.ports.runs.getRunSpec(asId<RunId>(runId));
-    if (spec) this.specCache.set(runId, spec);
-    const gen = this.composed.runtime.resume(asId<RunId>(runId), {
-      ...(recoveryDecision ? { recoveryDecision } : {}),
-      ...(recoveryNote ? { recoveryNote } : {}),
-    });
-    return this.drive(gen, runId);
+    try {
+      const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
+      if (!spec) throw new Error(`找不到 Run：${runId}`);
+      this.specCache.set(runId, spec);
+      const { endpointId, modelId } = spec.agentSpec.model;
+      const endpoint = this.opts.modelCatalog.forResume(endpointId, modelId);
+      const environment = this.environment(endpoint);
+      this.foregroundEnvironment = environment;
+      const gen = environment.runtime.resume(asId<RunId>(runId), {
+        ...(recoveryDecision ? { recoveryDecision } : {}),
+        ...(recoveryNote ? { recoveryNote } : {}),
+      });
+      return await this.drive(gen, runId);
+    } catch (error) {
+      this.releaseForeground(runId);
+      throw error;
+    }
   }
 
   cancel(runId: string, reason = "用户在界面上取消"): void {
-    this.composed.runtime.cancel(asId<RunId>(runId), reason);
+    if (this.foregroundHolder === runId) {
+      this.foregroundEnvironment?.runtime.cancel(asId<RunId>(runId), reason);
+    }
     /**
      * 【定】同时 abort 逐 Run 的等待源。少了这一步，一个停在审批上的 Run
      * 取消之后仍然挂在那个 await 上 —— 界面显示已取消，进程里还在等人。
@@ -906,7 +947,9 @@ export class RunHost {
   }
 
   interject(runId: string, text: string): void {
-    this.composed.runtime.interject(asId<RunId>(runId), text);
+    if (this.foregroundHolder === runId) {
+      this.foregroundEnvironment?.runtime.interject(asId<RunId>(runId), text);
+    }
   }
 
   /** SSE 订阅。先补发 `since` 之后的缓冲事件，再挂上实时监听。 */
@@ -960,7 +1003,7 @@ export class RunHost {
       }
     }
     for (const r of this.runs.values()) this.finishSegment(r);
-    this.composed.db.close();
+    this.db.close();
   }
 
   // ────────────────────────────────────────────────────────────── 内部
@@ -972,8 +1015,7 @@ export class RunHost {
    * 后面的读写落到另一个目录里。见 `WorkspaceHosts.switchTo`。
    */
   hasLiveRun(): boolean {
-    for (const r of this.runs.values()) if (r.segmentActive) return true;
-    return false;
+    return Boolean(this.foregroundHolder);
   }
 
   private isLive(runId: string): boolean {
@@ -999,7 +1041,7 @@ export class RunHost {
    * ══════════════════════════════════════════════════════════════════════
    */
   private claimForeground(runId: string): void {
-    const holder = this.currentHolder();
+    const holder = this.foregroundHolder;
     if (holder) {
       throw new Error(
         `已有一个 Run 在跑（${holder}）。§6.4：同时只允许一个前台 Run。\n` +
@@ -1011,16 +1053,12 @@ export class RunHost {
     this.foregroundHolder = runId;
   }
 
-  /** 谁在占前台。没人占时返回 undefined。 */
-  private currentHolder(): string | undefined {
-    if (!this.foregroundHolder) return undefined;
-    if (this.foregroundHolder === STARTING) return STARTING;
-    return this.isLive(this.foregroundHolder) ? this.foregroundHolder : undefined;
-  }
-
   /** 让出前台槽位。**只有占着的那个 Run 能让**，避免后来者把别人的位子放掉。 */
   private releaseForeground(runId: string): void {
-    if (this.foregroundHolder === runId || this.foregroundHolder === STARTING) this.foregroundHolder = "";
+    if (this.foregroundHolder === runId) {
+      this.foregroundHolder = "";
+      delete this.foregroundEnvironment;
+    }
   }
 
   private aborterFor(runId: string): AbortController {
@@ -1102,14 +1140,14 @@ export class RunHost {
        * 界面上再也点不动它（与 codex 二次评审 P1-1 后半段指出的同一处；
        * 旧极性下同样漏，是 pre-existing）。
        */
-      const rid = runId || "(未知)";
+      if (!knownRunId) throw new Error("启动失败：Run 在首个事件之前结束。");
       if (record) {
         this.settleRecord(record, first.value);
         record.segmentActive = false;
         this.finishSegment(record);
       }
-      this.releaseForeground(rid);
-      return { runId: rid };
+      this.releaseForeground(knownRunId);
+      return { runId: knownRunId };
     }
     if (!runId) runId = String(first.value.runId);
     record = this.beginSegment(runId);
@@ -1196,7 +1234,7 @@ export class RunHost {
    * 事件入口。由 compose 注入的 TraceSinkPort 调用 —— 也就是说
    * **所有**事件都经过这里，包括 `executeBatch` 内部那些在主循环里补号的。
    */
-  private onEvent(e: RunEvent): void {
+  private onEvent(e: RunEvent, profile: Composed["profile"]): void {
     const runId = String(e.runId);
     if (this.pendingSpec && !this.specCache.has(runId)) {
       this.specCache.set(runId, this.pendingSpec);
@@ -1212,7 +1250,7 @@ export class RunHost {
     if (e.type !== "ModelStreamDelta") rec.events.push(e);
     for (const fn of this.listeners.get(runId) ?? []) fn(e);
     try {
-      this.sinkFor(rec).emit(e);
+      this.sinkFor(rec, profile).emit(e);
     } catch {
       // 【定】trace 写失败不打断 Run。它是诊断轨道，不是恢复来源
       // （与 facade 里「投影写失败不打断 Run」同一条理由）。
@@ -1239,15 +1277,15 @@ export class RunHost {
    * 而不只是事件行挨在一起。
    * ══════════════════════════════════════════════════════════════════════
    */
-  private sinkFor(rec: LiveRun): FileTraceSink {
+  private sinkFor(rec: LiveRun, profile: Composed["profile"]): FileTraceSink {
     if (rec.sink) return rec.sink;
     const created = new FileTraceSink(
       (runId) => this.traceFileFor(runId),
       () => ({
         ...gitProvenance(),
         nodeVersion: process.version,
-        endpointProfile: `${this.composed.profile.id}@${this.composed.profile.observedAt}`,
-        modelId: this.composed.profile.modelId,
+        endpointProfile: `${profile.id}@${profile.observedAt}`,
+        modelId: profile.modelId,
         // header 描述这一执行段，但任务与时区等 Run 语义必须读冻结的 RunSpec。
         task: this.specForTrace(rec.runId).input.task,
         workspaceRoot: this.opts.workspaceRoot,
