@@ -2,12 +2,9 @@
 
 自建生产级 Agent Harness。学习导向，个人使用。
 
-**当前状态：阶段 4 产品化半边完成（2026-09-02）—— 白盒界面、外部 MCP/浏览器、AUTO 模式与可配置预算已落地；
-2026-10-03 起支持本机 macOS 的 computer use（ADR-0013，默认关闭）。**
+**2026-12-12 · 阶段 4 已开展第二个办公案例。** 多模型 CLI 与白盒界面共用消息级恢复、预算、审批、交付验证和进展检查。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
 
-阶段 1 Headless Walking Skeleton → 阶段 2 持久化与预算 → 阶段 3 通用能力面 →
-阶段 3.5 内置 shell 执行 → **阶段 4 白盒界面**。阶段 1–3.5 全部 headless。
-阶段 4 的另一半（Case 02 反证抽象）尚未开始。
+历史实测覆盖百炼、DeepSeek、跨进程恢复、Web 多轮任务、浏览器、真实桌面键盘操作和云沙箱。范围和限制见[10 月集成报告](sxw_aicoding/验收报告/2026-10-16-Atlas集成fcsandbox全量验收报告.md)。下文列出的日常回归使用本地替身。
 
 ---
 
@@ -103,9 +100,45 @@ image/resource 块不会进入上下文，但会明确提示模型发生了丢�
 }
 ```
 
-缺省关闭。启动时查本地版本、账号及已启用命令的契约。`read` 可查询本人今天到期的待办，例如“查询我今天到期的钉钉待办，在当前工作区生成 Markdown 摘要”。`read-write` 再开放给自己创建待办，支持带时区的截止时间。改配置后重启服务。一个服务使用一个钉钉账号，可切换本地工作区。恢复旧 Run 需要匹配原账号、工具集及二进制版本。
+缺省关闭。启动时查本地版本、账号及已启用命令的契约。`read` 可查询本人今天到期的待办和本人全部未完成待办，例如“查询我今天到期的钉钉待办，在当前工作区生成 Markdown 摘要”。`read-write` 再开放给自己创建待办，支持带时区的截止时间。改配置后重启服务。一个服务使用一个钉钉账号，可切换本地工作区。恢复旧 Run 需要匹配原账号、工具集及二进制版本。
 
 DWS 在宿主机使用已登录的身份。这些专用工具约束自身调用，通用 shell 继续执行原审批与沙箱策略。任务 ID、标题、截止时间和状态可进入当前模型与本地请求审计。每次创建都有独立的确认卡，AUTO 模式也要人工批准。远端可能已创建而结果不明时，Run 显示 `RECOVERY_REQUIRED`，依据任务 ID 或钉钉客户端实际状态核实，再从 CLI 或 Web 选择继续或取消。继续不会重新提交旧的创建。
+
+### Case 02 会后跟进
+
+先用隔离账户演练。脚本模式使用真实 SQLite、文件、DWS 子进程和预置的逐笔审批决定。真实模型模式也只连接夹具账户，按模型实际调用计费。
+
+```bash
+npm run verify:meeting
+npm run eval:meeting -- --scenario all --endpoint bailian
+npm run eval:meeting -- --live --endpoint deepseek --trials 3 --langfuse
+```
+
+场景可选 `normal`、`denied`、`lost-second`、`partial`、`all`。每次 trial 在 `.workagent-eval/meeting-*` 下创建独立工作区和模拟账本。用 `--max-turns` 设置轮次预算。脚本默认压低压缩阈值，真实模型可加 `--compact`。DeepSeek 的推理块有原样保留约束，实际是否压缩须看报告里的 `compactions`。逐项核对报告、文件字节、审批与外部写入。每组报告含成功率、整组全过情况、偏宽偏严、时延、token 和工具执行成本。模拟故障的正确处理率与正常任务成功率分开。
+
+个人使用时，在独立的工作区准备 `minutes.md` 和 `corrections.md`。写明本人和其他负责人的分工、日期与时区，无更正时第二份写「无更正」。下列命令将读取真实待办。纪要与清单会发送给所选模型，已有的 `plan.md` 和 `report.json` 可能被替换。请在人工审批卡逐笔核实标题和时间。
+
+```bash
+npm run meeting -- --workspace /path/to/meeting --dws-config .workagent-state/dws.local.json
+npm run ui -- --workspace /path/to/meeting --dws-config .workagent-state/dws.local.json
+```
+
+Web 要勾选「会后跟进 · 钉钉待办」，勾选后可预览固定的任务说明。预设只在 DWS 读写模式和沙箱开启时可用。切换工作区后重新选择。API 提交时传 `meeting: true` 和从 `GET /api/state` 读取的 `activeWorkspaceId`，省略自由文本。工作区变化返回 HTTP 409，防止旧标签页提交到其他目录。普通自由文本任务仍使用完整的日常工具表。
+
+预设只允许读这四个文件、写后两份产物，只能取回本 Run 的资源。Shell、桌面、云沙箱、MCP 不进入该 Run。Web 服务已配置的 MCP 进程仍会在服务启动时运行。计划须先核验，拟新增行格式为 `- [ ] 标题 | 2027-01-18T16:00:00+08:00`，无截止时间用「无」。审批不接受同批多笔、同一 Run 已拒绝的标题或与计划不符的时间。受限装配会检查清单完整性与同名项，另一客户端仍可能在最后的查询与创建之间并发写入。恢复时沿用原模型、DWS 和预设，CLI 使用 `npm run meeting -- --workspace ... --dws-config ... --resume <runId>`。遇到 `RECOVERY_REQUIRED` 先人工核对远端，再决定继续或中止。
+
+### 长任务与本机 Langfuse
+
+`update_plan` 保存当前目标、约束、修改原因和分组步骤。压缩与恢复保留最近一份有效计划。审批、真实副作用与产物核验仍然独立。对连续重复的 1 至 3 批动作，第二次完整重复提醒更换策略，第三次停止。只读观察使用正文摘要或资源哈希，纯外部观察仍由预算兜底。
+
+本机项目的 `LANGFUSE_BASE_URL`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY` 保存在 Git 忽略的 `.workagent-state/langfuse.local.env`，只允许回环地址。默认关闭。显式开启后，CLI 和 Web 在本地 Trace 段结束时发送 OTLP 摘要。使用 `--no-trace` 时 CLI 不导出。任务原文、审批理由、工具参数、文件内容和原始调用审计均留在导出范围外。进程强杀时可能没有远端尾段，恢复以 SQLite 为准。
+
+```bash
+WORKAGENT_LANGFUSE=1 npm run ui -- --dws-config .workagent-state/dws.local.json
+npm run verify:langfuse -- --live
+```
+
+详见[可靠性计划](sxw_aicoding/可靠性/实施计划.md)、[案例设计](sxw_aicoding/可靠性/Case02.md)、[验收记录](sxw_aicoding/可靠性/验收记录.md)和[观测配置](sxw_aicoding/可靠性/观测与评测.md)。
 
 ### 两条档位轴（ADR-0012）
 
@@ -183,7 +216,7 @@ npm run ui  -- --computer view --computer-apps TextEdit  # 只截图、不操作
 > **ADR-0014 之后的两条规则**：截图之后屏幕变了导致的拒绝（窗口换了、画面变了、截图失效）**不计入连续失败**；
 > 只由截图这类「只读外部状态」调用组成的批**不按入参判原地打转**。仍然如实提示的两件事：模型自己的错误（点到白名单外、
 > 非法按键）照常计入、且成功的 GUI 动作不会清零它，建议 `--max-consecutive-failures 10 --max-turns 60`；
-> 「动作 ＋ 截图」完全相同地连做三批（例如同一处连滚三次）仍会被判 `NO_PROGRESS`。
+> 动作和截图组合按操作与实际画面一起比较。光标、时钟和动画会影响内容哈希。
 
 > ⚠️ 本机没有隔离层：一次误点就是真实后果；截图会发往模型端点且无法脱敏；屏幕上的文字可能是提示注入。
 > 前台模式下请不要同时使用电脑。
@@ -265,12 +298,12 @@ RUNNING 敲一句话回车 = 插话；等审批时回车 = 应答；等接管时
 
 ---
 
-## 20 条验收脚本
+## 23 条验收脚本
 
 不写单测（D-25）。验收以**可运行脚本**交付，输出可读证据供人判断，与 Spike 0 的探针形态一致。
 
 ```bash
-npm run verify:all                 # 20 条脚本；每条打印可读证据与判据合计
+npm run verify:all                 # 23 条脚本；每条打印可读证据与判据合计
 ```
 
 | 脚本 | 挂了意味着 |
@@ -294,6 +327,9 @@ npm run verify:all                 # 20 条脚本；每条打印可读证据与�
 | `verify:model-audit` | 实际请求、SDK 解码 Provider 事件或独立错误没有落盘，或审计故障改变了 Run |
 | `verify:dws` | 本地假 DWS 的账号/命令契约、读写审批、回执或崩溃恢复失效 |
 | `verify:resource` | Resource 字节不保真、批量外置失效、二进制泄漏进模型轨道，或原样物化失去来源 |
+| `verify:meeting` | 案例账本与报告不一致、审批前置条件、文件或引用隔离失效 |
+| `verify:plan` | 计划更新、强制压缩、跨进程恢复或工具声明校验失效 |
+| `verify:langfuse` | 观测投影、跨段关联、采集故障隔离失效 |
 | `verify:scenarios` | 三个场景不再共用同一套工具（过拟合警报） |
 
 `verify:scenarios -- --live` 与 `verify:drift -- --live` 用真实端点跑，**花钱，不在 `verify:all` 里**。
@@ -347,20 +383,23 @@ packages/harness-runtime/    Layer 3 全部
   src/facade/                HarnessRuntime：start / resume / cancel / interject / inspect
 packages/store-sqlite/       唯一允许 import node:sqlite 的地方（transcript / run / resource / artifact）
 packages/testkit/            fake-endpoint-profile、fake-clock、crash-harness（真 kill -9）
-eval/                        graders / suite / fixtures —— 只经 Facade
+eval/                        以本地工作区、独立账本、Trace 和交付记录判定结果
 adapters/shape-anthropic-messages/   唯一允许 import Provider SDK 的地方
 adapters/endpoint-profiles/  端点行为的**数据**形态，不是代码
-tools/common/                Case 无关的通用能力面（8–9 场景 ＋ 5 机制工具）
+tools/common/                Case 无关的通用能力面（8–9 场景 ＋ 6 机制工具）
 tools/mcp/                   通用本地 stdio MCP 客户端；配置、生命周期、工具桥接与 handler
 tools/computer/              ★ADR-0013。本机 computer use：工具定义、坐标换算与**全部判定**（TS）
   helper/                    Atlas GUI Helper（Swift，只供原语：截图、窗口表、区域比对、投递事件）
+tools/dws/                   本机钉钉待办、契约探测与回执核验
+tools/cloud-sandbox/         一次性云沙箱租约和出网校验
+cases/meeting-actions/       Case 02 任务说明、文件范围与审批前置检查
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root ＋ 终端入口 ＋ 20 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root ＋ 终端入口 ＋ 23 条验收脚本 ＋ 一次性探针
 apps/workagent-service/      ★阶段 4。Layer 2：投影 / Runtime Host / 三条人机通道 / HTTP ＋ SSE
 apps/workagent-ui/public/    ★阶段 4。Layer 1：**没有 src/、没有构建、没有一行 import**
 ```
 
-日常 CLI 和 Web 默认装配 5 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **14** 个，其他环境合计 **13** 个。按仓内每工具约 180 token 的估算，两档分别约为 2520 和 2340 token。启用 DWS、MCP、桌面或云沙箱会追加各自的工具。
+日常 CLI 和 Web 默认装配 6 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **15** 个，其他环境合计 **14** 个。按仓内每工具约 180 token 的估算，两档分别约为 2700 和 2520 token。启用 DWS、MCP、桌面或云沙箱会追加各自的工具。
 
 `append_log` 和 `slow_write` 由测量夹具显式装配。恢复时会核对这两件工具的选择是否与 Run 冻结时一致，并列出当前新增或缺少的工具。历史详情仍可查看，续跑可使用原测量装配或原版本。
 
@@ -424,21 +463,18 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 
 | 限制 | 何时解决 |
 |---|---|
-| 跨进程 resume 与 DeepSeek 对照端点的**真实端点实跑**（要花钱） | 统一评测阶段（决 4） |
-| S13 三场景由脚本化模型驱动，证据等级是 **smoke** | 同上，换真实端点跑一遍 |
 | 二进制 Resource 不做文本扫描，按不透明本地字节保存 | 事件明确记录 `OPAQUE_BINARY_NOT_TEXT_SCANNED`；只允许批准后原样物化 |
 | 基于进展的「还活着」判定（进展是批结算时才排空的） | 需先把工具执行改成 generator |
 | `requiredCapabilities` 逐工具零消费 | bugfix 阶段接授权层，或删掉 |
-| **在界面上用真实端点跑完一个多轮任务**（要花钱；当前 D 段由脚本化模型驱动，证据等级 smoke） | 统一评测阶段 |
 | Web 入口同时只允许一个前台 Run（接管/提问通道不带 runId） | 需先扩 Runtime 侧接口，等真实并发场景 |
 | MCP 仅支持本地 stdio；resources/prompts/OAuth 与远程传输未实现 | 出现真实服务器需求时扩协议面 |
 | MCP resource link 只保留链接元数据，不主动拉取链接目标 | 出现需要递归获取的真实服务器需求时再扩协议面 |
 | MCP 登录态、cwd 与磁盘残留位于 transcript/workspace 边界之外 | 保持显式提示；需要会话身份与清理需求时再建机制 |
 | Eval Inspector 独立视图（Trace Inspector 已做） | 评测阶段有多份报告要横向比时 |
 | Session 与配置管理（尚无跨 Run 的 Session） | 有真实多轮会话需求时 |
-| Case 02 反证抽象 | 阶段 4 的另一半 |
-| computer use **真实端点 × 真实桌面**的多步任务没跑过（要花钱、要先授权助手）；验收全程是假驱动 | 授权后 live 复跑 |
-| GUI 任务里模型自己的错误是累计计数；「动作 ＋ 截图」的重复批仍会被判 `NO_PROGRESS`（ADR-0014 剩余盲区） | 需要「观察结果有没有变」这一类判据（V05 §16.2 第二形态） |
+| 桌面逐笔审批后的焦点恢复、完整输入展示尚缺真实桌面复验 | 需要人在场使用逐次审批 |
+| 纯观察和长于三批的循环依靠预算兜底，画面噪声可能掩盖重复 | 需要更稳定的状态观察 |
+| 会后跟进使用同名查重，不保证语义相近的标题去重和跨客户端原子性 | 每笔审批核实，未知写入人工对账 |
 | computer use 只支持主显示器、前台模式（会抢桌面）；不发送思考参数（阶段 0 的 qwen 10/10 是关闭思考测的） | 有真实需求时 |
 
 当前限制以本表和可执行验收为准；已经删除的阶段清单不再作为索引。

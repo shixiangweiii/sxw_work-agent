@@ -16,7 +16,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 当前状态
 
-2026-11-22 起，CLI 与 Web 日常装配 13 个通用工具，有 `sandbox-exec` 的 macOS 装配 14 个。测量夹具显式选择 `append_log` 和 `slow_write`。验收入口与当前清单见 [README](README.md)。
+2026-12-12 起，CLI 与 Web 日常装配 14 个通用工具，有 `sandbox-exec` 的 macOS 装配 15 个。Case 02 会后跟进使用受限工具集合，独立报告见 [可靠性验收](sxw_aicoding/可靠性/验收记录.md)。测量夹具显式选择 `append_log` 和 `slow_write`。验收入口与当前清单见 [README](README.md)。
 
 ### ADR-0019（2026-10-16）：S5-7 任务级完成契约 —— 结算看完它已经记下的事实，模型能结构化地说「这条没做到」
 
@@ -2246,7 +2246,7 @@ tools/computer/              ★ADR-0013。本机 computer use（@workagent/tool
   src/helper-driver.ts       open -n -g -a 启动助手（独立 TCC 身份）＋ 0700 目录里的 Unix socket
   helper/AtlasGUIHelper.swift  只供原语；投递前再判一次硬拒绝；LOCAL_PEERPID ＋ 看门狗
 cases/micro-cases/           只剩 append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root（compose.ts）＋ 终端入口 ＋ 20 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root（compose.ts）＋ 终端入口 ＋ 23 条验收脚本 ＋ 一次性探针
   src/composite.ts           ★阶段 3。工具包组合器。【定】必须路由 Verifier 的**三个**方法
   src/stdin-channel.ts       ★阶段 3。**单一** readline，按「谁在等」分派三种语义
   src/trace/file-sink.ts     事件流落 JSONL（header / event / footer 三种行）
