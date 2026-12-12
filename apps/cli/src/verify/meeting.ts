@@ -1,7 +1,8 @@
 /** Case 02 把外部世界和本地报告分开验收，模拟账号绝不接触宿主登录态。 */
 import { join } from "node:path";
 import { readFileSync, writeFileSync } from "node:fs";
-import { CollectingTraceSink, type ApprovalDecider, type RunEvent } from "@workagent/harness-runtime";
+import { isDeepStrictEqual } from "node:util";
+import { CollectingTraceSink, DEFAULT_CONTEXT_POLICY, type ApprovalDecider, type RunEvent } from "@workagent/harness-runtime";
 import { scenarios, first, second } from "../../../../eval/fixtures/meeting.js";
 import { gradeMeeting, type Evidence } from "../../../../eval/graders/meeting.js";
 import { runMeeting } from "../../../../eval/suite/meeting-case.js";
@@ -23,6 +24,17 @@ async function matrix() {
     trials.every((r) => r.passed && r.compactions > 0 && r.registered && r.plans >= 1 &&
       r.outcome === (r.scenario === "normal" ? "SUCCESS" : "COMPLETED_WITH_LIMITS")),
     "四份隔离账户与真实文件在压缩后完成，正常、拒批、丢回执、缺页分别写入 2/1/2/0 笔，未核实时暂停");
+  const partialRoot = join(ws.root, "partial");
+  const partial: Evidence = {
+    workspace: join(partialRoot, "office"),
+    ...JSON.parse(readFileSync(join(partialRoot, "evidence.json"), "utf8")),
+  };
+  // 分别去掉 query 中的调用次数或未满足声明条件，会放过对应的伪造记录。
+  const retried = gradeMeeting({ ...partial, steps: [...partial.steps, "!dws_todo_open"] });
+  const undeclared = gradeMeeting({ ...partial, steps: partial.steps.filter((s) => s !== "declare_unmet") });
+  fact("缺页后重试、遗漏声明能否通过", [retried.passed, undeclared.passed]);
+  verdict(gradeMeeting(partial).passed && !retried.checks.query && !undeclared.checks.query,
+    "清单不完整必须停止查询并明确声明未满足的要求，报告正确不能掩盖流程偏差");
   const root = join(ws.root, "normal");
   const workspace = join(root, "office");
   const baseline: Evidence = { workspace, ...JSON.parse(readFileSync(join(root, "evidence.json"), "utf8")) };
@@ -124,10 +136,71 @@ async function gate() {
   } finally { c.db.close(); }
 }
 
+async function versions() {
+  section("审批依据必须来自同一版本，审批等待时仍要复查");
+  const root = join(ws.root, "versions");
+  await runMeeting(root, "normal");
+  const workspaceRoot = join(root, "office");
+  const dws = await prepareDwsTools(join(root, "config"));
+  const material = join(workspaceRoot, "corrections.md");
+  const planPath = join(workspaceRoot, "plan.md");
+  const plan = readFileSync(planPath, "utf8");
+  const rows: Record<string, number[]> = {};
+  for (const mode of ["paged", "external", "gap", "pastEnd", "mixed", "incomplete", "changeInput", "changePlan"]) {
+    const reset = (name: string, value: object) => writeFileSync(join(root, name), JSON.stringify(value));
+    reset("state", { writes: 0, todos: [] });
+    reset("control", { mode: mode === "incomplete" ? "partial" : "normal" });
+    writeFileSync(material, "更正 A\n更正 B\n更正 C");
+    let approvals = 0;
+    const page = (start_line: number, limit: number) =>
+      ({ name: "read_file", input: { path: "corrections.md", start_line, limit } });
+    const open = { name: "dws_todo_open", input: {} };
+    const calls = [
+      { name: "read_file", input: { path: "minutes.md" } },
+      page(mode === "pastEnd" ? 99 : 1, mode === "gap" ? 1 : 2), page(3, 1),
+      { name: "update_plan", input: { goal: "交接", constraints: "本人", reason: "核对资料", pending: "跟进" } },
+      open, ...(mode === "incomplete" ? [open] : []),
+      { name: "write_file", input: { path: "plan.md", content: plan, artifact_role: "DELIVERABLE" } },
+      { name: "dws_todo_create_self", input: first },
+    ];
+    const c = compose({
+      workspaceRoot, dws, meeting: true, trace: new CollectingTraceSink(), dbPath: ":memory:",
+      contextPolicy: mode === "external" ? { ...DEFAULT_CONTEXT_POLICY, inlineToolResultLimitTokens: 40 } : undefined,
+      modelPortOverride: new ScriptedModelPort(calls.map((call, i) => ({
+        toolCalls: [{ ...call, toolCallId: "test-" + i }],
+      }))),
+      approvalDecider: async (action) => {
+        if (action.toolName === "dws_todo_create_self") {
+          approvals++;
+          if (mode === "changeInput") writeFileSync(material, "撤销 A\n更正 B\n更正 C");
+          if (mode === "changePlan") writeFileSync(planPath, plan.replace("跟进", "取消"));
+        }
+        return { approved: true, decidedBy: "HUMAN" };
+      },
+    });
+    try {
+      let reads = 0;
+      for await (const e of c.runtime.start(c.makeRunSpec("模拟审批期间修改计划"))) {
+        if (e.type !== "AttemptCompleted") continue;
+        if (++reads === 2 && mode === "mixed") writeFileSync(material, "撤销 A\n更正 B\n更正 C");
+        if (mode === "incomplete" && e.payload.status === "FAILED") reset("control", { mode: "normal" });
+      }
+      rows[mode] = [approvals, JSON.parse(readFileSync(join(root, "state"), "utf8")).writes];
+    } finally { c.db.close(); }
+  }
+  fact("审批次数、实际创建笔数", JSON.stringify(rows));
+  // 反例分别为取消缺页判断、去掉查询失败后的停写和取消批准后的复核。
+  verdict(isDeepStrictEqual(rows, {
+    paged: [1, 1], external: [1, 1], gap: [0, 0], pastEnd: [0, 0], mixed: [0, 0],
+    incomplete: [0, 0], changeInput: [1, 0], changePlan: [1, 0],
+  }), "完整分页和结果外置可提交，漏页、越过末页、混用版本、清单不全和审批中换文件均不写入");
+}
+
 async function verify() {
   banner("Case 02", "从更正到审批，再到可核对的交接");
   if (!only || only === "matrix") await matrix();
   if (!only || only === "gate") await gate();
+  if (!only || only === "versions") await versions();
   if (!only || only === "files") await verifyMeetingFiles();
 }
 

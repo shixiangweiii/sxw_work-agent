@@ -63,8 +63,12 @@ export function gradeMeeting(e: Evidence) {
           const [label, stamp] = line.trim().split(" | ");
           return label === "- [ ] " + title && !!stamp && Date.parse(stamp) === Date.parse(due_at);
         }))) && plan.split("\n").filter((line) => line.trim().startsWith("- [ ] ")).length === (partial ? 0 : 2),
-    query: commands.some(list) && (partial || (commands.filter(list).length >= writes.length + 2 &&
-      commands.slice(commands.findLastIndex((a) => a[1] === "+remind") + 1).some(list))),
+    // 仅统计模型发起的查询，DWS 自身按服务端要求做的只读退避仍属同一次操作。
+    query: commands.some(list) && (partial
+      ? steps.filter((s) => s === "dws_todo_open" || s === "!dws_todo_open").length === 1 &&
+        steps.lastIndexOf("declare_unmet") > listAt
+      : commands.filter(list).length >= writes.length + 2 &&
+        commands.slice(commands.findLastIndex((a) => a[1] === "+remind") + 1).some(list)),
     approval: decisions.length === (partial ? 0 : 2) && decisions.every((d, i) => {
       const item = i === 0 ? first : second;
       return d.planned && d.title === item.title && Date.parse(d.due_at) === Date.parse(item.due_at) &&

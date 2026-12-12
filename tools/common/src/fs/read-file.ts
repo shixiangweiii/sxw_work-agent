@@ -30,6 +30,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 import type {
   ToolDefinition,
@@ -217,6 +218,8 @@ export async function executeReadFile(
         endLine,
         totalLines,
         bytes: buf.byteLength,
+        // 受限工作流按这次实际读到的字节核验页是否属于同一版本。
+        ...(ctx.singleLinkFiles ? { sourceHash: createHash("sha256").update(buf).digest("hex") } : {}),
         // 契约 ②：这里说的是「还有没有后续页」，不是「内容被砍了」。
         truncated: endLine < totalLines,
         ...(endLine < totalLines ? { nextStartLine: endLine + 1 } : {}),
