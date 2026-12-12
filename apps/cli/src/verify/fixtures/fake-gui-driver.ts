@@ -81,6 +81,8 @@ export class FakeGuiDriver implements ComputerDriver {
   secureInput = false;
   /** 某处与（仍在驱动里的）截图的灰度差。截图不在了时 probe 一律返回 null。 */
   regionDiff = 0;
+  /** 固定画面而保留新的截图 ID，用来区分观察内容和引用身份。 */
+  fixedFrameSeed?: number;
   element: ElementInfo | null = { role: "AXButton", title: "保存" };
   /**
    * 截图实际覆盖的区域。不设 = 整块显示器（真助手修复后的行为）；
@@ -138,7 +140,7 @@ export class FakeGuiDriver implements ComputerDriver {
       : req.maxLongEdgePx;
     this.shotSeq += 1;
     const screenshotId = `shot_${this.shotSeq}`;
-    const png = solidPng(width, height, this.shotSeq);
+    const png = solidPng(width, height, this.fixedFrameSeed ?? this.shotSeq);
     this.shots.set(screenshotId, png);
     const visible = this.windows.filter((w) => req.allowBundleIds.includes(w.bundleId));
     const captured: AppRef[] = [];

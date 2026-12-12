@@ -22,6 +22,14 @@ import type { RuntimeErrorRecord } from "./error.js";
 import type { ApprovalDecidedBy, DataMovementDescriptor } from "./tool.js";
 import type { ResourceKind, ResourceRedactionDisposition } from "./resource.js";
 
+/** toolName 与 inputDigest 描述最后一个批次，cycleLength 是整个重复周期的批次数。 */
+export interface ProgressSignal {
+  toolName: string;
+  inputDigest: string;
+  cycleLength: number;
+  repeats: number;
+}
+
 export type RunEvent =
   /**
    * `executionPrivilege` 是 ADR-0012 收口补的（二次评审 P2-5）。
@@ -182,8 +190,8 @@ export type RunEvent =
   | Ev<"BudgetSoftLimitReached", { axis: string; used: number; limit: number; ratio: number }>
   | Ev<"BudgetHardLimitReached", { axis: string; used: number; limit: number }>
   | Ev<"RecoveryRequired", { items: number }>
-  /** Progress Guard 判定无进展（阶段 3 S9，U-3）。 */
-  | Ev<"NoProgressDetected", { toolName: string; repeats: number; inputDigest: string }>
+  | Ev<"ProgressWarning", ProgressSignal>
+  | Ev<"NoProgressDetected", ProgressSignal>
   /**
    * 用户对 RECOVERY_REQUIRED 给出的显式决策（V05 §18.2 第三条分支的出口）。
    * 【定】没有这条事件，Run 不得从 RECOVERY_REQUIRED 继续 ——

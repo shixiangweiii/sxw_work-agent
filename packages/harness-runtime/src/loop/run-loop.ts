@@ -16,7 +16,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
-import type { RunEvent } from "../types/event.js";
+import type { ProgressSignal, RunEvent } from "../types/event.js";
 import type { Continue, LoopState, Terminal } from "../types/loop.js";
 import { nextState } from "../types/loop.js";
 import { executionPrivilegeOf } from "../types/run.js";
@@ -35,7 +35,7 @@ import { makeActionFactEntry, makeReceiptEntry, makeRunFactsEntry } from "../tra
 import { checkBudgets, hardLimitIsTurns } from "../budget/index.js";
 import { DriftDetector, EndpointDriftError } from "../model/capability/drift-detector.js";
 import { RunInterrupts } from "./interrupt/index.js";
-import { ProgressGuard } from "./progress-guard.js";
+import { NO_PROGRESS_THRESHOLD, ProgressGuard, type ProgressCheckpoint } from "./progress-guard.js";
 import { makeError } from "../types/error.js";
 import { FailOpenModelInvocationAudit, omitLiveImageBytes } from "./model-audit.js";
 
@@ -50,6 +50,7 @@ export interface RunLoopDeps {
   initialMessages?: ContextMessage[];
   /** 恢复时按完整历史初始化。Compact 只影响模型可见上下文，不改变回执归属。 */
   usedToolCallIds?: Set<string>;
+  initialProgress?: ProgressCheckpoint;
   /**
    * resume() 时传入上次跑到哪了（V05 §18.4【定】保留预算使用）。
    * 【定】不传就是从零开始 —— 那正是「反复 crash + resume 绕过预算」的成因，
@@ -98,11 +99,13 @@ export async function* runLoop(
   const appendAndPush = async (
     messages: ContextMessage[],
     message: ContextMessage,
+    checkpoint?: ProgressCheckpoint,
   ): Promise<ContextMessage[]> => {
     const entry: Omit<TranscriptEntry, "sequence"> = {
       runId,
       kind: "MESSAGE",
       message,
+      ...(checkpoint ? { meta: { progress: checkpoint } } : {}),
       createdAt: now(),
     };
     // append 内部也从同一个分配器取号（D-2），把它记回来，
@@ -197,20 +200,8 @@ export async function* runLoop(
    */
   const drift = new DriftDetector(ports.protocol.profile);
 
-  /**
-   * ── U-3：Progress Guard（阶段 3 S9）────────────────────────────────────
-   *
-   * 【定】它是「新增事件消费点」，属于不得绕过 #11 里**允许动**的那一类：
-   * 循环纪律五条一条没变 —— 它的终止仍然走 `finish()` 的具名 Terminal，
-   * 它不读端点声明，它不把进展塞进 LoopState。
-   *
-   * 【定】它只回答**一个**问题：在原地打转吗（同工具同输入同 digest 连续 N 次）。
-   * §16.2 的另一半「还活着吗」本阶段不做 —— `ToolProgress` 是批结算时才被
-   * 排空的，时间戳不是进展发生的时刻，拿它判存活会得到自信的错误答案。
-   * 阶段 3 收口批把那半边（一个只写不读的 `lastProgressAt`）删掉了，
-   * 理由与替代方案见 progress-guard.ts 的文件头。
-   */
-  const progress = new ProgressGuard();
+  // 只在批结算后比较观察内容。恢复窗口来自原始 transcript，不受 Compact 影响。
+  const progress = new ProgressGuard(deps.initialProgress);
   /**
    * 每个字段只报一次。
    *
@@ -368,7 +359,31 @@ export async function* runLoop(
 
   // ════════════════════════════════════════════════════════ while(true)
 
+  async function* stopForNoProgress(alert: ProgressSignal): AsyncGenerator<RunEvent, RunLoopResult> {
+    yield await emit("NoProgressDetected", alert);
+    return yield* finish({ reason: "NO_PROGRESS", toolName: alert.toolName, repeats: alert.repeats });
+  }
+
   while (true) {
+    const pendingProgress = progress.checkpoint.pending;
+    if (pendingProgress) {
+      // 配对已提交、状态投影还没写完时崩溃，恢复也不能绕过硬停。
+      if (pendingProgress.repeats >= NO_PROGRESS_THRESHOLD) return yield* stopForNoProgress(pendingProgress);
+      const message: ContextMessage = {
+        role: "user",
+        origin: "RUNTIME",
+        turn: state.turnCount,
+        content: [{
+          type: "text",
+          text: `[系统提示] 最近每 ${pendingProgress.cycleLength} 批工具操作构成一个循环，已重复两次，` +
+            "没有观察到新的结果。请换一种策略，核对已有产物或向用户说明阻塞原因。" +
+            "不要重复提交已经执行的写入。再重复一次相同循环将停止本次任务。",
+        }],
+      };
+      // 提示和已送达标记一起提交。崩在这个 append 前则补发，崩在之后从原消息继续。
+      state = { ...state, messages: await appendAndPush(state.messages, message, progress.consumeWarning()) };
+      yield await emit("ProgressWarning", pendingProgress);
+    }
     // ── ⓪ 排空 Interject 队列
     const pending = interrupts.interjections.drain();
     if (pending.length > 0) {
@@ -1144,39 +1159,19 @@ export async function* runLoop(
     artifactChecks.push(...batchOutcome.artifactChecks);
     completionSignals.push(...batchOutcome.completionSignals);
 
-    /**
-     * U-3 的第二个问题：**在原地打转吗**。
-     *
-     * 指纹取自已 PREPARED 的 Action —— `inputDigest` 是规范化之后的，
-     * `resolvedEffect.digest` 是解析之后的。用模型给的原始文本去比会漏：
-     * 同一个调用换个键序、换个等价路径写法就「看起来不一样了」。
-     */
-    const noProgress = progress.observeBatch(
-      batchOutcome.batch.actions.map((a) => {
-        // 读的是冻结的工具声明（registry 来自 spec.agentSpec.toolSnapshots），不是今天的装配。
-        const def = registry.get(a.toolName)?.definition;
-        return {
-          toolName: a.toolName,
-          inputDigest: a.inputDigest,
-          effectDigest: a.resolvedEffect.digest,
-          observesExternalState: def?.stateOutsideTranscript === true && def.idempotency.isReadOnly,
-        };
-      }),
-    );
-
     // 【定】不变量 8 的落盘点：results 恰好 calls.length 条。
-    // 在 tool_result 配对之前落盘。否则崩在配对与改状态之间会把未知写误当成已结算。
+    // 在配对之前保存未知写入和进展决策所在轮的账目。否则恢复时会看到已配对的结果，
+    // 却跳过人工核对，或从同一批已经花过的预算里再领一轮。
     const mustRecover = batchOutcome.recoveryItems.some((item) => item.blocksRun);
-    if (mustRecover) {
-      state = { ...state, ...batchCheckpoint };
-      await persistFacts();
-    }
+    // 中断批与待人工核实的批不计为已完成的重复，优先处置真实副作用。
+    const checkpoint = mustRecover || batchOutcome.aborted ? undefined : progress.observeBatch(batchOutcome, registry);
+    if (mustRecover || checkpoint?.pending) await persistFacts(batchCheckpoint);
     messages = await appendAndPush(messages, {
       role: "user",
       origin: "TOOL",
-      turn: mustRecover ? state.turnCount : state.turnCount + 1,
+      turn: batchCheckpoint.turnCount,
       content: batchOutcome.results,
-    });
+    }, checkpoint);
 
     if (mustRecover) {
       yield await emit("RecoveryRequired", { items: recoveryItems.length });
@@ -1187,29 +1182,9 @@ export async function* runLoop(
       return yield* finish({ reason: "ABORTED_TOOLS" });
     }
 
-    /**
-     * 【定】无进展是**具名终止**，不是静默继续（循环纪律第 2 条）。
-     *
-     * 排在 aborted 之后、构造下一轮之前：这一轮的 result 已经落盘（配对完整），
-     * 该记的事实也都记了 —— 停在这里不会留下一个失真的世界。
-     *
-     * 为什么必须停：模型第三次发起**完全相同**的调用，说明它没有在读工具
-     * 返回的诊断。让它接着转下去，每一轮都在烧 token 且不会好转，
-     * 而预算轴要到很晚才撞得到。
-     */
-    if (noProgress) {
-      yield await emit("NoProgressDetected", {
-        toolName: noProgress.toolName,
-        repeats: noProgress.repeats,
-        inputDigest: noProgress.inputDigest,
-      });
-      state = {
-        ...state,
-        messages,
-        budgetUsage: { ...usageAfter, turns: state.turnCount + 1 },
-        turnCount: state.turnCount + 1,
-      };
-      return yield* finish({ reason: "NO_PROGRESS", toolName: noProgress.toolName, repeats: noProgress.repeats });
+    if (checkpoint?.pending && checkpoint.pending.repeats >= NO_PROGRESS_THRESHOLD) {
+      state = { ...state, messages, ...batchCheckpoint };
+      return yield* stopForNoProgress(checkpoint.pending);
     }
 
     /**
@@ -1253,12 +1228,7 @@ export async function* runLoop(
       state,
       {
         messages,
-        turnCount: state.turnCount + 1,
-        budgetUsage: {
-          ...usageAfter,
-          turns: state.turnCount + 1,
-          toolCalls: usageAfter.toolCalls + invocation.toolCalls.length,
-        },
+        ...batchCheckpoint,
         // consecutiveFailures 归零条件：任一 Action 成功且其 required Verification 通过
         consecutiveFailures: anyRequiredPassed
           ? 0

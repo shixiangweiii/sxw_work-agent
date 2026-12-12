@@ -36,6 +36,7 @@ import type {
 import type { ContextMessage } from "../types/transcript.js";
 import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { ModelContent } from "../types/context.js";
+import { readProgressCheckpoint } from "../loop/progress-guard.js";
 import { runLoop } from "../loop/run-loop.js";
 import { settleWallOutcome } from "../verification/settle-outcome.js";
 import { RunInterrupts } from "../loop/interrupt/index.js";
@@ -796,6 +797,7 @@ export class HarnessRuntime {
         workspaceRoot: this.deps.workspaceRoot,
         initialMessages: messages,
         usedToolCallIds,
+        initialProgress: readProgressCheckpoint(entries),
         resumeFrom: facts,
       });
 

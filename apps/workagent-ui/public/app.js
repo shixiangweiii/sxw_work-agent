@@ -1609,6 +1609,7 @@ const TRACE_EVENT_META = {
   BudgetHardLimitReached: { label: "预算达到上限", category: "diagnostic", tone: "bad", important: true },
   RecoveryRequired: { label: "需要恢复确认", category: "diagnostic", tone: "warn", important: true },
   RecoveryResolved: { label: "恢复项已决定", category: "diagnostic", tone: "flow", important: true },
+  ProgressWarning: { label: "已提示模型换策略", category: "diagnostic", tone: "warn", important: true },
   NoProgressDetected: { label: "检测到无进展", category: "diagnostic", tone: "warn", important: true },
   RuntimeErrorOccurred: { label: "Runtime 错误", category: "diagnostic", tone: "bad", important: true },
   ModelInvocationAuditFailed: { label: "模型调用审计失败", category: "diagnostic", tone: "bad", important: true },
@@ -1830,8 +1831,9 @@ function traceEventPresentation(line) {
       summary = (payload.decision || "UNKNOWN") + " · " + (payload.items ?? "?") + " 项" +
         (payload.note ? " · " + payload.note : "");
       break;
+    case "ProgressWarning":
     case "NoProgressDetected":
-      summary = (payload.toolName || "未知工具") + " · 重复 " + (payload.repeats ?? "?") + " 次";
+      summary = (payload.cycleLength ?? 1) + " 批一轮 · 重复 " + (payload.repeats ?? "?") + " 次 · 末批 " + (payload.toolName || "未知工具");
       abnormal = true;
       break;
     case "RuntimeErrorOccurred": {

@@ -65,7 +65,7 @@ export function langfuseBatch(events: readonly RunEvent[], modelId: string) {
       batch.push(span(id, "tool." + (attempts.get(actionId) ?? "unknown"), at - durationMs, at, { status, sideEffectState }));
     } else if (event.type === "ApprovalDecided" || event.type === "ContextCompacted" ||
       event.type === "RecoveryRequired" || event.type === "RecoveryResolved" ||
-      event.type === "NoProgressDetected" || event.type === "RuntimeErrorOccurred") {
+      event.type === "ProgressWarning" || event.type === "NoProgressDetected" || event.type === "RuntimeErrorOccurred") {
       const metadata = event.type === "ApprovalDecided"
         ? { approved: event.payload.approved, decidedBy: event.payload.decidedBy }
         : event.type === "RecoveryResolved" ? { decision: event.payload.decision } : {};

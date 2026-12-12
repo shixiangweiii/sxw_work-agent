@@ -1203,6 +1203,7 @@ async function main(): Promise<void> {
   {
     // ── N2：连截四次（只读外部状态的批）不算打转
     const d3 = new FakeGuiDriver();
+    d3.fixedFrameSeed = 7;
     const ws = tempWorkspace();
     cleanups.push(ws.cleanup);
     const r3 = rig({ ws: ws.root, driver: d3, script: [turn(shot("q1")), turn(shot("q2")), turn(shot("q3")), turn(shot("q4")), END] });
@@ -1211,23 +1212,30 @@ async function main(): Promise<void> {
 
     // 观察会**重置**计数：[点 A] [截图] [点 A] [截图] [点 A] 不算打转 —— 每次点之前它都重新看过。
     const d4 = new FakeGuiDriver();
+    d4.fixedFrameSeed = 7;
     const A = (id: string): ScriptedTurn => turn(act(id, { action: "left_click", x: 500, y: 250 }));
     const r4 = rig({ ws: ws.root, driver: d4, script: [turn(shot("w0")), A("w1"), turn(shot("w2")), A("w3"), turn(shot("w4")), A("w5"), END] });
     const out4 = await run(r4);
     r4.composed.db.close();
 
-    // 配对（剩余盲区）：「动作 ＋ 截图」完全相同地连做三批，照旧判打转。
+    // 动作和截图同批。两组每次分配新截图 ID，唯一区别是图像字节是否变化。
     const d5 = new FakeGuiDriver();
+    d5.fixedFrameSeed = 7;
     const S = (k: number): ScriptedTurn =>
       turn(act(`s${k}`, { action: "scroll", x: 500, y: 500, direction: "down", amount: 3 }), shot(`ss${k}`));
     const r5 = rig({ ws: ws.root, driver: d5, script: [turn(shot("s0")), S(1), S(2), S(3), S(4), END] });
     const out5 = await run(r5);
     r5.composed.db.close();
+    const d6 = new FakeGuiDriver();
+    const r6 = rig({ ws: ws.root, driver: d6, script: [turn(shot("s0")), S(1), S(2), S(3), S(4), END] });
+    const out6 = await run(r6);
+    r6.composed.db.close();
     const notice = r5.composed.notices.map((n) => `${n.text}\n${n.detail ?? ""}`).join("\n");
 
     fact("连截四次", `${d3.captures.length} 次，结束：${out3.result.terminal.reason}`);
     fact("点 A / 截图 交替", `点了 ${d4.performed.length} 次，结束：${out4.result.terminal.reason}`);
-    fact("同一处「滚动＋截图」连做", `滚了 ${d5.performed.length} 次，结束：${out5.result.terminal.reason}`);
+    fact("同一处滚动，画面不变", `滚了 ${d5.performed.length} 次，结束：${out5.result.terminal.reason}`);
+    fact("同一处滚动，画面变化", `滚了 ${d6.performed.length} 次，结束：${out6.result.terminal.reason}`);
     verdict(
       out3.result.terminal.reason === "COMPLETED" && d3.captures.length === 4 &&
         out4.result.terminal.reason === "COMPLETED" && d4.performed.length === 3,
@@ -1235,8 +1243,11 @@ async function main(): Promise<void> {
     );
     verdict(
       out5.result.terminal.reason === "NO_PROGRESS" && d5.performed.length === 3 &&
-        notice.includes("NO_PROGRESS") && notice.includes("同一处连滚三次"),
-      "配对：「动作 ＋ 截图」完全相同地连做三批仍判打转（豁免只覆盖纯观察的批）—— 剩余盲区在启动提示里如实说了",
+        r5.trace.byType("ProgressWarning").length === 1 &&
+        out6.result.terminal.reason === "COMPLETED" && d6.performed.length === 4 &&
+        !r6.trace.byType("ProgressWarning").length &&
+        notice.includes("NO_PROGRESS") && notice.includes("比较画面内容"),
+      "同一处滚动和截图时，画面不变提示一次后停，画面变化可继续。把观察哈希改成 ref 或常量都会翻红。",
     );
   }
 

@@ -131,8 +131,8 @@ export function createComputerUse(opts: CreateComputerUseOptions): ComputerRunti
         (opts.config.allowBrowsers
           ? "终端、IDE、密码管理器、系统设置永远不能操作（ADR-0013）；浏览器已由 --computer-allow-browsers 显式放开（ADR-0015）。"
           : "终端、IDE、浏览器、密码管理器、系统设置永远不能操作（ADR-0013）。") +
-        "只截图的批次不按入参判原地打转；但「动作 ＋ 截图」完全相同地连做三批（例如同一处连滚三次）" +
-        "仍会被判为原地打转（NO_PROGRESS）并结束 Run。" +
+        "纯截图批次豁免重复检测。动作和截图同批时会比较画面内容。" +
+        "相同操作与观察循环两次会提示换策略，第三次停止（NO_PROGRESS）。" +
         "需要授权时运行 npm run computer:doctor -- --request。",
     },
   ];

@@ -225,9 +225,15 @@ export function renderEvent(e: RunEvent): void {
       );
       break;
 
+    case "ProgressWarning":
+      console.log(
+        `${tag("进展提醒", YELLOW)} 每 ${e.payload.cycleLength} 批操作重复一次，已提示模型换一种策略。`,
+      );
+      break;
+
     case "NoProgressDetected":
       console.log(
-        `${tag("无进展", RED)} ${e.payload.toolName} 连续重复 ${e.payload.repeats} 次 ` +
+        `${tag("无进展", RED)} ${e.payload.cycleLength} 批一轮，重复 ${e.payload.repeats} 次，末批 ${e.payload.toolName} ` +
           `(${e.payload.inputDigest})`,
       );
       break;

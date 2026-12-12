@@ -439,9 +439,11 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
       );
     case "BudgetHardLimitReached":
       return mk(`预算硬墙 ${ev.payload.axis}：${ev.payload.used} / ${ev.payload.limit}`, "ERROR");
+    case "ProgressWarning":
+      return mk(`已提示模型换一种策略。每 ${ev.payload.cycleLength} 批操作重复一次。`, "WARN");
     case "NoProgressDetected":
       return mk(
-        `无进展：${ev.payload.toolName} 连续 ${ev.payload.repeats} 次同样的调用（digest ${ev.payload.inputDigest}）`,
+        `无进展，每 ${ev.payload.cycleLength} 批循环一次，重复 ${ev.payload.repeats} 次，末批 ${ev.payload.toolName}（digest ${ev.payload.inputDigest}）`,
         "ERROR",
       );
     case "RecoveryRequired":

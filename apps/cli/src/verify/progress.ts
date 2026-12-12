@@ -5,7 +5,7 @@
  * 验证：**长任务不被误杀、原地打转会被叫停、人机通道真的通。**
  *
  *   A 段  `ToolProgress` 真的发出并进 Trace；长任务不被步骤级超时误杀
- *   B 段  无进展：同工具同输入同 digest 连续 N 次 → 具名终止
+ *   B 段  无进展：重复操作、观察短循环 → 提示换策略，继续重复时具名终止
  *   C 段  真实慢工具执行中 cancel：transcript 里不存在无 result 的 tool_use
  *   D 段  `request_handoff` → `WAITING_FOR_INTERACTION` 可达；
  *         完成信号**不被当成任务成功**
@@ -69,8 +69,10 @@ async function main(): Promise<void> {
     "长任务会被误杀吗？原地打转叫得停吗？请人接手这条路真的通吗？",
   );
 
+  if (process.argv.includes("--cycles")) return sectionCycles();
   await sectionProgress();
   await sectionNoProgress();
+  await sectionCycles();
   await sectionCancelSlowTool();
   await sectionHandoff();
   await sectionHandoffCrash();
@@ -153,12 +155,6 @@ async function sectionProgress(): Promise<void> {
 /** B 段：无进展被叫停，且是**具名**终止。 */
 async function sectionNoProgress(): Promise<void> {
   section(`B. 无进展：同工具同输入同 digest 连续 ${NO_PROGRESS_THRESHOLD} 次 → 具名终止`);
-  console.log(
-    "   §16.2 的第二种形态（「多个不同调用但外部状态无变化」）**本批明确不做**：\n" +
-      "   判定「外部状态无变化」需要状态观察基础设施，现在没有 ——\n" +
-      "   硬做会造出一个没有判别力的检查，那比不做更糟。\n",
-  );
-
   const ws = tempWorkspace();
   try {
     const trace = new CollectingTraceSink();
@@ -241,6 +237,111 @@ async function sectionNoProgress(): Promise<void> {
   } finally {
     ws.cleanup();
   }
+}
+
+/** 同一工作区只使用真实 list_dir。观察内容来自本地文件，模型只有调用顺序预先指定。 */
+async function sectionCycles(): Promise<void> {
+  section("B2. 观察变化、切换策略、短周期和跨段恢复");
+  const warningText = "请换一种策略";
+  async function trial(pattern: string, changing = false) {
+    const ws = tempWorkspace();
+    const trace = new CollectingTraceSink();
+    const model = new ScriptedModelPort([
+      ...[...pattern].map((path, i) => ({ toolCalls: [{ toolCallId: "cycle" + i, name: "list_dir", input: { path } }] })),
+      { text: "完成", toolCalls: [] },
+    ]);
+    const c = compose({
+      workspaceRoot: ws.root,
+      approvalDecider: async () => ({ approved: false }),
+      trace,
+      modelPortOverride: model,
+    });
+    try {
+      for (const name of ["a", "b", "c"]) mkdirSync(join(ws.root, name));
+      const loop = c.runtime.start(c.makeRunSpec("观察输出是否变化"));
+      let step = await loop.next();
+      while (!step.done) {
+        if (changing && step.value.type === "TurnStarted") {
+          writeFileSync(join(ws.root, "a", "step" + step.value.payload.turn), "变化");
+        }
+        step = await loop.next();
+      }
+      const warnings = trace.byType("ProgressWarning");
+      const firstNotice = model.requestBodies.findIndex((r) => JSON.stringify(r).includes(warningText));
+      const result = {
+        terminal: step.value.terminal.reason,
+        calls: model.turnsConsumed,
+        warnings: warnings.length,
+        period: warnings[0]?.payload.cycleLength,
+        warnedAfter: firstNotice,
+        stopPeriod: trace.byType("NoProgressDetected")[0]?.payload.cycleLength,
+      };
+      fact(pattern + (changing ? "（目录变化）" : ""), JSON.stringify(result));
+      return result;
+    } finally {
+      c.db.close();
+      ws.cleanup();
+    }
+  }
+
+  const changed = await trial("aaaa", true);
+  verdict(changed.terminal === "COMPLETED" && changed.warnings === 0 && changed.calls === 5,
+    "同一路径每轮都有新文件，无误报。把内联正文摘要换成常量会误停。");
+  const switched = await trial("aab");
+  verdict(switched.terminal === "COMPLETED" && switched.warnings === 1 && switched.warnedAfter === 2,
+    "第二次重复后，下一次模型请求看到了换策略提示，改查 b 后能完成。移除请求中的提示正文会翻红。");
+  const two = await trial("abababab");
+  const three = await trial("abcabcabcabc");
+  verdict([two, three].every((r, i) => r.terminal === "NO_PROGRESS" && r.warnings === 1 &&
+    r.period === i + 2 && r.stopPeriod === i + 2 && r.warnedAfter === (i + 2) * 2 && r.calls === (i + 2) * 3),
+    "两批和三批循环只预警一次，第三个周期硬停。将 MAX_CYCLE 改小或去掉相位去重都会翻红。");
+
+  // 关闭真实 SQLite 再装配。覆盖结果已提交但提示未发、提示已送达和停止事件已发出三个退出点。
+  const windows = ["paired", "ProgressWarning", "NoProgressDetected"];
+  const evidence: string[] = [];
+  for (const window of windows) {
+    const ws = tempWorkspace();
+    const trace = new CollectingTraceSink();
+    const connect = (model: ScriptedModelPort) => compose({
+      workspaceRoot: ws.root, trace, modelPortOverride: model, approvalDecider: async () => ({ approved: false }),
+    });
+    const read = (id: string) => ({ toolCalls: [{ toolCallId: id, name: "list_dir", input: { path: "." } }] });
+    const first = connect(new ScriptedModelPort([read("a1"), read("a2"), read("a3")]));
+    try {
+      let id: RunId | undefined;
+      let settled = 0;
+      try {
+        for await (const event of first.runtime.start(first.makeRunSpec("重复检测恢复"))) {
+          id = event.runId;
+          if (event.type === "LoopContinued") settled++;
+          if (event.type === window || (window === "paired" && settled === 2)) break;
+        }
+      } finally {
+        first.db.close();
+      }
+      if (!id) throw new Error("缺少可恢复的 Run");
+      const model = new ScriptedModelPort([read("after-restart")]);
+      const next = connect(model);
+      try {
+        const loop = next.runtime.resume(id);
+        let step = await loop.next();
+        while (!step.done) step = await loop.next();
+        const entries = await next.ports.transcript.readAll(id);
+        const notices = entries.filter((e) => e.message?.origin === "RUNTIME" &&
+          e.message.content.some((b) => b.type === "text" && b.text.includes(warningText)));
+        const budget = (await next.runtime.inspect(id))!.budgetUsage;
+        evidence.push([window, step.value.terminal.reason, model.turnsConsumed, notices.length,
+          trace.byType("ProgressWarning").length, budget.turns, budget.modelCalls, budget.toolCalls].join("/"));
+      } finally {
+        next.db.close();
+      }
+    } finally {
+      ws.cleanup();
+    }
+  }
+  fact("退出点 / 恢复终态 / 恢复调用 / 提示 / 预警 / 总轮次 / 总模型调用 / 总工具调用", evidence.join(" · "));
+  verdict(evidence.every((e, i) => e === [windows[i], "NO_PROGRESS", i === 2 ? 0 : 1, 1, 1, 3, 3, 3].join("/")),
+    "SQLite 重开后预警恰好一次，保留预算，硬停后不再调用模型。移除 facade 中进展窗口恢复会翻红。");
 }
 
 /** C 段：真实慢工具执行中被 cancel，配对不变量守住。 */
