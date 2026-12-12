@@ -1,0 +1,244 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  ArrowUp, ChartColumn, Check, ChevronDown, Files, FileText, Gauge, ListChecks, LoaderCircle, MessageSquarePlus,
+  NotebookPen, Plus, ShieldCheck, ShieldQuestion, Square, X, Zap,
+} from "lucide-react";
+import type { UiConversation, UiRunDetail, UiStateResponse } from "../../web-api.js";
+import { Menu } from "./controls.js";
+import { BudgetForm, BudgetMenu, LongWarning, type BudgetChoice } from "./BudgetControls.js";
+import { api, errorText, runPath } from "./api.js";
+
+const suggestions = [
+  { label: "整理会议纪要", Icon: NotebookPen, prompt: "请整理项目中的会议记录，提炼关键结论，按负责人和截止时间列出待办事项。" },
+  { label: "分析数据", Icon: ChartColumn, prompt: "请分析项目中的数据文件，总结主要趋势和异常，列出支持结论的关键数据。" },
+  { label: "撰写周报", Icon: FileText, prompt: "根据本周项目资料撰写工作周报，包含已完成的工作、待解决的问题和下周计划。" },
+  { label: "梳理文件", Icon: Files, prompt: "请盘点项目文件，按主题整理一份目录索引，并标注可能重复或过期的内容。先不要修改文件。" },
+];
+
+const modes = {
+  DEFAULT: { name: "默认审批", Icon: ShieldCheck, help: "项目内可逆写入自动放行，执行命令等需要确认。" },
+  CONFIRM: { name: "逐次确认", Icon: ShieldQuestion, help: "逐次询问需要审批的操作。" },
+  AUTO: { name: "自动批准", Icon: Zap, help: "自动放行一般操作，要求逐次确认的操作仍需批准。" },
+};
+interface QueueItem { text: string; cursor: number; runId: string }
+
+export function Composer({ state, task, last, active, choose, refresh, toast, busy, lock, scrollDown }: {
+  state: UiStateResponse; task?: UiConversation; last?: UiRunDetail; active?: string;
+  choose: (next?: UiConversation) => void; refresh: () => Promise<UiStateResponse | undefined>;
+  toast: (message: string) => void; busy: boolean; lock: (value: boolean) => void; scrollDown: () => void;
+}) {
+  const { service, activeWorkspaceId } = state;
+  const key = "atlas.draft." + activeWorkspaceId + "." + (task?.id || "new");
+  const [text, setText] = useState(() => sessionStorage.getItem(key) || "");
+  const [queued, setQueued] = useState<QueueItem | null>(() => JSON.parse(sessionStorage.getItem(key + ".pending") || "null"));
+  const [modelChoice, setModelChoice] = useState(service.endpoint);
+  const [budget, setBudget] = useState<BudgetChoice>({});
+  const [showBudget, setShowBudget] = useState(false);
+  const [meeting, setMeeting] = useState(false);
+  const [sending, setSending] = useState(false);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const live = !!active && task?.runIds.at(-1) === active;
+  const otherLive = !!active && !live;
+  const resumable = !!task && !live && !["COMPLETED", "FAILED"].includes(task.status);
+  const meetingMode = !task && meeting && !!service.meetingTask;
+  const content = meetingMode ? service.meetingTask! : text;
+  const mode = modes[service.approvalModeId];
+  const selected = service.modelOptions.find((option) => option.endpoint === modelChoice)!;
+  const canSend = content.trim() && !sending && !busy && !otherLive && !resumable &&
+    !(live && queued?.runId === active) && (live || selected.available);
+  const currentModel = live ? last?.spec.modelId : selected.modelId;
+  const customLimits = !!budget.limits && Object.keys(budget.limits).length > 0;
+  const long = (budget.mode ?? service.budgetMode) === "UNLIMITED";
+  const guard = budget.guardFailures ?? service.longGuardFailures;
+
+  function updateDraft(value: string) {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+    setText(value);
+  }
+
+  // 插话的 HTTP 成功只代表入队。只有后续 transcript 确认接收，才清除待送达记录。
+  useEffect(() => {
+    if (!queued || !last || queued.runId !== last.runId) return;
+    if (last.timeline.some((e) => e.kind === "USER_MESSAGE" && e.origin === "INTERJECTION" &&
+        e.source.sequence > queued.cursor && e.text.endsWith(queued.text)) ||
+        last.earlierInterjections?.some((e) => e.sequence > queued.cursor && e.text.endsWith(queued.text))) {
+      sessionStorage.removeItem(key + ".pending");
+      setQueued(null);
+    }
+  }, [last, queued, key]);
+
+  useLayoutEffect(() => {
+    const input = textarea.current;
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+  }, [content, live, resumable]);
+  useEffect(() => {
+    if (matchMedia("(pointer:fine)").matches && !document.querySelector("dialog[open]")) textarea.current?.focus();
+  }, []);
+
+  function insert(value: string) {
+    setMeeting(false);
+    updateDraft(text ? text.trimEnd() + "\n" + value : value);
+    textarea.current?.focus();
+  }
+
+  function clearSentDraft() {
+    // 等 POST 返回时，用户可能已经离开，又回来输入了另一份草稿。
+    if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
+    if (mounted.current) setText("");
+  }
+
+  async function send() {
+    if (!canSend) return;
+    const message = content.trim();
+    setSending(true);
+    lock(true);
+    scrollDown();
+    try {
+      if (live && active) {
+        const pending = { runId: active, cursor: last?.cursor ?? 0, text: message };
+        await api(runPath(active) + "/interject", { method: "POST", body: { text: message, activeWorkspaceId } });
+        setQueued(pending);
+        sessionStorage.setItem(key + ".pending", JSON.stringify(pending));
+        clearSentDraft();
+        await refresh();
+      } else {
+        const result = await api<{ conversationId: string }>("/api/runs", { method: "POST", body: {
+          activeWorkspaceId, expectedApprovalMode: service.approvalModeId, conversationId: task?.id, ...(meetingMode ? { meeting: true } : { task: message }),
+          modelSelection: { endpoint: selected.endpoint, modelId: selected.modelId },
+          budgetMode: budget.mode, expectedBudgetVersion: service.budgetVersion,
+          guardFailures: long ? guard : undefined,
+          budgets: customLimits ? budget.limits : undefined,
+        } });
+        if (!meetingMode) clearSentDraft();
+        setModelChoice(service.endpoint);
+        setBudget({});
+        setMeeting(false);
+        const next = await refresh();
+        const submitted = next?.conversations.find((c) => c.id === result.conversationId);
+        if (!mounted.current) return;
+        if (submitted) choose(submitted);
+        else toast("已提交，正在重新读取任务列表。请勿重复发送。");
+      }
+    } catch (e) {
+      toast(errorText(e));
+      await refresh();
+    } finally {
+      setSending(false);
+      lock(false);
+      textarea.current?.focus();
+    }
+  }
+
+  async function command(path: string, body = {}) {
+    lock(true);
+    try {
+      await api(path, { method: "POST", body });
+    } catch (e) {
+      toast(errorText(e));
+    } finally {
+      await refresh();
+      lock(false);
+    }
+  }
+
+  const approvalMenu = <Menu label="审批方式" trigger={<><mode.Icon /><span>{mode.name}</span><ChevronDown className="tiny" /></>}
+    align="left" above className={"tool approval " + service.approvalModeId} disabled={busy || otherLive}>
+    <div className="menu-caption">当前项目的审批方式 · 更改后立即生效</div>
+    {Object.entries(modes).map(([id, item]) =>
+      <button key={id} onClick={() => void command("/api/approval-mode", { mode: id, activeWorkspaceId, expectedApprovalMode: service.approvalModeId })}>
+        <item.Icon /><span>{item.name}<small>{item.help}</small></span>
+        {service.approvalModeId === id && <Check className="checkmark" />}
+      </button>)}
+  </Menu>;
+  const awaiting = live && queued?.runId === active;
+  const receipt = queued && <div className="pending-note">
+    <span title={queued.text}>{awaiting ? "等待下一轮接收" : "尚未确认送达"} · {queued.text}</span>
+    <button title={awaiting ? "取回一份副本，不撤销正在排队的补充说明。请勿重复发送。" : "取回未送达的文字"}
+      onClick={() => {
+        insert(queued.text);
+        sessionStorage.removeItem(key + ".pending");
+        setQueued(null);
+        if (awaiting) toast("已取回副本。原消息仍可能送达，请核对后再发送。");
+      }}>{awaiting ? "取回副本" : "放回草稿"}</button>
+  </div>;
+
+  if (resumable || (task?.meeting && !live)) return <>
+    {receipt}
+    <div className="readonly paused-controls">
+      {approvalMenu}
+      <span>{task?.status === "BUDGET_REQUIRED" ? "已保存进度，请在对话中处理预算。"
+        : task?.status === "RECOVERY_REQUIRED" ? "请先核实上次操作的结果。"
+        : resumable ? "可以恢复原任务，或新建一条对话。" : "会后跟进使用固定任务。"}</span>
+      <button className="secondary" onClick={() => choose()}>新建任务</button>
+    </div>
+  </>;
+
+  return <div className="composer-area">
+    {receipt}
+    {!live && long && <LongWarning guard={guard} setGuard={(value) => setBudget({ mode: "UNLIMITED", guardFailures: value })} />}
+    {meetingMode && <div className="meeting-note">
+      <strong>会后跟进 · 钉钉待办</strong>
+      <button className="icon" aria-label="取消会后跟进" onClick={() => setMeeting(false)}><X /></button>
+      <p>读取 minutes.md、corrections.md，将覆盖 plan.md 和 report.json。每笔创建待办都要你确认。</p>
+    </div>}
+    <div className="composer">
+      <textarea ref={textarea} rows={1} data-testid="composer" aria-label="任务内容"
+        value={content} readOnly={meetingMode || sending}
+        placeholder={live ? "补充说明，将在下一轮送达…" : task ? "继续对话…" : "描述任务，交给 Atlas 处理…"}
+        onChange={(e) => updateDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          void send();
+        }} />
+      <div className="toolbar">
+        {!live && <Menu label="快捷任务和执行预算" trigger={<Plus />} align="left" above className="icon add-option">
+          <div className="menu-caption">快捷任务</div>
+          {suggestions.map(({ Icon, label, prompt }) => <button key={label} onClick={() => insert(prompt)}><Icon />{label}</button>)}
+          {!task && service.meetingTask && <button onClick={() => setMeeting(true)}><ListChecks />会后跟进 · 钉钉待办</button>}
+          <hr />
+          <button onClick={() => setShowBudget(true)}><Gauge />本次执行预算{customLimits && " · 已调整"}</button>
+        </Menu>}
+        {approvalMenu}
+        {!live && <BudgetMenu service={service} choice={budget} setChoice={setBudget}
+          customize={() => setShowBudget(true)} busy={busy} />}
+        <div className="spacer" />
+        {live ? <>
+          <span className="running-model ellipsis">{currentModel}</span>
+          {text.trim() && <button data-testid="send" className="icon submit" disabled={!canSend}
+            title="发送补充说明" onClick={() => void send()}><MessageSquarePlus /></button>}
+          <button className="icon submit" title="停止执行" aria-label="停止执行" data-testid="stop"
+            disabled={busy} onClick={() => void command(runPath(active!) + "/cancel")}><Square fill="currentColor" size={13} /></button>
+        </> : <>
+          <Menu label="选择模型" above className="tool model-picker" disabled={busy}
+            trigger={<><span className="ellipsis">{currentModel}</span><ChevronDown className="tiny" /></>}>
+            <div className="menu-caption">下一次执行使用的模型</div>
+            {service.modelOptions.map((m) =>
+              <button key={m.endpoint} disabled={!m.available} onClick={() => setModelChoice(m.endpoint)}>
+                <span>{m.label} · {m.modelId}
+                  <small>{m.available ? [m.profileId + " · " + m.confidence, ...m.notices.map((n) => n.text)].join("\n") : m.reason}</small>
+                </span>{m.endpoint === selected.endpoint && <Check className="checkmark" />}
+              </button>)}
+          </Menu>
+          <button className="icon submit" aria-label="发送" data-testid="send" disabled={!canSend}
+            title={otherLive ? "请等待当前任务结束" : "发送 · Enter"} onClick={() => void send()}>
+            {sending ? <LoaderCircle className="rotate" /> : <ArrowUp strokeWidth={2.4} />}
+          </button>
+        </>}
+      </div>
+    </div>
+    {!task && !meetingMode && <div className="suggestions">
+      {suggestions.map(({ Icon, label, prompt }) =>
+        <button key={label} onClick={() => insert(prompt)}><Icon />{label}</button>)}
+    </div>}
+    {showBudget && <BudgetForm service={service} limits={budget.limits} close={() => setShowBudget(false)} save={setBudget} />}
+  </div>;
+}

@@ -22,13 +22,14 @@
  */
 
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   asId,
   executionPrivilegeOf,
-  readBudgetAxes,
+  type BudgetDecision,
   readBudgetLimits,
   readRunFacts,
   ToolRegistry,
@@ -56,21 +57,27 @@ import {
   type ComposeOptions,
   type EndpointChoice,
 } from "../../cli/src/compose.js";
+import { executionPlan, type BudgetOptions } from "../../cli/src/execution-budgets.js";
 import { readModelInvocationAudit } from "../../cli/src/model-audit/file-store.js";
 import { FileTraceSink } from "../../cli/src/trace/file-sink.js";
 import type {
   UiArtifactRecord,
+  UiExecutionPreferences,
   UiModelInvocationAudit,
   UiPending,
   UiRunDetail,
   UiRunListItem,
   UiServiceInfo,
-} from "./api-types.js";
+} from "../../web-api.js";
 import type { ModelCatalog } from "./model-catalog.js";
 import { PendingHub, type PendingAnswer } from "./human-channels.js";
+import { ConversationConflict, Conversations } from "./conversations.js";
+import { loadTraceEvents, loadTraceOutcome } from "./trace-window.js";
 import { projectTimeline, projectTurns } from "./projection.js";
 
 export interface RunHostOptions {
+  executionDefaults: () => UiExecutionPreferences;
+  budgetOptions?: BudgetOptions;
   workspaceRoot: string;
   dbPath: string;
   modelCatalog: ModelCatalog;
@@ -179,6 +186,7 @@ const STARTING = "\u0000starting";
 type EventListener = (e: RunEvent) => void;
 
 export class RunHost {
+  readonly conversations: Conversations;
   private readonly db: Composed["db"];
   private readonly defaultEnvironment: Composed;
   private readonly environments = new Map<string, Composed>();
@@ -232,6 +240,7 @@ export class RunHost {
     this.db = openWorkspaceDb(opts.dbPath);
     try {
       this.defaultEnvironment = this.environment(opts.modelCatalog.defaultEndpoint);
+      this.conversations = new Conversations(opts.workspaceRoot, opts.dbPath, this.defaultEnvironment.ports);
     } catch (error) {
       this.db.close();
       throw error;
@@ -317,6 +326,12 @@ export class RunHost {
     return this.opts.executionPrivilege ?? "SANDBOXED";
   }
 
+  checkApprovalMode(expected: ApprovalMode): void {
+    if (this.approvalMode !== expected) {
+      throw new ConversationConflict("审批方式已在其他页面更改，请重新确认后再操作。");
+    }
+  }
+
   /**
    * 拨审批档位。**立刻对正在跑的 Run 生效**（decider 每次调用重新读）。
    *
@@ -385,7 +400,14 @@ export class RunHost {
 
   // ──────────────────────────────────────────────────────────── 只读
 
+  // 每次提交和每次读取都按当前用户偏好计算，不依赖已缓存的模型装配。
+  budgetPlan(defaults = this.opts.executionDefaults()) {
+    return executionPlan(defaults, this.opts.composeOverrides?.budgetOverrides, this.opts.budgetOptions);
+  }
+
   info(): UiServiceInfo {
+    const { budgetDefaults, budgetMode, budgetModeSource, budgetVersion, select } = this.budgetPlan();
+    const { budgetPolicy } = select({}, { mode: "UNLIMITED" });
     /**
      * 【定】读 `composed.tools`，**不要**在这里重算成
      * `composeOverrides?.tools ?? DEFAULT_TOOLS`。
@@ -430,32 +452,26 @@ export class RunHost {
       // 而界面上那个「起步价」是给人读的过拟合警报。
       fixedOverheadTokens: new ToolRegistry(tools).fixedOverheadTokens(),
       notices: this.defaultEnvironment.toolNotices,
-      /**
-       * 「下一个 Run 的默认预算」—— 界面「新任务」栏那几个输入框的占位值。
-       *
-       * 【定】走 `readBudgetLimits`（它自己跑在 `readBudgetAxes` 上），
-       * **不在这里另拼一张表**。默认值必须与真正会撞的墙来自同一处，
-       * 否则会出现「表单说默认 20，实际在 30 撞墙」这种绿灯下看不出来的不一致。
-       *
-       * 【定】它与详情页的 `budgetAxes` 是**两个事实**，不要合并：
-       * 那边是「这个 Run 冻结的限额与用掉多少」，这边是「下一个 Run 起步用什么」。
-       * 调大 `--max-turns` 之后两者会不一样，而那正是正确的。
-       */
-      budgetDefaults: readBudgetLimits(this.defaultEnvironment.startupBudgets).map(
-        ({ axis, field, limit, unit }) => ({
-          axis: String(axis),
-          field: String(field),
-          ...(limit === undefined ? {} : { limit }),
-          unit,
-        }),
-      ),
+      budgetDefaults, budgetMode, budgetModeSource, budgetVersion,
+      longGuardFailures: budgetPolicy.guardFailures, onBudgetExhausted: budgetPolicy.onExhausted,
       traceDir: this.opts.traceDir,
     };
   }
 
   async listRuns(limit = 50): Promise<UiRunListItem[]> {
-    const rows = await this.defaultEnvironment.runtime.list(limit);
-    return rows.map((r) => ({
+    return (await this.activity(limit)).runs;
+  }
+
+  /** 不能在最近 50 条里查找。旧执行也可打开，其他目录即便共享数据库也不可见。 */
+  async ownsRun(runId: string): Promise<boolean> {
+    const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
+    return this.conversations.inWorkspace(spec?.workspace?.workspaceId);
+  }
+
+  /** 两个面板必须来自同一次查询；长时间等待审批的 Run 即使排到窗口外也要能跳回。 */
+  async activity(limit = 50) {
+    const { rows, conversations } = await this.conversations.list();
+    const runs: UiRunListItem[] = rows.filter((r, i) => i < limit || this.isLive(r.runId)).map((r) => ({
       runId: String(r.runId),
       status: r.status,
       task: r.task,
@@ -463,6 +479,7 @@ export class RunHost {
       updatedAt: r.updatedAt,
       liveInThisProcess: this.isLive(String(r.runId)),
     }));
+    return { runs, conversations };
   }
 
   pending(runId?: string): UiPending[] {
@@ -496,23 +513,40 @@ export class RunHost {
    * 「事件 0 条」，那是**如实降级**：时间线还在（transcript 有），
    * 但每轮的帧构成、usage、审批决策都看不到。不要靠推算把它们补出来（不得绕过 #6）。
    */
-  async detail(runId: string): Promise<UiRunDetail | undefined> {
+  async detail(runId: string, recentTurns?: number): Promise<UiRunDetail | undefined> {
     const id = asId<RunId>(runId);
     const spec = await this.defaultEnvironment.ports.runs.getRunSpec(id);
     if (!spec) return undefined;
 
-    const snapshot = await this.defaultEnvironment.runtime.inspect(id);
+    const transcript = this.defaultEnvironment.ports.transcript;
+    const entries = recentTurns && transcript.readForInspection
+      ? await transcript.readForInspection(id) : await transcript.readAll(id);
+    const snapshot = await this.defaultEnvironment.runtime.inspect(id, entries);
     if (!snapshot) return undefined;
 
-    const entries = await this.defaultEnvironment.ports.transcript.readAll(id);
     const live = this.runs.get(runId);
     const traceFile = this.traceFileFor(runId);
-    const events = this.eventsFor(runId);
+    // 截断只能在成对工具结果之后，保留原始任务以区分用户插话和系统提示。
+    // 预算和恢复读取的仍是完整事实，不把窗口内用量当成累计用量。
+    const earlierTurns = recentTurns ? Math.max(0, snapshot.turnCount - recentTurns) : 0;
+    const since = earlierTurns ? entries.findLast((entry) =>
+      entry.message?.origin === "TOOL" && entry.message.turn <= earlierTurns)?.sequence ?? 0 : 0;
+    const visible = since ? entries.filter((entry) =>
+      entry.sequence > since || (entry.message?.origin === "USER" && entry.message.turn === 0)) : entries;
+    // 切走任务后刚被接收的插话可能已滚出窗口，必须保留独立的送达证据。
+    const earlierInterjections = since ? entries.flatMap(({ sequence, message }) =>
+      sequence <= since && message?.origin === "USER" && message.turn > 0
+        ? [{ sequence, text: message.content.flatMap((c) => c.type === "text" ? [c.text] : []).join("") }]
+        : []) : undefined;
+    const events = this.eventsFor(runId, since);
     const artifacts = await this.defaultEnvironment.ports.artifacts.listByRun(id);
 
-    const input = { entries, events };
+    const input = { entries: visible, events };
     const timeline = projectTimeline(input);
-    const turns = projectTurns(input);
+    // 窗口从上一批结果之后开始，其 LoopContinued 仍在事件流里。逐轮投影
+    // 从首个 TurnStarted 开始，避免孤立的迁移被渲染成虚假的第 0 轮。
+    const firstStart = since ? events.findIndex((event) => event.type === "TurnStarted") : 0;
+    const turns = projectTurns({ entries: visible, events: firstStart < 0 ? [] : events.slice(firstStart) });
 
     /**
      * 【定】用 `snapshot.status`，**不再第二次查库、也不发明默认值**。
@@ -528,7 +562,8 @@ export class RunHost {
     const status = snapshot.status;
     // CANCELLED 可以继续。运行中和待核实的段都没有结算，不能把旧段的结果呈现为本段结果。
     const settled = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
-    const outcome = settled ? live?.outcome ?? loadTraceOutcome(traceFile) : undefined;
+    // 暂停后可改用 CLI 执行后续段，旧 Web 缓冲的取消结果必须让位给最新 footer。
+    const outcome = settled ? loadTraceOutcome(traceFile) ?? live?.outcome : undefined;
     /**
      * 【定】`RECOVERY_REQUIRED` 的项优先从 **transcript 的 RUN_META** 读。
      *
@@ -543,32 +578,22 @@ export class RunHost {
         ? (facts?.recoveryItems ?? live?.recoveryItems ?? [])
         : (outcome?.recoveryItems ?? []);
 
-    const cursor = Math.max(
-      0,
-      ...entries.map((e) => e.sequence),
-      ...events.map((e) => e.sequence),
-    );
-
-    /**
-     * 【定】终态 Run 的墙钟要**冻住**，不能每刷新一次涨一点。
-     *
-     * `totalWallClockMs` 的读数是 `now - startedAt`，而 `now` 原本传的是
-     * `clock.now()` —— 于是一个三天前跑完的 Run，今天打开会显示「总墙钟 3 天」，
-     * 甚至在结束之后才越过预算墙。它不再是任何时点的事实。
-     * 冻结点取**最后一条事实的时刻**（事件或 transcript 条目），那是真的。
-     */
-    const terminal = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
-    const lastFactAt = Math.max(
-      spec.createdAt,
-      ...events.map((e) => e.occurredAt),
-      ...entries.map((e) => e.createdAt),
-    );
-    const budgetNow = terminal ? lastFactAt : this.defaultEnvironment.ports.clock.now();
+    // 不对超长任务的事件数组做 Math.max(...events)，避免超过参数个数上限。
+    const cursor = Math.max(entries.at(-1)?.sequence ?? 0, events.at(-1)?.sequence ?? 0);
+    const { axes, ...budget } = snapshot.budget;
+    const displayArtifacts = artifacts.map(toUiArtifact);
+    if (budget.checkpoint) {
+      for (const item of displayArtifacts) {
+        if (item.path) item.drift = await this.checkFile(item);
+      }
+    }
 
     return {
       runId,
       status,
       task: spec.input.task,
+      history: spec.input.history,
+      historyOmitted: spec.input.historyOmitted,
       liveInThisProcess: this.isLive(runId),
       /**
        * 【定】原样来自 `inspect()`，一个数都不重算（不得绕过 #6）。
@@ -582,16 +607,13 @@ export class RunHost {
         resumeBranchCounts: snapshot.resumeBranchCounts,
         unmetCauseCounts: snapshot.unmetCauseCounts,
       },
-      // 【定】八条轴走 Runtime 的 readBudgetAxes —— 与 checkBudgets 同一张表。
-      // 自己拼会把 inputTokens 拼成 usage.inputTokens（该读 billed），
-      // 而那个错误不会有任何征兆。见那个函数的注释。
-      budgetAxes: readBudgetAxes({
-        usage: snapshot.budgetUsage,
-        consecutiveFailures: snapshot.consecutiveFailures,
-        budgets: spec.budgets,
-        // 终态 Run 冻在最后一条事实的时刻，见上面 budgetNow 的说明。
-        now: budgetNow,
-      }),
+      // 限额已含批准的追加，不得用原始 RunSpec 覆盖。冻结值另列用于审计。
+      budgetAxes: axes,
+      budget: {
+        ...budget,
+        policy: { ...budget.policy, softLimitRatio: spec.budgets.softLimitRatio },
+        originalAxes: readBudgetLimits(spec.budgets, spec.budgetPolicy),
+      },
       spec: {
         runSpecId: String(spec.id),
         /**
@@ -618,9 +640,11 @@ export class RunHost {
             : {}),
         },
       },
+      earlierTurns: since ? earlierTurns : 0,
+      earlierInterjections,
       timeline,
       turns,
-      artifacts: artifacts.map(toUiArtifact),
+      artifacts: displayArtifacts,
       recovery: {
         items: recoveryItems.map((i) => ({
           what: i.what,
@@ -854,17 +878,46 @@ export class RunHost {
     };
   }
 
+  // 暂停时只核对已登记的文件。大归档流式读，文件版本未变化时不反复计算。
+  private readonly checked = new Map<string, { signature: string; hash: string }>();
+  private async checkFile(item: UiArtifactRecord): Promise<UiArtifactRecord["drift"]> {
+    const target = resolve(this.opts.workspaceRoot, item.path!);
+    try {
+      if (!isInsideWorkspace(this.opts.workspaceRoot, target)) return "UNAVAILABLE";
+      const file = lstatSync(target, { bigint: true });
+      if (!file.isFile() || file.nlink !== 1n) return "UNAVAILABLE";
+      if (file.size !== BigInt(item.sizeBytes)) return "CHANGED";
+      const signature = [file.ino, file.size, file.ctimeNs, file.mtimeNs].join("/");
+      let known = this.checked.get(target);
+      if (known?.signature !== signature) {
+        const digest = createHash("sha256");
+        for await (const chunk of createReadStream(target)) digest.update(chunk);
+        known = { signature, hash: digest.digest("hex") };
+        if (this.checked.size >= 128) this.checked.clear();
+        this.checked.set(target, known);
+      }
+      if (known.hash !== item.contentHash) return "CHANGED";
+    } catch {
+      return "UNAVAILABLE";
+    }
+  }
+
   /**
    * 两条轨道里的事件：**盘上 trace ∪ 本进程缓冲**，按 sequence 去重。
    *
    * 【定】去重靠 D-2 的全局单调序列。同一条事件在两处出现是正常的
    * （当前段既进缓冲也落盘），它们是同一条 —— 取先见到的那一份即可。
    */
-  private eventsFor(runId: string): RunEvent[] {
+  private eventsFor(runId: string, since = 0, tail?: number): RunEvent[] {
     const merged = new Map<number, RunEvent>();
-    for (const e of loadTraceEvents(this.traceFileFor(runId))) merged.set(e.sequence, e);
-    for (const e of this.runs.get(runId)?.events ?? []) merged.set(e.sequence, e);
-    return [...merged.values()].sort((a, b) => a.sequence - b.sequence);
+    const live = this.runs.get(runId)?.events ?? [];
+    // 内存窗口足够覆盖游标时，实时 UI 可直接取尾段。重启后或更早的请求回到 JSONL。
+    if (!this.isLive(runId) || !live.length || !since || live[0]!.sequence > since) {
+      for (const e of loadTraceEvents(this.traceFileFor(runId), since, tail)) merged.set(e.sequence, e);
+    }
+    for (const e of live) if (e.sequence > since) merged.set(e.sequence, e);
+    const result = [...merged.values()].sort((a, b) => a.sequence - b.sequence);
+    return tail ? result.slice(-tail) : result;
   }
 
   // ────────────────────────────────────────────────────────── 生命周期
@@ -890,7 +943,9 @@ export class RunHost {
     budgetOverrides?: Readonly<Record<string, unknown>>,
     endpoint = this.opts.modelCatalog.defaultEndpoint,
     meeting = false,
-  ): Promise<{ runId: string }> {
+    conversationId?: string,
+    appBudget = this.budgetPlan().select(budgetOverrides),
+  ): Promise<{ runId: string; conversationId: string }> {
     // 【定】同步占位再 await —— 见 claimForeground 的 TOCTOU 说明。
     this.claimForeground(STARTING);
     /**
@@ -913,12 +968,13 @@ export class RunHost {
       // 【定】入口身份从这里传进去。此前 makeRunSpec 写死 CLI，
       // 于是 Web 起的 Run 在 RunSpec 里自称 CLI，而 trace header 写着 web。
       const environment = this.environment(endpoint, meeting);
-      const spec: RunSpec = environment.makeRunSpec(task, "WEB", budgetOverrides);
+      const initial = environment.makeRunSpec(task, "WEB", undefined, appBudget);
+      const spec = conversationId ? await this.conversations.followUp(initial, conversationId) : initial;
       this.foregroundEnvironment = environment;
       this.pendingSpec = spec;
       const gen = environment.runtime.start(spec);
       const r = await this.drive(gen);
-      return r;
+      return { ...r, conversationId: conversationId ?? r.runId };
     } catch (err) {
       this.releaseForeground(STARTING);
       throw err;
@@ -932,17 +988,22 @@ export class RunHost {
     runId: string,
     recoveryDecision?: "CONTINUE" | "ABORT",
     recoveryNote?: string,
+    budgetDecision?: BudgetDecision,
   ): Promise<{ runId: string }> {
     this.claimForeground(runId);
     try {
       const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
       if (!spec) throw new Error(`找不到 Run：${runId}`);
+      this.conversations.requireOpen(spec.origin.kind === "WEB" ? spec.origin.conversationId ?? runId : runId);
       this.specCache.set(runId, spec);
       const { endpointId, modelId } = spec.agentSpec.model;
       const endpoint = this.opts.modelCatalog.forResume(endpointId, modelId);
       const environment = this.environment(endpoint, spec.agentSpec.agentSpecId === MEETING_AGENT);
       this.foregroundEnvironment = environment;
+      // 恢复时按当前展示的审批档位继续，不复活上一段授予的临时自动批准。
+      this.revokeRunElevation(runId);
       const gen = environment.runtime.resume(asId<RunId>(runId), {
+        ...(budgetDecision ? { budgetDecision } : {}),
         ...(recoveryDecision ? { recoveryDecision } : {}),
         ...(recoveryNote ? { recoveryNote } : {}),
       });
@@ -971,14 +1032,15 @@ export class RunHost {
   }
 
   interject(runId: string, text: string): void {
-    if (this.foregroundHolder === runId) {
-      this.foregroundEnvironment?.runtime.interject(asId<RunId>(runId), text);
+    if (this.foregroundHolder !== runId || !this.foregroundEnvironment || !this.isLive(runId)) {
+      throw new ConversationConflict("当前执行已结束或切换，补充内容未送达。");
     }
+    this.foregroundEnvironment.runtime.interject(asId<RunId>(runId), text);
   }
 
   /** SSE 订阅。先补发 `since` 之后的缓冲事件，再挂上实时监听。 */
-  subscribe(runId: string, since: number, fn: EventListener): () => void {
-    for (const e of this.eventsSince(runId, since)) fn(e);
+  subscribe(runId: string, since: number, fn: EventListener, tail?: number): () => void {
+    for (const e of this.eventsFor(runId, since, tail)) fn(e);
     let set = this.listeners.get(runId);
     if (!set) {
       set = new Set();
@@ -990,7 +1052,7 @@ export class RunHost {
 
   eventsSince(runId: string, since: number): RunEvent[] {
     // 与 detail() 同一条并集路径 —— 否则 SSE 重放会缺前段（见 eventsFor）。
-    return this.eventsFor(runId).filter((e) => e.sequence > since);
+    return this.eventsFor(runId, since);
   }
 
   /**
@@ -1067,10 +1129,7 @@ export class RunHost {
   private claimForeground(runId: string): void {
     const holder = this.foregroundHolder;
     if (holder) {
-      throw new Error(
-        `已有一个 Run 在跑（${holder}）。§6.4：同时只允许一个前台 Run。\n` +
-          `等它结束，或在界面上取消它（取消后状态会变成 CANCELLED）。`,
-      );
+      throw new ConversationConflict("已有一个 Run 在跑，请等待它结束或先停止该任务。");
     }
     // 同步占位。resume 已知 runId 就用它；start 还不知道，先占一个哨兵，
     // 等第一个事件到达再换成真的 runId（见 drive()）。
@@ -1215,6 +1274,8 @@ export class RunHost {
    * 而一个盲着做出的决策不是决策。CLI 那边一直是打出来的（`main.ts` 收尾处）。
    */
   private settleRecord(record: LiveRun, result: DriveResult): void {
+    // 额度确认只授权资源使用，不把前一执行段的临时免打扰带入续跑。
+    if (result.terminal.reason === "BUDGET_REQUIRED") this.revokeRunElevation(record.runId);
     record.terminalReason = result.terminal.reason;
     record.outcome = result.outcome;
     const items = result.terminal.recoveryItems;
@@ -1272,7 +1333,10 @@ export class RunHost {
      * 正文。塞进重连缓冲的后果是：断线重连的人要把打字动画重看一遍，
      * 而缓冲区会被一堆几十字节的增量撑爆。
      */
-    if (e.type !== "ModelStreamDelta") rec.events.push(e);
+    if (e.type !== "ModelStreamDelta") {
+      rec.events.push(e);
+      if (rec.events.length > 4096) rec.events.splice(0, 1024);
+    }
     for (const fn of this.listeners.get(runId) ?? []) fn(e);
     try {
       this.sinkFor(rec, profile).emit(e);
@@ -1406,42 +1470,6 @@ function toUiArtifact(r: {
     ...(r.verifyDetail ? { verifyDetail: r.verifyDetail } : {}),
     createdAt: r.createdAt,
   };
-}
-
-/**
- * 从 trace JSONL 读回事件。坏行忽略 —— 一行坏了不该让整个文件读不出来。
- *
- * 【定】**跳过 `ModelStreamDelta`，与内存缓冲同一条规则。**
- *
- * 缓冲刻意排除了 delta（见 `onEvent`），而这条读取路径原本不排除，
- * 于是点开一个历史 Run（`selectRun` 固定 `since=0`）会把整场历史的
- * 打字增量逐条重放给客户端 —— 实测一个真实 Run 里 **148 / 365 是 delta**，
- * 客户端会先闪一个装着全部历史正文的「正在输出」框，并为每一条重渲一次时间线。
- * 两条读取路径的规则不一致，本身就是一个会被下一个人踩到的坑。
- */
-function loadTraceEvents(path: string): RunEvent[] {
-  if (!existsSync(path)) return [];
-  const out: RunEvent[] = [];
-  for (const row of readJsonl(path)) {
-    const r = row as { kind?: string; type?: string };
-    if (r.kind !== "event") continue;
-    if (r.type === "ModelStreamDelta") continue;
-    const { kind: _kind, ...rest } = r as Record<string, unknown>;
-    out.push(rest as unknown as RunEvent);
-  }
-  return out;
-}
-
-/** footer 里的 outcome。历史 Run（本进程没跑过）唯一的结算来源。 */
-function loadTraceOutcome(path: string): RunOutcome | undefined {
-  if (!existsSync(path)) return undefined;
-  let found: RunOutcome | undefined;
-  for (const row of readJsonl(path)) {
-    const r = row as { kind?: string; outcome?: RunOutcome | null };
-    if (r.kind === "header") found = undefined;
-    if (r.kind === "footer") found = r.outcome ?? undefined;
-  }
-  return found;
 }
 
 function readJsonl(path: string): unknown[] {

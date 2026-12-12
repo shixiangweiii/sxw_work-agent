@@ -24,3 +24,6 @@ node_modules
 # eval:suite 的 trial artifact（trace / manifest / report.json）。
 # 是证据不是源码 —— 要留档请显式复制到 评测/ 下。
 .workagent-eval
+
+# 前台静态构建产物
+/apps/workagent-ui/dist/

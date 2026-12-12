@@ -358,7 +358,7 @@ async function main(): Promise<void> {
    * 这一半此前没做：Eval 只能跑主力端点，而 manifest 里记的是写死的 "eval"。
    * 校验函数与 CLI 共用一个（见 compose.ts 的说明）。
    */
-  const endpoint = parseEndpointArg(argv);
+  const endpoint = parseEndpointArg(argv, "bailian");
 
   const outDir = join(REPO_ROOT, ".workagent-eval", new Date().toISOString().replace(/[:.]/g, "-"));
   mkdirSync(outDir, { recursive: true });

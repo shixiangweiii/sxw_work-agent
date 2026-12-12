@@ -98,6 +98,8 @@ export interface ContextItem {
  * 阈值判断必须先扣除它，否则「还剩多少上下文可用」算错。
  */
 export interface ContextFrame {
+  /** 一次性收尾请求。协议层省略全部工具，Runtime 仍在执行前拒绝任何工具块。 */
+  summaryOnly?: boolean;
   id: ContextFrameId;
   runId: RunId;
   invocationId: ModelInvocationId;
@@ -110,6 +112,8 @@ export interface ContextFrame {
   /** 必须同时覆盖推理与正文 —— 实测推理可以吃光整个输出预算且接口返回成功。 */
   reservedOutputTokens: number;
   trustSummary: TrustSummary;
+  /** 与历史块同时生成，仅记录出处，便于核对重启和压缩后的帧，Trace 不复制历史正文。 */
+  history?: { runIds: string[]; omitted: number; truncatedRuns: number };
   /**
    * 本帧真的会装进请求的图像，按 ref 索引（ADR-0013）。
    *

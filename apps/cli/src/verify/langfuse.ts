@@ -153,8 +153,9 @@ async function verifyEntrypoints(canary: string) {
     writeFileSync(join(root, ".env"), "dashscope_model=" + template.modelId +
       "\ndashscope_api_key=fake-only\ndashscope_base_url_Anthropic=" + provider.baseUrl);
     const opts = { cwd: root, env: { PATH: process.env.PATH, HOME: root, WORKAGENT_LANGFUSE: "1" } };
+    // 该夹具只提供百炼声明和回环地址，显式选用维护它的协议基线。
     const args = (app: string, ...rest: string[]) =>
-      ["--import", "tsx", "apps/" + app + "/src/main.ts", "--workspace", workspace, "--approval", "auto", ...rest];
+      ["--import", "tsx", "apps/" + app + "/src/main.ts", "--workspace", workspace, "--endpoint", "bailian", "--approval", "auto", ...rest];
     const web = spawn(process.execPath, args("workagent-service"), { ...opts, stdio: ["ignore", "pipe", "pipe"] });
     const closed = once(web, "close");
     let output = "";

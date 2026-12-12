@@ -31,11 +31,12 @@ import {
   parseComputerFlags,
 } from "@workagent/tools-computer";
 import { assertKnownArgs, argValue } from "../../cli/src/entry-args.js";
+import { executionPlan, parseBudgetOptions } from "../../cli/src/execution-budgets.js";
 import { startService } from "./server.js";
-import { selectStartupWorkspace } from "./workspace-registry.js";
+import { selectStartupWorkspace, WorkspaceRegistry } from "./workspace-registry.js";
 
 const serviceFlags = {
-  valueFlags: ["port"],
+  valueFlags: ["port", "budget-mode", "on-budget", "failure-guard"],
   // Web 审批在浏览器里，允许桌面工具点击浏览器会让模型触及自己的审批卡。
   rejected: new Map([["computer-allow-browsers",
     "Web 入口不接受 --computer-allow-browsers：审批卡显示在浏览器里。需要 GUI 操作浏览器请用 CLI 入口（npm run dev），见 ADR-0015。",
@@ -50,7 +51,10 @@ const serviceFlags = {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   assertKnownArgs(argv, serviceFlags);
-  const registryFile = resolve(REPO_ROOT, DEFAULT_STATE_DIR, "workspaces.json");
+  const registryFile = process.env.WORKAGENT_PREFERENCES_FILE ?? resolve(REPO_ROOT, DEFAULT_STATE_DIR, "workspaces.json");
+  const budgetOptions = parseBudgetOptions((key) => argValue(argv, key));
+  const budgetOverrides = parseBudgetFlags(argv);
+  executionPlan(new WorkspaceRegistry(registryFile).preferences().execution, budgetOverrides, budgetOptions);
   const requestedWorkspace = argValue(argv, "workspace");
   const workspaceRoot = selectStartupWorkspace({
     registryFile,
@@ -139,12 +143,13 @@ async function main(): Promise<void> {
       workspaceRoot,
       endpoint,
       approvalMode,
+      budgetOptions,
       executionPrivilege,
       // `--max-turns` 等八条轴：这是**启动档**（每个新 Run 的默认预算）。
       // 界面「新任务」栏里的输入框压在它之上，逐 Run 生效。
       composeOverrides: {
         mcp, dws,
-        budgetOverrides: parseBudgetFlags(argv),
+        budgetOverrides,
         ...(computerDriver ? { computer: { config: computerConfig, driver: computerDriver } } : {}),
         ...(cloudSandboxConfig ? { cloudSandbox: { config: cloudSandboxConfig } } : {}),
       },
@@ -181,15 +186,9 @@ async function main(): Promise<void> {
         // 用户很容易以为旁边那条也是 —— 而它不是（随 RunSpec 冻结）。
         console.log(`            执行特权随 Run 冻结，界面上改不了；要换请重启并调整 --sandbox。`);
       }
-      /**
-       * 预算：只打**被覆盖的**轴，与 CLI 同一条口径。
-       * 默认值不打（界面「预算」页与每个 Run 冻结的 spec 上都查得到）。
-       */
-      const budgetLine = info.budgetDefaults
-        .filter((a) => a.axis in parseBudgetFlags(argv))
-        .map((a) => `${a.field} ${a.limit}`)
-        .join("，");
-      if (budgetLine) console.log(`budget    : ${budgetLine}（启动档，界面上可逐 Run 再改）`);
+      console.log("budget   : " + (info.budgetMode === "UNLIMITED"
+        ? "长任务，无累计预算上限，模型调用可持续产生费用"
+        : info.budgetDefaults.map((a) => a.field + " " + (a.limit ?? "不限")).join("，")));
       if (computerDriver) {
         console.log(
           `computer  : ${computerConfig.level === "control" ? "可截图、可操作" : "只能截图"}` +
@@ -202,7 +201,7 @@ async function main(): Promise<void> {
         // 终端照旧全打。折叠是**界面**的处置 —— 顶栏只有几行高，scrollback 没有上限。
         if (n.detail) console.log(`  ${n.detail}`);
       }
-      console.log(`\n白盒界面已启动，用浏览器打开（**这个 URL 带着会话 Token，别贴出去**）：\n`);
+      console.log(`\nAtlas 工作台已启动，用浏览器打开（**这个 URL 带着会话 Token，别贴出去**）：\n`);
       console.log(`  \x1b[36m${svc.url}\x1b[0m\n`);
       console.log(`Ctrl+C 停止。停止时正在跑的 Run 会被取消（等人的请求一并中断）。`);
 

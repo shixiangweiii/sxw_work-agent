@@ -9,7 +9,9 @@
  * 出问题时分得清是存储还是 Runtime。
  */
 
+import { randomUUID } from "node:crypto";
 import {
+  BudgetDecisionConflict,
   makeRunFactsEntry,
   rebuildFromEntries,
   type TranscriptAppend,
@@ -20,6 +22,7 @@ import {
   type TranscriptStorePort,
 } from "@workagent/harness-runtime";
 import { inTransaction, type Db } from "./db.js";
+import { FactsWriter, restoreFacts } from "./facts-codec.js";
 
 interface Row {
   run_id: string;
@@ -29,7 +32,24 @@ interface Row {
   created_at: number;
 }
 
+// 一个进程可能重建 Web 服务但不退出，同 PID 的旧连接若已关闭，不再占有执行权。
+const localOwners = new Map<string, Db>();
+type SegmentOwner = { pid: number; token: string; released?: true };
+
+function ownerAlive(owner: SegmentOwner): boolean {
+  if (owner.released) return false;
+  if (owner.pid === process.pid) return localOwners.get(owner.token)?.isOpen === true;
+  try {
+    // 信号 0 只查进程是否存在；永不因审批耗时长而抢走仍在使用的执行权。
+    process.kill(owner.pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 export class SqliteTranscriptStore implements TranscriptStorePort {
+  private readonly factsWriter = new FactsWriter();
   constructor(private readonly db: Db) {}
 
   /**
@@ -77,25 +97,77 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
   }
 
   async append(entry: TranscriptAppend): Promise<number> {
-    // 只提交结果会让恢复错过拒批事实。只提交结算则会在下一次重放时重复累计。
-    const write = () => {
-      const { pairedFacts, runId, createdAt } = entry;
-      const sequence = this.allocate(runId, 0, pairedFacts ? 2 : 1);
-      this.insert(entry, sequence);
-      if (!pairedFacts) return sequence;
-      const lastSequence = sequence + 1;
-      this.insert(makeRunFactsEntry(runId, { ...pairedFacts, lastSequence }, createdAt), lastSequence);
-      return lastSequence;
-    };
-    return inTransaction(this.db, write);
+    return this.writeEntry(entry);
   }
 
-  private insert(entry: Omit<TranscriptEntry, "sequence">, sequence: number): void {
+  async beginBudgetSegment(
+    entry: TranscriptAppend & { budgetTransition: NonNullable<TranscriptAppend["budgetTransition"]> },
+    insertRun?: () => void,
+  ) {
+    const owner: SegmentOwner = { pid: process.pid, token: randomUUID() };
+    const sequence = this.writeEntry({ ...entry, meta: { ...entry.meta, budgetOwner: owner } }, true, insertRun);
+    localOwners.set(owner.token, this.db);
+    return {
+      sequence,
+      release: async (now: number) => {
+        try {
+          if (this.db.isOpen && localOwners.has(owner.token)) {
+            this.writeEntry({
+              runId: entry.runId, kind: "RUN_META", createdAt: now,
+              meta: { metaKind: "BUDGET_SEGMENT_RELEASED", budgetOwner: { ...owner, released: true } },
+            });
+          }
+        } finally {
+          localOwners.delete(owner.token);
+        }
+      },
+    };
+  }
+
+  private writeEntry(entry: TranscriptAppend, claim = false, insertRun?: () => void): number {
+    // 只提交结果会让恢复错过拒批事实。只提交结算则会在下一次重放时重复累计。
+    let committed: (() => void) | undefined;
+    const write = () => {
+      insertRun?.();
+      const { pairedFacts, runId, createdAt, budgetTransition: transition } = entry;
+      if (transition) {
+        const expected = transition.expectedSequence ?? null;
+        const result = this.db.prepare(
+          `UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ? AND status = ?
+             AND (? IS NULL OR ? = COALESCE((SELECT MAX(sequence) FROM transcript_entries WHERE run_id = ?), 0))`,
+        ).run(transition.to, createdAt, runId, transition.from, expected, expected, runId);
+        if (result.changes !== 1) throw new BudgetDecisionConflict("预算状态已变化，请刷新后确认");
+        if (claim) {
+          // 已在同一写事务取得 CAS，才检查持有者。另一进程不能在检查和写入之间再认领。
+          const row = this.db.prepare(
+            `SELECT json_extract(payload_json, '$.meta.budgetOwner') AS owner
+               FROM transcript_entries WHERE run_id = ? AND json_type(payload_json, '$.meta.budgetOwner') = 'object'
+               ORDER BY sequence DESC LIMIT 1`,
+          ).get(runId) as { owner: string } | undefined;
+          if (row && ownerAlive(JSON.parse(row.owner))) {
+            throw new BudgetDecisionConflict("任务仍有执行者，请勿重复恢复");
+          }
+        }
+      }
+      const sequence = this.allocate(runId, 0, pairedFacts ? 2 : 1);
+      committed = this.insert(entry, sequence);
+      if (!pairedFacts) return sequence;
+      const lastSequence = sequence + 1;
+      committed = this.insert(makeRunFactsEntry(runId, { ...pairedFacts, lastSequence }, createdAt), lastSequence);
+      return lastSequence;
+    };
+    const last = inTransaction(this.db, write);
+    committed?.();
+    return last;
+  }
+
+  private insert(entry: Omit<TranscriptEntry, "sequence">, sequence: number) {
+    const encoded = this.factsWriter.encode(entry, sequence);
     const payload = JSON.stringify({
       message: entry.message,
       compactSummary: entry.compactSummary,
       compactKept: entry.compactKept,
-      meta: entry.meta,
+      meta: encoded?.meta ?? entry.meta,
     });
 
     this.db
@@ -105,6 +177,7 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(String(entry.runId), sequence, entry.kind, payload, entry.createdAt);
+    return encoded?.committed;
   }
 
   async rebuildMessages(runId: RunId): Promise<ContextMessage[]> {
@@ -118,7 +191,20 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
            FROM transcript_entries WHERE run_id = ? ORDER BY sequence ASC`,
       )
       .all(String(runId)) as unknown as Row[];
-    return rows.map((r) => toEntry(r));
+    return restoreFacts(rows.map((r) => toEntry(r)));
+  }
+
+  async readForInspection(runId: RunId): Promise<TranscriptEntry[]> {
+    // rebuildFromEntries 只取最新的压缩快照。旧边界仍占一个序号和条目，
+    // 避免长对话每次刷新都解码成百上千份已经过期的消息副本。
+    const rows = this.db.prepare(
+      "SELECT run_id, sequence, kind, created_at, " +
+      "CASE WHEN kind = 'COMPACT_BOUNDARY' AND sequence < " +
+      "(SELECT MAX(sequence) FROM transcript_entries WHERE run_id = ? AND kind = 'COMPACT_BOUNDARY') " +
+      "THEN '{}' ELSE payload_json END AS payload_json " +
+      "FROM transcript_entries WHERE run_id = ? ORDER BY sequence ASC",
+    ).all(runId, runId) as unknown as Row[];
+    return restoreFacts(rows.map(toEntry));
   }
 
   async lastSequence(runId: RunId): Promise<number> {

@@ -64,7 +64,7 @@ export type { McpConnection, McpToolDef } from "./client.js";
  *   detail —— 用到时才展开的（工具原名清单，写 `tools` 段时照着填）。
  *
  * 【定】这个形状在 `apps/cli/src/compose.ts`（`Notice`）与
- * `apps/workagent-service/src/api-types.ts`（`UiNotice`）各有一份**结构相同**的
+ * `apps/web-api.ts`（`UiNotice`）各有一份**结构相同**的
  * 声明。不是疏忽：依赖方向是 `apps → tools`，反过来 import 会破坏分层，
  * 而三个字段的形状用结构类型对齐已经足够。改任一处要三处一起改。
  * ══════════════════════════════════════════════════════════════════════

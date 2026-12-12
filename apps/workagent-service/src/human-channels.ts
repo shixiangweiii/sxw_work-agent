@@ -36,7 +36,7 @@ import type { ComputerApprovalView } from "@workagent/tools-computer";
 import { describeCloudShellForApproval } from "@workagent/tools-cloud-sandbox";
 import { stripUnsafeDisplayChars } from "../../cli/src/compose.js";
 import type { ApprovalMode } from "../../cli/src/compose.js";
-import type { UiPending } from "./api-types.js";
+import type { UiPending } from "../../web-api.js";
 
 export type PendingAnswer =
   | { kind: "APPROVAL"; approved: boolean; reason?: string }

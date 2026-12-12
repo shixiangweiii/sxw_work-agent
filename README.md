@@ -2,7 +2,7 @@
 
 自建生产级 Agent Harness。学习导向，个人使用。
 
-**2026-12-12 · 阶段 4 已开展第二个办公案例。** 多模型 CLI 与白盒界面共用消息级恢复、预算、审批、交付验证和进展检查。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
+**2026-12-12 · 阶段 4 已开展第二个办公案例。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
 
 历史实测覆盖百炼、DeepSeek、跨进程恢复、Web 多轮任务、浏览器、真实桌面键盘操作和云沙箱。范围和限制见[10 月集成报告](sxw_aicoding/验收报告/2026-10-16-Atlas集成fcsandbox全量验收报告.md)。下文列出的日常回归使用本地替身。
 
@@ -11,27 +11,45 @@
 ## 快速开始
 
 ```bash
-npm install
+npm ci
 npm run typecheck
 
-npm run ui        # 白盒界面：打印一个带会话 Token 的 loopback URL，用浏览器打开
+npm run ui        # 构建工作台并启动本地服务，浏览器打开终端打印的链接
 npm run dev -- --task "看看根目录里有什么，然后写一份 summary.txt"   # 终端入口
 ```
 
-两个入口是**同一套装配**：同一个 `compose()`、同一份工具集、同一个自动放行档位、
-同一个库、同一个 trace 文件。差别只有一个 —— **「人在哪」**。
+### Atlas 工作台
 
-左上角可以**选目录、新建 / 切换工作空间**（一个 workspace 一套存储；跨 workspace
-恢复旧 Run 会被 Runtime 的一致性闸门拒绝 —— 换根意味着后续所有相对路径的读写
-都会落到另一个目录）。
+打开终端打印的本地 URL。页面会把 Token 从地址栏移到当前标签页的会话存储。请勿分享启动链接。服务重启后使用新链接。Web 和 CLI 共用同一套工具、执行与恢复机制。
 
-界面默认视图不是聊天气泡，是**一次 Run 的解剖**：时间线（两条轨道按统一序列合并）／
-逐轮解剖（帧构成 · usage · stopReason · 具名迁移）／预算八轴／产物（含第二层验证）／
-Trace（原始 JSONL 按段分组）／恢复（§18.2 三条分支的命中次数与决策按钮）。
+1. 通过左栏「项目」旁的文件夹加号新建项目。只填名称时默认使用 `~/Atlas/项目名`，也可直接填写已有目录的完整路径。项目对应一个本地工作空间。重命名只改显示名，从列表移除会保留文件和历史。
+2. 点击「新建任务」，用自然语言描述工作。Enter 发送，Shift + Enter 换行。输入框下的快捷任务可填入办公提示词。预算菜单可以切换执行模式，「＋」菜单提供本次执行预算和已启用的预设。
+3. 在同一项目中可以查看其他对话、编辑独立草稿，点击运行提示返回等待处理的任务。整个服务同时推进一个前台执行，结束或停止后才能切换项目。历史按项目保存，草稿保存在当前标签页。
+4. 执行中发送的是补充说明。界面在服务端接收前显示「等待下一轮接收」。如果执行先结束，可取回未确认送达的文字。审批、提问、人工接管和外部写入结果核实各自有操作卡。
+5. 在对话里阅读结果、展开执行步骤、预览已交付文件。右上角「执行详情」列出预算、全部产物、本次带入的对话信息。点每次回复下的状态可以查看对应的执行。「打开白盒检查器」可直接定位到该 Run，查看完整时间线、逐轮解剖、调用审计、Trace 和恢复记录。
+6. 通过任务的「…」菜单改名或归档。⌘K / Ctrl+K 按标题搜索当前项目，结果含归档任务。可用 ⌘N / Ctrl+N 新建任务，浏览器占用时可试 ⌘⇧O / Ctrl+Shift+O 或直接点「新建任务」。
+7. 「设置」可切换外观、修改新项目默认目录、启用开发者模式。偏好随工作区注册表保存，重启改变服务端口后仍有效。开发者模式在每次回答下方显示 Run 编号、模型调用和 Token 用量。
 
-需要根目录 `.env` 提供百炼 Anthropic 形状的凭证（已 gitignore）：
+只体验界面时可用 `npm run ui:demo`。该入口使用临时项目、本地模型替身和受限工具，预置三条中文任务。输入「整理会议纪要」可体验文件审批与交付，输入「确认偏好」可体验提问和接手。演示默认在临时目录内工作，停止后自动清理该目录。手动添加其他目录仍然能产生真实写入，请使用测试目录。
+
+### 持续对话与执行边界
+
+- 每个普通任务是一条对话。首个 Run 的 ID 也是对话 ID，原有独立 Run 可直接查看。已完成或失败后追问会新建 Run。取消或中断后通过「恢复执行」续跑原 Run，待核实的外部操作需要明确的人工决策。归档后需先取消归档。受限的会后跟进预设保留独立执行边界。
+- 每次追问按同一项目和对话选取最近 6 次执行。每次保留首条用户消息、最近 3 条插话（各 512 字符）、末次回复（2,048 字符）和最近 4 条产物引用（各 256 字符）。详情标明截断和省略数量。原始记录仍可浏览。旧工具参数、推理原文、单次授权不会作为历史协议重放。
+- 这些摘录作为低信任参考块和当次任务分开，随 RunSpec 一并冻结，参与预算计算。更换模型前请注意历史内容也会发送到新端点。Trace 记录引用的 Run 编号及截断数量。文件预览按登记编号读取，磁盘内容变化时会提示。
+- `GET /api/state` 返回活动项目的 `conversations`，`runs` 仍是最近 50 次及当前执行。`POST /api/runs` 可带 `conversationId` 与 `activeWorkspaceId` 追问，返回 `runId`、`conversationId`。`PATCH /api/conversations/:id` 可改 `title` 或 `archived`，改名和归档写入项目的 `.workagent/conversations.json`。
+- 两个 Web 视图在提交、恢复、更改审批方式和应答时携带 `expectedApprovalMode` 和 `activeWorkspaceId`。其他标签页改变了项目或审批档位时，服务返回 409，请重新核对。全局审批档位对接下来的操作生效，切换工作区时回到服务启动值。执行沙箱只能通过启动参数设置。
+
+### 模型配置
+
+日常 Web 与 CLI 默认使用 DeepSeek 的 Anthropic 兼容端点。根目录 `.env` 需提供所选端点的配置。显式传 `--endpoint bailian` 可选百炼。
 
 ```
+deepseek_base_url_Anthropic=...
+deepseek_model=deepseek-flash
+deepseek_api_key=...
+
+# 可选的百炼配置
 dashscope_base_url_Anthropic=...
 dashscope_model=qwen3.7-plus
 dashscope_api_key=...
@@ -47,7 +65,7 @@ dashscope_api_key=...
 
 ### 网页按任务选择模型
 
-在「新任务 → 本次任务模型」选择百炼或 DeepSeek。每个端点展示根 `.env` 配置的一个模型，运行 `npm run ui` 时默认选中百炼，运行 `npm run ui -- --endpoint deepseek` 时默认选中 DeepSeek。提交成功后表单恢复到服务默认项。选择器下方显示本次所选模型的声明 ID、可信度和已知限制。已创建的 Run 会保存自己的模型，服务重启后点击恢复仍使用原端点和原模型。配置改动在重启服务后生效；原配置不可用时，恢复会提示原因。
+在工作台输入框右下角或白盒「本次任务模型」选择百炼或 DeepSeek。每个端点展示根 `.env` 配置的一个模型，运行 `npm run ui` 时默认选中 DeepSeek，运行 `npm run ui -- --endpoint bailian` 时默认选中百炼。提交成功后表单恢复到服务默认项。模型菜单显示本次所选模型的声明 ID、可信度和已知限制。已创建的 Run 会保存自己的模型，服务重启后点击恢复仍使用原端点和原模型。配置改动在重启服务后生效；原配置不可用时，恢复会提示原因。
 
 `GET /api/state` 的 `service.modelOptions` 提供候选项和不可用原因。`POST /api/runs` 可传 `"modelSelection": {"endpoint": "deepseek", "modelId": "deepseek-flash"}`，省略时使用服务默认项。
 
@@ -123,7 +141,7 @@ npm run meeting -- --workspace /path/to/meeting --dws-config .workagent-state/dw
 npm run ui -- --workspace /path/to/meeting --dws-config .workagent-state/dws.local.json
 ```
 
-Web 要勾选「会后跟进 · 钉钉待办」，勾选后可预览固定的任务说明。预设只在 DWS 读写模式和沙箱开启时可用。切换工作区后重新选择。API 提交时传 `meeting: true` 和从 `GET /api/state` 读取的 `activeWorkspaceId`，省略自由文本。工作区变化返回 HTTP 409，防止旧标签页提交到其他目录。普通自由文本任务仍使用完整的日常工具表。
+工作台在新任务输入框的「＋」菜单选择「会后跟进 · 钉钉待办」，白盒使用对应的勾选项。选中后可预览固定的任务说明。预设只在 DWS 读写模式和沙箱开启时可用。切换工作区后重新选择。API 提交时传 `meeting: true` 和从 `GET /api/state` 读取的 `activeWorkspaceId`，省略自由文本。工作区变化返回 HTTP 409，防止旧标签页提交到其他目录。普通自由文本任务仍使用完整的日常工具表。
 
 预设只允许读这四个文件、写后两份产物，只能取回本 Run 的资源。Shell、桌面、云沙箱、MCP 不进入该 Run。Web 服务已配置的 MCP 进程仍会在服务启动时运行。计划须先核验，拟新增行格式为 `- [ ] 标题 | 2027-01-18T16:00:00+08:00`，无截止时间用「无」。审批不接受同批多笔、同一 Run 已拒绝的标题或与计划不符的时间。清单查询失败后，本次跟进停止创建。受限装配还会检查同名项，另一客户端仍可能在最后的查询与创建之间并发写入。恢复时沿用原模型、DWS 和预设，CLI 使用 `npm run meeting -- --workspace ... --dws-config ... --resume <runId>`。遇到 `RECOVERY_REQUIRED` 先人工核对远端，再决定继续或中止。
 
@@ -223,51 +241,54 @@ npm run ui  -- --computer view --computer-apps TextEdit  # 只截图、不操作
 > ⚠️ 本机没有隔离层：一次误点就是真实后果；截图会发往模型端点且无法脱敏；屏幕上的文字可能是提示注入。
 > 前台模式下请不要同时使用电脑。
 
-### 八条预算轴与最大 token
+### 执行预算、检查点及长任务
 
-CLI 和 Service 启动参数可以覆盖新 Run 的默认预算；白盒界面的“新任务 → 预算”可以继续做
-逐 Run 覆盖：
+在工作台「设置 → 全局执行预算」修改偏好，保存后所有项目的新执行立即使用新值。普通追问会开启一次新执行。输入框旁的预算菜单可为下次发送单独选择标准、长任务或自定义预算。白盒同样显示生效上限和来源。
 
-```bash
---max-turns <整数>
---max-wallclock <毫秒>
---max-total-wallclock <毫秒>
---max-model-calls <整数>
---max-tool-calls <整数>
---max-billed-input-tokens <整数>
---max-output-tokens <整数>
---max-consecutive-failures <整数>
-```
+Web 和日常 CLI 共用本机 `.workagent-state/workspaces.json` 中的 `preferences.execution`，可用 `WORKAGENT_PREFERENCES_FILE` 指定其他注册表路径。预算逐项采用「应用内置 → 全局设置 → 显式启动参数 → 本次执行覆盖」的顺序。留空表示继承。显式给出 `--max-*` 会选择标准模式，和显式 `--budget-mode unlimited` 同时传入会报错。独立 Eval 和底层替身脚本不自动读取个人偏好。
 
-未覆盖时采用以下生产默认值；`maxTotalWallClockMs` 刻意没有默认值，因为它包含进程停机时间：
+| 标准预算 | 日常默认 | CLI 参数 |
+|---|---:|---|
+| 最大轮次 | 40 | `--max-turns` |
+| 活跃执行时间 | 30 分钟 | `--max-wallclock` |
+| 总耗时（包括等待和停机） | 未设上限 | `--max-total-wallclock` |
+| 模型调用次数 | 60 | `--max-model-calls` |
+| 工具调用次数 | 150 | `--max-tool-calls` |
+| 计费输入 Token | 1,500,000 | `--max-billed-input-tokens` |
+| 累计输出 Token | 200,000 | `--max-output-tokens` |
+| 连续失败次数 | 3 | `--max-consecutive-failures` |
 
-| 预算轴 | 默认值 |
-|---|---:|
-| turns | 20 |
-| active wall-clock | 600,000 ms |
-| total wall-clock | 不设置 |
-| model calls | 40 |
-| tool calls | 100 |
-| billed input tokens | 1,500,000 |
-| output tokens | 200,000 |
-| consecutive failures | 3 |
+限额和增量为正整数。时间在界面按秒填写，CLI 和 HTTP 按毫秒传输。`--max-output-tokens` 是累计输出，单次请求的 `max_tokens` 由上下文策略控制。Token 按回包计入，工具按完整批次结算，一批可能越过限额。活跃时长和总耗时还会对在途模型调用设置截止时间。待用户决定期间活跃时间停止累计，总耗时继续增长。
 
-除 consecutive failures（只设硬限制，避免小整数阈值产生噪音）外，所有已设置轴在 80% 时
-发软提醒；各轴到 100% 时触发硬限制。
+#### 达到预算上限
 
-例如：
+标准模式默认在 80% 提醒，在需要下一轮而已触及资源上限时保存进度并询问。可配置预警比例和默认追加轮次（初始 10），或选择耗尽后直接结束。连续失败、无进展、上下文不足、供应商配额耗尽和结果待核实有各自的处置，追加资源不会越过这些限制。
+
+- **暂停并询问**时，任务进入 `BUDGET_REQUIRED`，停止调用模型和工具，释放 Web 执行位置。用户可切换项目、处理其他任务或重启服务。回到原任务可查看受限项、已生成产物和新的有效额度。
+- **追加并继续**沿用同一 Run、上下文、模型和已配对的执行结果。比如 20/20 追加 10 轮后是 20/30。若多项同时触顶，每项新增后的上限都须高于已用量。默认预算变更不会修改暂停的任务。
+- **仅总结**只在轮次是唯一受限项时提供。额外授权一次纯文字调用，不提供工具，结果按有限完成处理。若进程在授权落盘后中断，无法确认请求是否发出时不会自动重复调用。
+- **转为长任务**解除本 Run 的累计预算。**稍后处理**保留当前检查点。**结束本次执行**保留已有文件，按预算耗尽结算为终态。旧版本已经进入 `FAILED` 的任务不会被重新激活。
+- **长任务**不设累计轮次、时长、模型调用、工具调用、计费输入及输出上限，仍然计量，模型调用可能持续产生费用。连续失败保护默认保留，可在长任务中单独关闭。无进展检测、人工停止、操作审批、沙箱、上下文窗口、单步超时与外部服务限制继续生效。一次仅运行一个前台任务。关闭服务会中断执行。
+
+#### 命令行与调试
 
 ```bash
-npm run ui -- --max-turns 40
-npm run dev -- --max-turns 40 --max-output-tokens 300000 --task "抓取网页并整理结果"
+npm run ui -- --max-turns 50 --on-budget ask
+npm run dev -- --budget-mode unlimited --task "逐个核对当前目录中的报告，生成汇总"
+npm run dev -- --budget-mode standard --on-budget stop --max-turns 10 --task "列出项目文件"
+
+# 暂停后使用终端显示的 Run ID、检查点 ID、工作目录和原入口参数
+npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision extend --add-budget turns=10,modelCalls=10
+npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision summary
+npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision unlimited
+npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision stop
 ```
 
-所有值必须是大于 0 的整数，非法参数会在服务或 Run 启动前失败。合并顺序是
-`DEFAULT_BUDGETS ← 启动参数 ← 本次 Run 覆盖`，最终预算随 RunSpec 冻结。因此，给
-`--resume` 同时传一个更大的 `--max-turns` 不能挽救已经撞墙的旧 Run；resume 仍使用原预算。
+TTY 也可在提示时输入 `+10`、`turns=5,modelCalls=5`、`summary`、`unlimited` 或 `stop`，直接回车保留暂停。非交互式入口打印续跑命令后退出，AUTO 也不会替人追加。长任务用 `--failure-guard on|off` 控制连续失败保护。普通 `--resume` 不接受 `--max-*`。
 
-> `--max-output-tokens` 限制的是**整个 Run 累计产生的输出 token**，不是单次模型请求里的
-> Anthropic `max_tokens`。单次请求的输出预留目前仍由 Context Policy 决定，没有独立 CLI 参数。
+`GET /api/state` 提供 `budgetDefaults`、`budgetMode` 和 `budgetVersion` 等服务信息。新任务与保存设置时带 `expectedBudgetVersion`。预算决策通过 `POST /api/runs/:id/budget` 传入 `activeWorkspaceId`、`expectedApprovalMode`、`checkpointId` 及 `decision`（EXTEND / SUMMARY / UNLIMITED / STOP）。EXTEND 可传 `increments`，UNLIMITED 可传 `guardFailures`。过时或重复的检查点返回冲突。授权记录通过 SQLite 事务与状态一起写入，保留原始 RunSpec 及决策前后额度。预算授权不改变审批方式和沙箱。
+
+工作台默认读取最近 40 轮，按需加载更早步骤。白盒保留完整执行记录。Trace 是诊断来源，恢复使用 SQLite。工作台与白盒都可追溯调整时间、修订号及检查点。已登记文件若在暂停后发生变化，预算卡会提示原验证状态失效。
 
 ### 其余入口
 
@@ -275,7 +296,7 @@ npm run dev -- --max-turns 40 --max-output-tokens 300000 --task "抓取网页并
 npm run dev -- --list-runs                        # 库里有哪些 Run
 npm run dev -- --resume <runId>                   # 接上一个没跑完的 Run
 npm run dev -- --resume <runId> --recovery-decision CONTINUE --recovery-note "已人工确认"
-npm run dev -- --endpoint deepseek --task "..."   # 换对照端点（受枚举约束，拼错立刻失败）
+npm run dev -- --endpoint bailian --task "..."   # 换对照端点（受枚举约束，拼错立刻失败）
 npm run dev -- --mcp-config ./my-mcp.json --task "..."  # 使用其他 MCP 配置
 ```
 
@@ -300,12 +321,19 @@ RUNNING 敲一句话回车 = 插话；等审批时回车 = 应答；等接管时
 
 ---
 
-## 23 条验收脚本
+## 30 条验收脚本
 
 不写单测（D-25）。验收以**可运行脚本**交付，输出可读证据供人判断，与 Spike 0 的探针形态一致。
 
 ```bash
-npm run verify:all                 # 23 条脚本；每条打印可读证据与判据合计
+npm run verify:conversations       # 会话、隔离、压缩、重启、回环模型请求和过时审批
+npm run verify:workspace           # 构建并用真实 Chromium 验证前台，需要 Playwright Chromium 或系统 Chrome
+npm run verify:budget-resume       # 同 Run 持久检查点、追加、竞态、宕机与时限
+npm run verify:budget-cli          # CLI 子进程与本地回环 Provider
+npm run verify:budget-workspace    # 双视图浏览器预算流程
+npm run verify:long-run            # 1,000 轮、重启、压缩、分页与回放
+npm run verify:long-context        # DeepSeek 协议保留上下文硬限
+npm run verify:all                 # 30 条脚本，每条打印可读证据与判据合计
 ```
 
 | 脚本 | 挂了意味着 |
@@ -316,6 +344,11 @@ npm run verify:all                 # 23 条脚本；每条打印可读证据与�
 | `verify:compact` | Compact 有实现但没真跑过 |
 | `verify:persistence` | 真 `kill -9` 之后只凭 SQLite 接不上 |
 | `verify:budget` | 八条预算轴有一条撞不到墙，或墙钟没扣掉等待 |
+| `verify:budget-resume` | 预算检查点、跨进程续跑、总结限制、授权事务或长任务保护失效 |
+| `verify:budget-cli` | 默认模型、命令行预算与跨进程追加不一致 |
+| `verify:budget-workspace` | 工作台或白盒的设置、预算决策、多轴与跨页提示失效 |
+| `verify:long-run` | 千轮执行的计量、压缩、分页、取消或恢复失效 |
+| `verify:long-context` | 长任务错误忽略模型上下文硬限，或误报为可以追加的预算 |
 | `verify:crash` | 三个崩溃窗口 × 三条恢复分支有缺口 |
 | `verify:drift` | 端点漂移检测或 resume 端点一致性闸门失效 |
 | `verify:tools` | 边界破了，或工具声明与实现对不上 |
@@ -323,6 +356,8 @@ npm run verify:all                 # 23 条脚本；每条打印可读证据与�
 | `verify:artifact` | 大结果外置取不回来，或产物验不出真假 |
 | `verify:progress` | 长任务被误杀、原地打转叫不停、人机通道不通 |
 | `verify:ui` | ★阶段 4：Layer 2 开始推进执行语义、投影自己算数、本地通信边界破了、自动放行的正分支回退、失败的 resume 留幻影、或 RECOVERY_REQUIRED 的项看不见 |
+| `verify:conversations` | 追问历史串线、投影不一致、跨次授权、重启丢失或过时操作未被拒绝 |
+| `verify:workspace` | 工作台浏览器内的创建、审批、交付、追问、恢复、白盒定位或窄屏交互失效 |
 | `verify:mcp` | ★ADR-0011：MCP 跑进 Runtime、默认档不保守、开放 schema 被裁剪、分页/失败分流/生命周期/resume 漂移处理失效 |
 | `verify:computer` | ★ADR-0013：图像没进 `tool_result` 或无 vision 也发图、图像 token 算错、活图窗口逐张移出、坐标换算错、执行前复核 / 白名单 / 安全输入失守、失败后同批照常执行、审计落了图像字节、resume 不说「核对不了」；同批截图顶替了复核依据、审批批的应用与执行的应用不是同一个、取消之后照样投递、拖拽终点不比画面、审批只给半截文字、vision 改了照样 resume、助手重连吞掉响应；全程假驱动，不截真屏、不动鼠标 |
 | `verify:cloud` | 云沙箱的配置、出网约束、审批、执行或恢复观察失效（本地假池） |
@@ -333,6 +368,8 @@ npm run verify:all                 # 23 条脚本；每条打印可读证据与�
 | `verify:plan` | 计划更新、强制压缩、跨进程恢复或工具声明校验失效 |
 | `verify:langfuse` | 观测投影、跨段关联、采集故障隔离失效 |
 | `verify:scenarios` | 三个场景不再共用同一套工具（过拟合警报） |
+
+前台验收使用 Playwright 新建隔离的浏览器上下文。缺少 Chromium 时会尝试系统 Chrome。两者都没有时，可执行 `npx playwright install chromium`。
 
 `verify:scenarios -- --live` 与 `verify:drift -- --live` 用真实端点跑，**花钱，不在 `verify:all` 里**。
 
@@ -396,9 +433,11 @@ tools/dws/                   本机钉钉待办、契约探测与回执核验
 tools/cloud-sandbox/         一次性云沙箱租约和出网校验
 cases/meeting-actions/       Case 02 任务说明、文件范围与审批前置检查
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root ＋ 终端入口 ＋ 23 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root ＋ 终端入口 ＋ 30 条验收脚本 ＋ 一次性探针
 apps/workagent-service/      ★阶段 4。Layer 2：投影 / Runtime Host / 三条人机通道 / HTTP ＋ SSE
-apps/workagent-ui/public/    ★阶段 4。Layer 1：**没有 src/、没有构建、没有一行 import**
+apps/web-api.ts              浏览器和 Service 的纯类型 HTTP 契约
+apps/workagent-ui/src/       Layer 1 工作台，React + TypeScript，Vite 构建到 dist/
+apps/workagent-ui/public/    白盒检查器，构建时原样复制，入口 /inspector.html
 ```
 
 日常 CLI 和 Web 默认装配 6 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **15** 个，其他环境合计 **14** 个。按仓内每工具约 180 token 的估算，两档分别约为 2700 和 2520 token。启用 DWS、MCP、桌面或云沙箱会追加各自的工具。
@@ -439,7 +478,7 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | 5 | `node:sqlite` 只在 `packages/store-sqlite/` |
 | 6 / 6b | Runtime 与适配器不得依赖工具包；**通用工具不得依赖任何 Case 包** |
 | 7 | 阶段 3.5：沙箱与命令解析不得进 Runtime / 适配器 |
-| 8 | ★阶段 4：**UI 不得依赖任何后端模块**（它是浏览器资源，边界因此是物理的） |
+| 8 | ★阶段 4：**UI 不得依赖任何后端模块**（检查源码、依赖清单和共享 HTTP 契约） |
 | 9 | ★阶段 4：**Layer 2 不得推进执行语义**（不写状态、不起循环、不结算 outcome） |
 | 10 | ★阶段 4：**模型产出不得走 `innerHTML`**（审批面板是 EXECUTE 唯一的人工边界） |
 | 11 | ★阶段 4 收口：**界面不得用内联 `style` 属性** —— 它会被自己的 CSP 静默丢弃，八条预算轴曾因此全部渲染成满格 |
@@ -473,9 +512,9 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | MCP resource link 只保留链接元数据，不主动拉取链接目标 | 出现需要递归获取的真实服务器需求时再扩协议面 |
 | MCP 登录态、cwd 与磁盘残留位于 transcript/workspace 边界之外 | 保持显式提示；需要会话身份与清理需求时再建机制 |
 | Eval Inspector 独立视图（Trace Inspector 已做） | 评测阶段有多份报告要横向比时 |
-| Session 与配置管理（尚无跨 Run 的 Session） | 有真实多轮会话需求时 |
+| 对话只带入有界历史，当前项目任务列表每次读取完整元数据 | 如需超长对话记忆或大规模历史检索再评估摘要与增量索引 |
 | 桌面逐笔审批后的焦点恢复、完整输入展示尚缺真实桌面复验 | 需要人在场使用逐次审批 |
-| 纯观察和长于三批的循环依靠预算兜底，画面噪声可能掩盖重复 | 需要更稳定的状态观察 |
+| 无进展检测可能漏掉纯观察或长于三批的循环。长任务无累计预算兜底，需留意用量 | 需要更稳定的状态观察 |
 | 会后跟进使用同名查重，不保证语义相近的标题去重和跨客户端原子性 | 每笔审批核实，未知写入人工对账 |
 | computer use 只支持主显示器、前台模式（会抢桌面）；不发送思考参数（阶段 0 的 qwen 10/10 是关闭思考测的） | 有真实需求时 |
 

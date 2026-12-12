@@ -212,6 +212,19 @@ export function renderEvent(e: RunEvent): void {
       console.log(`${DIM}  ↻ continue: ${e.payload.transition.reason}${RESET}`);
       break;
 
+    case "BudgetCheckpointSaved":
+    case "BudgetExtensionRequested":
+      console.log(tag(e.type === "BudgetCheckpointSaved" ? "已保存进度" : "等待追加预算", YELLOW),
+        e.payload.checkpointId, e.payload.blocked.join(", "));
+      break;
+    case "BudgetExtensionGranted":
+    case "BudgetExtensionDeclined":
+    case "BudgetModeChanged":
+      console.log(tag("用户预算决策"), e.payload.decision, e.payload.increments ?? "");
+      break;
+    case "BudgetExecutionResumed":
+      console.log(tag("预算续跑"), e.payload.checkpointId, "版本", e.payload.revision);
+      break;
     case "BudgetHardLimitReached":
       console.log(
         `${tag("预算硬墙", RED)} ${e.payload.axis}: ${e.payload.used} / ${e.payload.limit}`,

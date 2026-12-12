@@ -1,0 +1,202 @@
+/**
+ * 用真实本地 Service、SQLite 和文件分页，验证长任务能否穿过多次压缩和重启。
+ * 只替换模型，既不接真实账号，也不把每次请求长期留在模型替身里。
+ */
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  readRunFacts, type ModelInvocationResult, type ModelPort, type ModelRequest, type ModelStreamEvent,
+} from "@workagent/harness-runtime";
+import { startService } from "../../../workagent-service/src/server.js";
+import type { UiRunDetail } from "../../../web-api.js";
+import { DEFAULT_TOOLS, workspaceStorage } from "../compose.js";
+import { banner, estimateFromBody, fact, makeUsage, runVerify, section, tempWorkspace, verdict } from "./harness.js";
+import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
+
+const target = 1_000;
+const endpoint = process.argv.includes("--deepseek") ? "deepseek" : "bailian";
+const marks = new Set([20, 40, 100, 500, target]);
+const temp = tempWorkspace();
+const workspaceRoot = temp.root;
+
+class Reader implements ModelPort {
+  calls = 0;
+  haltAt = 500;
+  reached?: { line: number; resume: () => void };
+
+  async countTokens(body: unknown) { return estimateFromBody(body); }
+
+  async *invoke(_req: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelStreamEvent, ModelInvocationResult> {
+    const n = ++this.calls;
+    // 在第 500 轮中止一次，重开整个项目，后面从下一页继续。
+    if (n === this.haltAt) {
+      this.haltAt = 0;
+      await new Promise<void>((resolve) => {
+        this.reached = { line: n, resume: resolve };
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      if (signal.aborted) return {
+        content: [], toolCalls: [], interrupted: true, stopReason: "end_turn", usage: makeUsage(17, 3),
+      };
+    }
+    const page = n > 500 ? n - 1 : n;
+    if (marks.has(page)) {
+      await new Promise<void>((resolve) => { this.reached = { line: page, resume: resolve }; });
+    }
+    if (page >= target) return {
+      content: [{ type: "text", text: "已核对末页" }], toolCalls: [], interrupted: false,
+      stopReason: "end_turn", usage: makeUsage(2_000, 250),
+    };
+    const call = { toolCallId: "page_" + page, name: "read_file", input: { path: "pages.txt", start_line: page, limit: 1 } };
+    return {
+      content: [
+        ...(endpoint === "deepseek" ? [{ type: "reasoning" as const, text: "fixture-only", signature: "" }] : []),
+        { type: "tool_call", ...call },
+      ], toolCalls: [call],
+      interrupted: false, stopReason: "tool_use", usage: makeUsage(2_000, 250),
+    };
+  }
+}
+
+const model = new Reader();
+const paths = workspaceStorage(workspaceRoot);
+function boot() {
+  const catalog = loopbackModelCatalog(temp.root, endpoint,
+    { bailian: "http://127.0.0.1:1", deepseek: "http://127.0.0.1:1" }, { textOnly: true });
+  const binding = catalog.get(endpoint);
+  fact("本地替身协议", binding.profile.modelId);
+  binding.contextPolicy = {
+    ...binding.contextPolicy, softInputLimitTokens: 5_000, compactTargetTokens: 3_000,
+    hardInputLimitTokens: endpoint === "deepseek" ? 25_000 : 60_000, reservedOutputTokens: 1_024,
+  };
+  return startService({
+    workspaceRoot, endpoint, modelCatalog: catalog,
+    composeOverrides: { modelPortOverride: model, tools: DEFAULT_TOOLS.filter((t) => t.definition.name === "read_file") },
+  });
+}
+
+async function exercise() {
+  banner("长任务真实存储和 Web 投影", "标准任务的所有累计额度都很小时，长任务能否取消、恢复，并在千轮后核对全量历史？");
+  writeFileSync(join(temp.root, "pages.txt"), Array.from({ length: target }, (_, i) => "页 " + (i + 1)).join("\n"));
+  let svc = await boot();
+  const size = (path: string) => existsSync(path) ? statSync(path).size : 0;
+  const request = async <T>(path: string, body?: unknown): Promise<T> => {
+    const res = await fetch(new URL(path, svc.url), {
+      method: body ? "POST" : "GET",
+      headers: { Authorization: "Bearer " + svc.token, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<T>;
+  };
+  try {
+    const start = performance.now();
+    const pref = svc.workspaces.preferences();
+    svc.workspaces.savePreferences({ ...pref, execution: { ...pref.execution,
+      budgetOverrides: { turns: 1, modelCalls: 1, toolCalls: 1, billedInputTokens: 1, outputTokens: 1,
+        totalWallClockMs: 1, activeWallClockMs: 1 },
+    } });
+    const { runId } = await request<{ runId: string }>("/api/runs", {
+      task: "按页检查全部输入", budgetMode: "UNLIMITED", guardFailures: false,
+      activeWorkspaceId: svc.workspaces.activeEntry()!.id,
+    });
+    const path = "/api/runs/" + runId;
+    const trace = join(paths.traceDir, runId + ".jsonl");
+    const page = () => request<UiRunDetail>(path + "?recentTurns=40");
+    const samples: number[] = [];
+    let interrupted: UiRunDetail | undefined;
+    section("A. 真工具逐页读取与服务重启");
+    while (svc.host.hasLiveRun()) {
+      if (performance.now() - start > 180_000) throw new Error("千轮回归超过 180 秒");
+      const mark = model.reached;
+      if (!mark) {
+        await sleep(3);
+        continue;
+      }
+      model.reached = undefined;
+      if (mark.line === 500 && !interrupted) {
+        await request(path + "/cancel", {});
+        while (svc.host.hasLiveRun()) await sleep(5);
+        await svc.close();
+        svc = await boot();
+        interrupted = await page();
+        fact("取消并在新服务中打开", [interrupted.status, interrupted.snapshot.turnCount, interrupted.snapshot.budgetUsage.modelCalls]);
+        await request(path + "/resume", {});
+        continue;
+      }
+      try {
+        const t = performance.now();
+        const view = await page();
+        samples.push(mark.line);
+        if (mark.line === 40) svc.host.interject(runId, "保留分页前的补充说明");
+        fact("第 " + mark.line + " 页", "详情 " + Math.round(performance.now() - t) + "ms，响应 " +
+          Buffer.byteLength(JSON.stringify(view)) + "B，Trace " + size(trace) + "B，堆 " +
+          Math.round(process.memoryUsage().heapUsed / 1_048_576) + "MiB");
+      } finally { mark.resume(); }
+    }
+    const final = await page();
+    const usage = final.snapshot.budgetUsage;
+    const raw = await svc.host.transcriptEntries(runId);
+    const checks = readRunFacts(raw)?.verifications.length;
+    const compactions = raw.filter((r) => r.kind === "COMPACT_BOUNDARY").length;
+    const tools = raw.flatMap((r) => r.message?.content.flatMap((b) => b.type === "tool_call" ? [b.toolCallId] : []) ?? []);
+    const audits = join(paths.modelAuditDir, runId);
+    const files = existsSync(audits) ? readdirSync(audits) : [];
+    const disk = files.reduce((sum, file) => sum + size(join(audits, file)), 0);
+    fact("最终状态 / 总轮数 / 模型 / 工具 / 验证 / 压缩", [final.status, usage.turns, usage.modelCalls, usage.toolCalls, checks, compactions]);
+    fact("模型审计文件数 / 字节", [files.length, disk]);
+    fact("SQLite 主库与 WAL 字节", size(paths.dbPath) + size(paths.dbPath + "-wal"));
+    fact("总耗时", Math.round(performance.now() - start) + "ms");
+    if (endpoint === "deepseek") {
+      // 该声明要求保留工具轮的推理块，刻意缩小夹具的物理上下文，验证不会将其当成可追加的预算。
+      const last = svc.host.eventsSince(runId, 0).findLast((e) => e.type === "BudgetHardLimitReached");
+      fact("上限类别 / 结算", [last?.payload.axis, final.outcome?.kind]);
+      // 注入 C1：上下文硬限事件改成 outputTokens，错误地把请求容量标成累计预算。
+      verdict(usage.turns > 40 && final.status === "FAILED" && !final.budget.checkpoint &&
+        final.outcome?.kind === "CONTEXT_EXHAUSTED" && last?.payload.axis === "contextTokens" &&
+        final.budgetAxes.every((a) => a.limit === undefined), "DeepSeek 协议长任务保留真实上下文硬限，触顶不出现预算追加");
+      return;
+    }
+    // 注入 A1：在 readBudgetAxes 跳过 UNLIMITED 分支，第一轮即被标准额度拦截。
+    verdict(samples.join() === "20,40,100,500,1000" && interrupted?.status === "CANCELLED" &&
+      interrupted.snapshot.turnCount === 499 && final.status === "COMPLETED" && final.runId === runId &&
+      usage.turns === target && usage.modelCalls === target + 1 && usage.toolCalls === target - 1 &&
+      final.budgetAxes.every((a) => a.limit === undefined) && usage.outputTokens > 200_000 &&
+      usage.billedInputTokens > 1_500_000 && compactions > 1 && checks === target - 1 &&
+      tools.length === target - 1 && new Set(tools).size === tools.length,
+    "无累计上限仍正常计量，重启后恢复同一执行，工具调用不重复，实际经历多次压缩");
+
+    section("B. 完整白盒与前台分页");
+    const full = await request<UiRunDetail>(path);
+    const more = await request<UiRunDetail>(path + "?recentTurns=120");
+    const projected = (d: UiRunDetail) => d.timeline.filter((item) => item.kind === "TOOL_ACTIVITY");
+    fact("40 轮 / 120 轮 / 全量，工具步骤数", [projected(final).length, projected(more).length, projected(full).length]);
+    // 注入 B0：去掉窗口首个 TurnStarted 定位，前一页的 LoopContinued 会生成多余的第 0 轮。
+    verdict(final.turns.length === 40 && final.turns[0]?.turn === 961 && more.turns.length === 120 &&
+      final.snapshot.messageCount === full.snapshot.messageCount &&
+      final.earlierInterjections?.some((msg) => msg.text.endsWith("保留分页前的补充说明")) === true,
+    "分页不生成虚假的第 0 轮，不丢失前页已接收的插话，压缩后可见上下文计数与全量一致");
+    // 注入 B1：server.ts detail 调用去掉 recentTurns，完整历史仍正确，前台超出窗口。
+    verdict(final.earlierTurns === 960 && more.earlierTurns === 880 && !full.earlierTurns &&
+      projected(final).length === 39 && projected(more).length === 119 && projected(full).length === 999 &&
+      final.cursor === full.cursor && final.snapshot.turnCount === full.snapshot.turnCount &&
+      JSON.stringify(projected(final)) === JSON.stringify(projected(full).slice(-39)),
+    "工作台只加载选定轮次，明细与完整记录的尾段逐项一致");
+    const allEvents = svc.host.eventsSince(runId, 0);
+    const tail: number[] = [];
+    svc.host.subscribe(runId, 0, (e) => tail.push(e.sequence), 37)();
+    const since = allEvents.at(-60)?.sequence ?? 0;
+    const headers = readFileSync(trace, "utf8").split("\n").filter((s) => s.startsWith('{"kind":"header"')).length;
+    fact("执行段 / 总事件 / 初次回放 / 重连", [headers, allEvents.length, tail.length, svc.host.eventsSince(runId, since).length]);
+    // 注入 B2：subscribe 忽略 tail，首连将返回全部事件。
+    verdict(headers === 2 && allEvents.length > 4096 && tail.length === 37 &&
+      tail.join() === allEvents.slice(-37).map((e) => e.sequence).join() && svc.host.eventsSince(runId, since).length === 59,
+    "超过内存缓冲的跨段 Trace 仍可回放，初次订阅限定尾部，重连遵从游标");
+  } finally {
+    model.reached?.resume();
+    await svc.close();
+  }
+}
+
+await runVerify(exercise, temp.cleanup);

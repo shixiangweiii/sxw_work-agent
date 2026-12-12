@@ -6,6 +6,7 @@
  * 形状适配器都不知道。
  */
 
+import type { NewRunBudget } from "./execution-budgets.js";
 import { meetingTools } from "../../../cases/meeting-actions/src/task.js";
 import { meetingFiles, meetingVerification } from "../../../cases/meeting-actions/src/files.js";
 import { meetingApproval } from "../../../cases/meeting-actions/src/approval.js";
@@ -210,7 +211,7 @@ export interface EndpointConfig {
 /**
  * 端点选择。**这是本仓库唯一写死端点名的地方。**
  *
- * 主力 = 百炼 Anthropic 形状（D-16）；对照 = DeepSeek Anthropic 形状（§24.6【定】）。
+ * 日常入口默认 DeepSeek。无显式端点的底层实验保持原有百炼基线。
  * 两者的三组判定几乎处处相反，这正是对照的价值：把 Runtime 产出的请求
  * 打到一个**真的会校验**的端点上，是一次免费的正确性检查。
  */
@@ -300,13 +301,13 @@ function resolveEndpointProfilePath(
  * 这个公共解析函数同时供 CLI 与 eval 使用，避免两个入口各维护一份枚举规则。
  * ══════════════════════════════════════════════════════════════════════
  */
-export function parseEndpointArg(argv: string[]): EndpointChoice {
+export function parseEndpointArg(argv: string[], fallback: EndpointChoice = "deepseek"): EndpointChoice {
   const i = argv.indexOf("--endpoint");
   const raw = i >= 0 ? argv[i + 1] : undefined;
-  if (raw === undefined) return "bailian";
+  if (raw === undefined) return fallback;
   if (raw !== "bailian" && raw !== "deepseek") {
     throw new Error(
-      `--endpoint 只能是 bailian（主力，百炼 Anthropic 形状）或 deepseek（对照，§24.6），` +
+      `--endpoint 只能是 deepseek 或 bailian，` +
         `收到：${raw}`,
     );
   }
@@ -951,6 +952,7 @@ export interface Composed {
     task: string,
     entry?: RunEntry,
     budgetOverrides?: Readonly<Record<string, unknown>>,
+    applicationBudget?: NewRunBudget,
   ): RunSpec;
   notices: Notice[];
   toolNotices: Notice[];
@@ -967,7 +969,7 @@ export interface Composed {
  * 一条装配期诊断。**`text` 随时该看见，`detail` 用到时才展开。**
  *
  * 【定】它与 `McpNotice`（`tools/mcp/src/index.ts`）、`UiNotice`
- * （`workagent-service/src/api-types.ts`）是三份**结构相同**的声明。
+ * （`web-api.ts`）是三份**结构相同**的声明。
  * 依赖方向是 `apps → tools`，`tools/` 不许 import `apps/`，
  * 所以这个两字段的形状只能靠结构类型对齐 —— 改一处要三处一起改。
  * 那三处各自的 doc 都指向这句话。
@@ -1352,6 +1354,7 @@ export function compose(opts: ComposeOptions): Composed {
     task: string,
     entry: RunEntry = "CLI",
     budgetOverrides?: Readonly<Record<string, unknown>>,
+    applicationBudget?: NewRunBudget,
   ): RunSpec => ({
     id: asId<RunSpecId>(ids.next("rs")),
     // 【定】不要写死。见 Composed.makeRunSpec 与 RunOrigin 的说明 ——
@@ -1415,7 +1418,9 @@ export function compose(opts: ComposeOptions): Composed {
      * 一个在 20 轮停下来的 Run，事后要能说出它当时的限额就是 20，
      * 而不是"今天的默认值是多少"。
      */
-    budgets: applyBudgetOverrides(startupBudgets, budgetOverrides ?? {}),
+    // 产品入口传入已经确认的全局、启动和单次设置。独立实验只用自身基线。
+    budgets: applyBudgetOverrides(applicationBudget?.budgets ?? startupBudgets, budgetOverrides ?? {}),
+    ...(applicationBudget ? { budgetPolicy: applicationBudget.budgetPolicy } : {}),
     createdAt: clock.now(),
   });
 

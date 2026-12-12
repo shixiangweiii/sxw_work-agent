@@ -20,12 +20,13 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
-import { extname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { statSync, readFileSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RunEvent } from "@workagent/harness-runtime";
-import { DEFAULT_BUDGETS, applyBudgetOverrides } from "@workagent/harness-runtime";
-import { join } from "node:path";
+import { BudgetDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
+import { parseExecution, type NewRunBudget } from "../../cli/src/execution-budgets.js";
 import {
   parseApprovalMode,
   ResumeToolsetMismatchError,
@@ -34,26 +35,26 @@ import {
   type EndpointChoice,
 } from "../../cli/src/compose.js";
 import { RunHost, type RunHostOptions } from "./run-host.js";
+import { ConversationConflict } from "./conversations.js";
 import { WorkspaceHosts } from "./workspace-hosts.js";
 import { ModelCatalog } from "./model-catalog.js";
 import { LocalGuard, SECURITY_HEADERS } from "./security.js";
-import type { UiStateResponse } from "./api-types.js";
+import type { UiStateResponse } from "../../web-api.js";
 
-/**
- * 界面资源的位置。
- *
- * 【定】这是**文件路径**依赖，不是模块依赖 —— 服务把 `apps/workagent-ui/public/`
- * 下的文件当静态资源发出去，UI 一行 JS 都不 import 后端。
- * 边界 grep 第 8 条（`grep -rn "@workagent/" apps/workagent-ui`）抓的就是这件事：
- * 那条 grep 现在成立靠的是「UI 是浏览器资源」这个物理事实，
- * 而这个事实随时可以被一次「给 UI 加个构建步骤」的改动破坏。
- */
-const UI_DIR = resolve(
-  fileURLToPath(new URL(".", import.meta.url)),
-  "../../workagent-ui/public",
-);
+// 仅托管构建后的工作台与原生白盒，源码和运行数据均不在这个目录。
+const UI_DIR = fileURLToPath(new URL("../../workagent-ui/dist", import.meta.url));
 
-export interface ServiceOptions extends Omit<RunHostOptions, "dbPath" | "traceDir" | "modelAuditDir" | "modelCatalog"> {
+class InvalidCommand extends Error {}
+
+function validated<T>(read: () => T): T {
+  try {
+    return read();
+  } catch (err) {
+    throw new InvalidCommand((err as Error).message);
+  }
+}
+
+export interface ServiceOptions extends Omit<RunHostOptions, "dbPath" | "traceDir" | "modelAuditDir" | "modelCatalog" | "executionDefaults"> {
   /**
    * 覆盖 bootstrap workspace 的存储位置。**只给验收脚本用。**
    *
@@ -103,6 +104,7 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
   const modelCatalog = opts.modelCatalog ?? new ModelCatalog(opts.endpoint, opts.composeOverrides);
   const workspaces = new WorkspaceHosts({
     modelCatalog,
+    budgetOptions: opts.budgetOptions,
     registryFile: opts.registryFile ?? join(opts.workspaceRoot, ".workagent", "workspaces.json"),
     ...(opts.approvalMode ? { approvalMode: opts.approvalMode } : {}),
     ...(opts.executionPrivilege ? { executionPrivilege: opts.executionPrivilege } : {}),
@@ -131,7 +133,8 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
         return;
       }
       // 【定】错误原文交给界面，不翻译成某个状态码之外的语义（决 6）。
-      sendJson(res, err instanceof ResumeToolsetMismatchError ? 409 : 500, { error: (err as Error).message });
+      const conflict = err instanceof ResumeToolsetMismatchError || err instanceof ConversationConflict || err instanceof BudgetDecisionConflict;
+      sendJson(res, conflict ? 409 : err instanceof InvalidCommand ? 400 : 500, { error: (err as Error).message });
     });
   });
 
@@ -192,7 +195,7 @@ async function handle(
    *     被贴进 issue，还多了一份动态改写静态文件的代码。
    *
    * 【定】所以让静态壳公开：`index.html` / `app.css` / `app.js` 里**没有任何
-   * 运行数据**，它们就是磁盘上那三个文件。数据全在 `/api/` 后面，
+   * 运行数据**。数据全在 `/api/` 后面，
    * §22.6 要保护的东西一个都没漏出去。
    */
   const verdict = guard.check(req, url, { requireToken: isApi });
@@ -212,7 +215,9 @@ async function handle(
     const activeId = workspaces.activeEntry()?.id ?? "";
     const body: UiStateResponse = {
       service: host().info(),
-      runs: await host().listRuns(),
+      ...await host().activity(),
+      preferences: workspaces.preferences(),
+      defaultProjectRoot: join(homedir(), "Atlas"),
       pending: host().pending(),
       workspaces: workspaces.list().map((w) => ({
         id: w.id,
@@ -224,6 +229,64 @@ async function handle(
       activeWorkspaceId: activeId,
     };
     sendJson(res, 200, body);
+    return;
+  }
+
+  // 先读完请求体，再核对发起请求时看到的项目和审批方式。另一个标签页可能已经切到
+  // 自动批准。expectedApprovalMode 只用于核对，不授权改变档位；旧调用省略时仍遵循当前档位。
+  function checkCommand(body: Record<string, unknown>, required = false): void {
+    if (workspaces.isSwitching || ((required || body["activeWorkspaceId"] !== undefined) &&
+        body["activeWorkspaceId"] !== workspaces.activeEntry()?.id)) {
+      throw new ConversationConflict("当前工作区已变化，请刷新确认后重新提交。");
+    }
+    const expected = body["expectedApprovalMode"];
+    if (expected === undefined) return;
+    if (expected !== "DEFAULT" && expected !== "CONFIRM" && expected !== "AUTO") {
+      throw new InvalidCommand("expectedApprovalMode 只接受 DEFAULT、CONFIRM 或 AUTO。");
+    }
+    host().checkApprovalMode(expected);
+  }
+
+  function checkBudgetVersion(body: Record<string, unknown>) {
+    if (body.expectedBudgetVersion !== undefined && body.expectedBudgetVersion !== host().budgetPlan().budgetVersion) {
+      throw new ConversationConflict("默认预算已在其他页面变更，请核对当前额度后再提交。");
+    }
+  }
+
+  if (req.method === "PUT" && path === "/api/preferences") {
+    const body = await readJsonBody(req);
+    checkBudgetVersion(body);
+    const { theme, projectRoot, developerMode = false } = body;
+    if (typeof developerMode !== "boolean" || (theme !== "system" && theme !== "light" && theme !== "dark") ||
+        typeof projectRoot !== "string" || !/^(?:~?\/)[^\0\r\n]*$/.test(projectRoot.trim())) {
+      sendJson(res, 400, { error: "请选择有效外观，并填写以 / 或 ~/ 开头的项目目录。" });
+      return;
+    }
+    const execution = validated(() => body.execution === undefined
+      ? workspaces.preferences().execution : parseExecution(body.execution));
+    validated(() => host().budgetPlan(execution));
+    workspaces.savePreferences({ theme, developerMode, execution, projectRoot: projectRoot.trim() });
+    sendJson(res, 200, workspaces.preferences());
+    return;
+  }
+
+  const conversationMatch = /^\/api\/conversations\/([^/]+)$/.exec(path);
+  if (req.method === "PATCH" && conversationMatch) {
+    const id = conversationMatch[1]!;
+    const body = await readJsonBody(req);
+    checkCommand(body, true);
+    const { title, archived } = body;
+    if (!isSafeId(id) || (title === undefined && archived === undefined) ||
+        (title !== undefined && (typeof title !== "string" || !title.trim() || title.trim().length > 120)) ||
+        (archived !== undefined && typeof archived !== "boolean")) {
+      sendJson(res, 400, { error: "请提供有效的对话 ID、1 至 120 字的标题或布尔值归档状态。" });
+      return;
+    }
+    const conversation = await host().conversations.patch(id, {
+      ...(title !== undefined ? { title: title.trim() } : {}),
+      ...(archived !== undefined ? { archived } : {}),
+    });
+    sendJson(res, 200, { conversation });
     return;
   }
 
@@ -271,6 +334,14 @@ async function handle(
     }
   }
 
+  // 先验证归属再打开 SSE、读取审计或按当前目录解析产物。其他项目与不存在的编号同样返回 404。
+  async function runHostFor(runId: string): Promise<RunHost | undefined> {
+    const owner = host();
+    if (await owner.ownsRun(runId)) return owner;
+    sendJson(res, 404, { error: `找不到 Run ${runId}` });
+    return undefined;
+  }
+
   const runMatch = /^\/api\/runs\/([^/]+)(\/.*)?$/.exec(path);
   if (runMatch) {
     const runId = decodeURIComponent(runMatch[1]!);
@@ -293,23 +364,29 @@ async function handle(
       return;
     }
 
+    // 慢请求读完请求体后再选定 Host，后续使用同一实例，避免跨工作区检查后再取另一个 Host。
+    const body = req.method === "POST" ? await readJsonBody(req) : {};
+    if (req.method === "POST") checkCommand(body, rest === "/budget");
+    const owner = await runHostFor(runId);
+    if (!owner) return;
     if (req.method === "GET" && rest === "") {
-      const detail = await host().detail(runId);
+      const detail = await owner.detail(runId, positiveParam(url, "recentTurns"));
       if (!detail) {
         sendJson(res, 404, { error: `找不到 Run ${runId}` });
         return;
       }
-      sendJson(res, 200, { ...detail, pending: host().pending(runId) });
+      sendJson(res, 200, { ...detail, pending: owner.pending(runId) });
       return;
     }
 
     if (req.method === "GET" && rest === "/events") {
-      streamEvents(req, res, host(), runId, readCursor(req, url));
+      const since = readCursor(req, url);
+      streamEvents(req, res, owner, runId, since, since ? undefined : positiveParam(url, "tail"));
       return;
     }
 
     if (req.method === "GET" && rest === "/trace") {
-      sendJson(res, 200, { lines: host().traceLines(runId) });
+      sendJson(res, 200, { lines: owner.traceLines(runId) });
       return;
     }
 
@@ -321,7 +398,7 @@ async function handle(
         sendJson(res, 400, { error: `invocationId 形状不合法：${invocationId.slice(0, 40)}` });
         return;
       }
-      const audit = await host().modelInvocationAudit(runId, invocationId);
+      const audit = await owner.modelInvocationAudit(runId, invocationId);
       if (!audit) {
         sendJson(res, 404, { error: `调用 ${invocationId} 不属于 Run ${runId}` });
         return;
@@ -331,11 +408,36 @@ async function handle(
       return;
     }
 
+    if (req.method === "POST" && rest === "/budget") {
+      if (!body.expectedApprovalMode) throw new InvalidCommand("请核对当前审批档位。");
+      const { checkpointId, decision, increments, guardFailures } = body;
+      // 只接收这次授权的增量。不允许随请求替换模型、工具、权限或原始 RunSpec。
+      if (typeof checkpointId !== "string" || !isSafeId(checkpointId) ||
+          (decision !== "EXTEND" && decision !== "UNLIMITED" && decision !== "SUMMARY" && decision !== "STOP") ||
+          (increments !== undefined && (decision !== "EXTEND" || !increments ||
+            typeof increments !== "object" || Array.isArray(increments))) ||
+          (guardFailures !== undefined && (decision !== "UNLIMITED" || typeof guardFailures !== "boolean")) ||
+          Object.keys(body).some((k) => !["checkpointId", "decision", "increments", "guardFailures",
+            "activeWorkspaceId", "expectedApprovalMode"].includes(k))) {
+        throw new InvalidCommand("预算决策参数无效");
+      }
+      const authorization: BudgetDecision = {
+        checkpointId, decision,
+        ...(increments !== undefined ? { increments: increments as Record<string, number> } : {}),
+        ...(guardFailures !== undefined ? { guardFailures } : {}),
+      };
+      const result = await owner.resumeRun(runId, undefined, undefined, authorization);
+      sendJson(res, 200, result);
+      return;
+    }
+
     if (req.method === "POST" && rest === "/resume") {
-      const body = await readJsonBody(req);
+      if (["budgets", "budgetMode", "increments", "budgetDecision", "checkpointId", "guardFailures"].some(
+        (field) => Object.hasOwn(body, field),
+      )) throw new InvalidCommand("普通恢复不能变更预算，请使用预算检查点。");
       const decision = body["recoveryDecision"];
       const note = body["recoveryNote"];
-      const r = await host().resumeRun(
+      const r = await owner.resumeRun(
         runId,
         decision === "CONTINUE" || decision === "ABORT" ? decision : undefined,
         typeof note === "string" && note.length > 0 ? note : undefined,
@@ -345,20 +447,20 @@ async function handle(
     }
 
     if (req.method === "POST" && rest === "/cancel") {
-      host().cancel(runId);
+      owner.cancel(runId);
       sendJson(res, 200, { ok: true });
       return;
     }
 
     if (req.method === "POST" && rest === "/interject") {
-      const body = await readJsonBody(req);
       const text = String(body["text"] ?? "").trim();
       if (!text) {
         sendJson(res, 400, { error: "插话内容为空" });
         return;
       }
-      host().interject(runId, text);
-      sendJson(res, 200, { ok: true });
+      owner.interject(runId, text);
+      // 插话真正进入上下文以 InterjectionAccepted 为准，可能在下一轮前就结束了。
+      sendJson(res, 200, { ok: true, queued: true });
       return;
     }
   }
@@ -366,10 +468,10 @@ async function handle(
   if (req.method === "POST" && path === "/api/runs") {
     const body = await readJsonBody(req);
     const meeting = body["meeting"] === true;
-    // 校验用户提交时见到的工作区，防止另一标签页已切到不同目录。
-    if (workspaces.isSwitching || ((meeting || body["activeWorkspaceId"] !== undefined) &&
-        body["activeWorkspaceId"] !== workspaces.activeEntry()?.id)) {
-      sendJson(res, 409, { error: "当前工作区已变化，请刷新确认后重新提交。" });
+    const conversationId = body["conversationId"];
+    checkCommand(body, meeting || conversationId !== undefined);
+    if (conversationId !== undefined && (typeof conversationId !== "string" || !isSafeId(conversationId) || meeting)) {
+      sendJson(res, 400, { error: "对话 ID 无效，或在会后跟进预设中指定了已有对话。" });
       return;
     }
     let task = String(body["task"] ?? "").trim();
@@ -427,33 +529,12 @@ async function handle(
         return;
       }
     }
-    /**
-     * ── 逐 Run 的预算覆盖（`{ budgets: { turns: 40 } }`，按 axis id）────────
-     *
-     * 【定】校验**必须在 `startRun()` 之前跑完**，与上面档位那条同一条纪律：
-     * `startRun()` 会 `claimForeground()`，在它之后才发现值不合法的话，
-     * 一个失败的请求就留下了一个被占住的前台槽位。
-     *
-     * 【定】这里只**试算**、不使用结果 —— 真正生效的那次合并在
-     * `makeRunSpec()` 里（那是唯一的出处）。试算的目的只有一个：
-     * 让非法值以 400 返回，而不是以一个已经跑起来的 Run ＋ 500 返回。
-     * 用的是同一个 `applyBudgetOverrides`，所以两次判定不可能分叉。
-     */
-    let budgets: Record<string, unknown> | undefined;
-    const rawBudgets = body["budgets"];
-    if (rawBudgets !== undefined) {
-      if (typeof rawBudgets !== "object" || rawBudgets === null || Array.isArray(rawBudgets)) {
-        sendJson(res, 400, { error: "budgets 必须是一个对象，按预算轴名索引（例如 {\"turns\": 40}）" });
-        return;
-      }
-      budgets = rawBudgets as Record<string, unknown>;
-      try {
-        applyBudgetOverrides(DEFAULT_BUDGETS, budgets);
-      } catch (e) {
-        sendJson(res, 400, { error: (e as Error).message });
-        return;
-      }
-    }
+    checkBudgetVersion(body);
+    // 与首屏完全相同的合并逻辑。先校验版本和所有参数，再占用前台位置。
+    const appBudget: NewRunBudget = validated(() => host().budgetPlan().select(
+      body.budgets as Record<string, unknown> | undefined,
+      { mode: body.budgetMode as "UNLIMITED" | "STANDARD" | undefined, guardFailures: body.guardFailures as boolean | undefined },
+    ));
     let endpoint;
     if (body["modelSelection"] !== undefined) {
       try {
@@ -463,7 +544,7 @@ async function handle(
         return;
       }
     }
-    const r = await host().startRun(task, budgets, endpoint, meeting);
+    const r = await host().startRun(task, undefined, endpoint, meeting, conversationId, appBudget);
     if (requested !== undefined) host().setApprovalMode(requested);
     sendJson(res, 200, r);
     return;
@@ -479,6 +560,7 @@ async function handle(
    */
   if (req.method === "POST" && path === "/api/approval-mode") {
     const body = await readJsonBody(req);
+    checkCommand(body);
     try {
       const mode = parseApprovalMode(String(body["mode"] ?? ""));
       host().setApprovalMode(mode);
@@ -492,7 +574,12 @@ async function handle(
   const pendingMatch = /^\/api\/pending\/([^/]+)$/.exec(path);
   if (req.method === "POST" && pendingMatch) {
     const body = await readJsonBody(req);
+    checkCommand(body);
     const kind = String(body["kind"] ?? "");
+    const p = host().pending().find((x) => x.pendingId === pendingMatch[1]);
+    if (!p || p.kind !== kind || (body["runId"] !== undefined && body["runId"] !== p.runId)) {
+      throw new ConversationConflict("此请求已失效或不属于当前执行，请刷新后确认。");
+    }
     const ok =
       kind === "APPROVAL"
         ? (() => {
@@ -516,16 +603,15 @@ async function handle(
              * **而那个 Run 已经进入了后续审批自动放行的状态**。
              * 又一次「失败的请求留下了状态变化」，与上面 P1-2 同源。
              */
-            const p = host().pending().find((x) => x.pendingId === pendingMatch[1]);
             const elevate =
-              body["alwaysForRun"] === true && body["approved"] === true && p?.kind === "APPROVAL" && !p.approval?.humanApproval;
+              body["alwaysForRun"] === true && body["approved"] === true && !p.approval?.humanApproval;
             /**
              * 【定】提升仍然**先于**应答（这一条第一版是对的，保留）：
              * 反过来写的话，被放行的这一次会先落进 `ApprovalDecided`，
              * 而那一瞬间 Run 可能已经走到了下一个需要审批的 Action ——
              * 于是它照样弹一次，用户会以为按钮没生效。
              */
-            if (elevate) host().elevateRun(p!.runId);
+            if (elevate) host().elevateRun(p.runId);
             const answered = host().answerPending(pendingMatch[1]!, {
               kind: "APPROVAL",
               approved: body["approved"] === true,
@@ -536,7 +622,7 @@ async function handle(
              * 之间被取消了（Run 被 cancel）—— 留着一个没有人要过的提升，
              * 会让这个 Run 之后所有审批静默自动放行。
              */
-            if (elevate && !answered) host().revokeRunElevation(p!.runId);
+            if (elevate && !answered) host().revokeRunElevation(p.runId);
             return answered;
           })()
         : kind === "HANDOFF"
@@ -568,11 +654,15 @@ async function handle(
   if (req.method === "GET" && path === "/api/artifact") {
     const runId = url.searchParams.get("runId") ?? "";
     const artifactId = url.searchParams.get("artifactId") ?? "";
-    if (!isSafeId(runId) || !isSafeId(artifactId)) {
+    // 产物编号保留文件名中的 Unicode 字母和数字。它只用于查询登记表，
+    // 绝不当作路径。runId 仍走原有的 ASCII 白名单，预览还须核对所属执行与真实路径。
+    if (!isSafeId(runId) || artifactId.length > 128 || !/^art_[\p{L}\p{N}_]+$/u.test(artifactId)) {
       sendJson(res, 400, { error: "runId / artifactId 形状不合法" });
       return;
     }
-    const preview = await host().artifactPreview(runId, artifactId);
+    const owner = await runHostFor(runId);
+    if (!owner) return;
+    const preview = await owner.artifactPreview(runId, artifactId);
     if (!preview.ok) {
       sendJson(res, 404, { error: preview.why });
       return;
@@ -600,6 +690,7 @@ function streamEvents(
   host: RunHost,
   runId: string,
   since: number,
+  tail?: number,
 ): void {
   res.writeHead(200, {
     ...SECURITY_HEADERS,
@@ -614,7 +705,7 @@ function streamEvents(
     res.write(`id: ${e.sequence}\ndata: ${JSON.stringify(e)}\n\n`);
   };
 
-  const unsubscribe = host.subscribe(runId, since, write);
+  const unsubscribe = host.subscribe(runId, since, write, tail);
   const unsubPending = host.onPendingChange(() => {
     // 等人的请求变化不是 RunEvent（它不进事实轨道），用一条自定义事件通知界面。
     res.write(`event: pending\ndata: ${JSON.stringify(host.pending(runId))}\n\n`);
@@ -649,7 +740,7 @@ function serveStatic(res: ServerResponse, path: string): void {
     sendText(res, 403, "越界\n");
     return;
   }
-  if (!existsSync(target)) {
+  if (!statSync(target, { throwIfNoEntry: false })?.isFile()) {
     sendText(res, 404, "没有这个文件\n");
     return;
   }
@@ -691,6 +782,13 @@ function isSafeModelAuditId(raw: string): boolean {
  * 顺带 NaN 防护：`?since=abc` 会让 `e.sequence > NaN` 恒假 —— 连上了，
  * 一条都不补发，而且**没有任何提示**。
  */
+function positiveParam(url: URL, name: string): number | undefined {
+  if (!url.searchParams.has(name)) return;
+  const value = Number(url.searchParams.get(name));
+  if (!Number.isSafeInteger(value) || value < 1) throw new InvalidCommand(name + " 必须是正整数");
+  return value;
+}
+
 function readCursor(req: IncomingMessage, url: URL): number {
   const header = req.headers["last-event-id"];
   const raw = (Array.isArray(header) ? header[0] : header) ?? url.searchParams.get("since") ?? "0";

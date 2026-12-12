@@ -30,5 +30,5 @@
     "apps/*/src/**/*.ts",
     "eval/**/*.ts"
   ],
-  "exclude": ["node_modules", "spikes"]
+  "exclude": ["node_modules", "spikes", "apps/workagent-ui"]
 }

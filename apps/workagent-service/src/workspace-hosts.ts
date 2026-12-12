@@ -23,6 +23,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import type { UiPreferences } from "../../web-api.js";
 import { workspaceStorage } from "../../cli/src/compose.js";
 import { RunHost, type RunHostOptions } from "./run-host.js";
 import { WorkspaceRegistry, type CreateResult, type WorkspaceEntry } from "./workspace-registry.js";
@@ -47,6 +48,7 @@ export interface WorkspaceHostsOptions {
   approvalMode?: RunHostOptions["approvalMode"];
   executionPrivilege?: RunHostOptions["executionPrivilege"];
   composeOverrides?: RunHostOptions["composeOverrides"];
+  budgetOptions?: RunHostOptions["budgetOptions"];
   /**
    * 本次启动已经选定的 workspace（显式参数 > 注册表 active > 默认目录）。
    *
@@ -87,6 +89,14 @@ export class WorkspaceHosts {
     if (!this.registry.activate(created.entry.id)) {
       throw new Error(`workspace 登记成功但激活失败：${created.entry.id}`);
     }
+  }
+
+  preferences(): UiPreferences {
+    return this.registry.preferences();
+  }
+
+  savePreferences(preferences: UiPreferences): void {
+    this.registry.savePreferences(preferences);
   }
 
   list(): WorkspaceEntry[] {
@@ -211,6 +221,8 @@ export class WorkspaceHosts {
       traceDir: storage.traceDir,
       modelAuditDir: storage.modelAuditDir,
       modelCatalog: this.opts.modelCatalog,
+      executionDefaults: () => this.registry.preferences().execution,
+      budgetOptions: this.opts.budgetOptions,
       ...(this.opts.approvalMode ? { approvalMode: this.opts.approvalMode } : {}),
       ...(this.opts.executionPrivilege ? { executionPrivilege: this.opts.executionPrivilege } : {}),
       ...(this.opts.composeOverrides ? { composeOverrides: this.opts.composeOverrides } : {}),

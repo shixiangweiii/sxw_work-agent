@@ -16,6 +16,7 @@ import type { EndpointCapabilityProfileSnapshot } from "./endpoint.js";
 import type { RuntimeErrorRecord } from "./error.js";
 import type { ToolSnapshot, VerificationResult } from "./tool.js";
 import type { ContextBudgetPolicy } from "./context.js";
+import type { RunBudgetPolicy, RunBudgetSnapshot } from "../budget/policy.js";
 
 // ───────────────────────────────────────────────────────── AgentSpec
 
@@ -174,6 +175,9 @@ export interface ResumableRunFacts {
   turnCount: number;
   consecutiveFailures: number;
   budgetUsage: BudgetUsage;
+  /** 同一轮内的重试和软限提示跨预算暂停、取消和重启仍须有效。 */
+  budgetWarnings?: string[];
+  retries?: { model: number; output: number; maxOutputTokensOverride?: number };
   verifications: VerificationResult[];
   recoveryItems: RecoveryItem[];
   /**
@@ -270,11 +274,24 @@ export interface ArtifactCheckFact {
  */
 export type RunOrigin =
   | { kind: "CLI"; invokedAt: Timestamp }
-  | { kind: "WEB"; invokedAt: Timestamp }
+  // Web 续聊的来源随 Run 原子落库。Runtime 不查会话，也不从旧 Run 加载权限。
+  | { kind: "WEB"; invokedAt: Timestamp; conversationId?: string }
   | { kind: "EVAL"; invokedAt: Timestamp };
+
+/** 入口选取的历史文本快照。没有工具消息、协议块、授权或可执行状态。 */
+export interface RunHistoryEntry {
+  runId: string;
+  status: RunStatus;
+  user: string[];
+  reply: string;
+  artifacts: string[];
+  truncated: boolean;
+}
 
 export interface RunInput {
   task: string;
+  history?: RunHistoryEntry[];
+  historyOmitted?: number;
 }
 
 export interface WorkspaceExecutionSnapshot {
@@ -305,6 +322,7 @@ export interface RunSpec {
    */
   workspace: WorkspaceExecutionSnapshot;
   budgets: RunBudgets;
+  budgetPolicy?: RunBudgetPolicy;
   createdAt: Timestamp;
 }
 
@@ -326,6 +344,7 @@ export type RunStatus =
   | "WAITING_FOR_APPROVAL"
   | "WAITING_FOR_INTERACTION"
   | "RECOVERY_REQUIRED"
+  | "BUDGET_REQUIRED"
   | "COMPLETED"
   | "FAILED"
   | "CANCELLED";
@@ -371,6 +390,7 @@ export interface RunSnapshot {
   turnCount: number;
   consecutiveFailures: number;
   budgetUsage: BudgetUsage;
+  budget: RunBudgetSnapshot;
   messageCount: number;
   /**
    * 【定】它是**这次 inspect 的时刻**，不是 Run 最近一次状态更新的时刻。

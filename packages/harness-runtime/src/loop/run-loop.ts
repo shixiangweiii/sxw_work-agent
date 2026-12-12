@@ -32,7 +32,8 @@ import { ToolRegistry } from "../tool-runtime/index.js";
 import type { ApprovalDecider, VerificationResult } from "../types/tool.js";
 import type { ArtifactCheckFact, CompletionSignalFact, RecoveryItem, ResumableRunFacts } from "../types/run.js";
 import { makeActionFactEntry, makeReceiptEntry, makeRunFactsEntry } from "../transcript/index.js";
-import { checkBudgets, hardLimitIsTurns } from "../budget/index.js";
+import { budgetVerdicts, hardLimitIsTurns, type BudgetVerdict } from "../budget/index.js";
+import { readBudgetState, type BudgetCheckpoint, type BudgetState } from "../budget/policy.js";
 import { DriftDetector, EndpointDriftError } from "../model/capability/drift-detector.js";
 import { RunInterrupts } from "./interrupt/index.js";
 import { NO_PROGRESS_THRESHOLD, ProgressGuard, type ProgressCheckpoint } from "./progress-guard.js";
@@ -48,9 +49,12 @@ export interface RunLoopDeps {
   workspaceRoot: string;
   /** resume() 时传入已重建的 messages；start() 时为空。 */
   initialMessages?: ContextMessage[];
+  /** 首段创建事务已持久化的用户任务，不能在 RunStarted 后再次追加。 */
+  initialTask?: ContextMessage;
   /** 恢复时按完整历史初始化。Compact 只影响模型可见上下文，不改变回执归属。 */
   usedToolCallIds?: Set<string>;
   initialProgress?: ProgressCheckpoint;
+  budget?: BudgetState;
   /**
    * resume() 时传入上次跑到哪了（V05 §18.4【定】保留预算使用）。
    * 【定】不传就是从零开始 —— 那正是「反复 crash + resume 绕过预算」的成因，
@@ -62,12 +66,19 @@ export interface RunLoopDeps {
 export interface RunLoopResult {
   terminal: Terminal;
   outcome?: ReturnType<typeof settleOutcome>;
+  statusCommitted?: boolean;
+}
+
+export function taskMessage(task: string): ContextMessage {
+  return { role: "user", origin: "USER", turn: 0, content: [{ type: "text", text: task }] };
 }
 
 export async function* runLoop(
   deps: RunLoopDeps,
 ): AsyncGenerator<RunEvent, RunLoopResult> {
   const { ports, spec, runId, interrupts } = deps;
+  const budget = deps.budget ?? readBudgetState(spec);
+  const { budgets, policy, summaryOnly } = budget;
   const registry = new ToolRegistry(spec.agentSpec.toolSnapshots);
   const usedToolCallIds = deps.usedToolCallIds ?? new Set<string>();
   const now = (): number => ports.clock.now();
@@ -101,6 +112,7 @@ export async function* runLoop(
     message: ContextMessage,
     checkpoint?: ProgressCheckpoint,
     pairedFacts?: ResumableRunFacts,
+    complete = false,
   ): Promise<ContextMessage[]> => {
     lastSequence = await ports.transcript.append({
       runId,
@@ -108,6 +120,7 @@ export async function* runLoop(
       message,
       ...(checkpoint ? { meta: { progress: checkpoint } } : {}),
       pairedFacts,
+      ...(complete ? { budgetTransition: { from: "RUNNING", to: "COMPLETED" } as const } : {}),
       createdAt: now(),
     });
     return [...messages, message];
@@ -176,7 +189,7 @@ export async function* runLoop(
     (waitingSince !== undefined ? now() - waitingSince : 0);
 
   /** U-5：软限每条轴只报一次，见下面消费点的说明。 */
-  const softLimitAnnounced = new Set<string>();
+  const softLimitAnnounced = new Set(deps.resumeFrom?.budgetWarnings);
 
   /**
    * ── U-1：漂移检测接线 ────────────────────────────────────────────────
@@ -220,9 +233,9 @@ export async function* runLoop(
       activeWallClockMs: 0,
       startedAt: now(),
     },
-    maxOutputTokensOverride: undefined,
-    modelErrorRetries: 0,
-    outputLimitRecoveries: 0,
+    maxOutputTokensOverride: summaryOnly ? undefined : deps.resumeFrom?.retries?.maxOutputTokensOverride,
+    modelErrorRetries: deps.resumeFrom?.retries?.model ?? 0,
+    outputLimitRecoveries: deps.resumeFrom?.retries?.output ?? 0,
     transition: undefined,
   };
 
@@ -233,6 +246,13 @@ export async function* runLoop(
     turnCount: checkpoint.turnCount,
     consecutiveFailures: checkpoint.consecutiveFailures,
     budgetUsage: checkpoint.budgetUsage,
+    ...(softLimitAnnounced.size ? { budgetWarnings: [...softLimitAnnounced] } : {}),
+    ...(checkpoint.turnCount === state.turnCount && (state.modelErrorRetries || state.outputLimitRecoveries) ? {
+      retries: {
+        model: state.modelErrorRetries, output: state.outputLimitRecoveries,
+        maxOutputTokensOverride: state.maxOutputTokensOverride,
+      },
+    } : {}),
     verifications,
     recoveryItems,
     artifactChecks,
@@ -253,12 +273,7 @@ export async function* runLoop(
     });
     state = {
       ...state,
-      messages: await appendAndPush(state.messages, {
-        role: "user",
-        origin: "USER",
-        turn: 0,
-        content: [{ type: "text", text: spec.input.task }],
-      }),
+      messages: deps.initialTask ? [deps.initialTask] : await appendAndPush(state.messages, taskMessage(spec.input.task)),
     };
   }
 
@@ -278,7 +293,7 @@ export async function* runLoop(
    * 循环纪律第 2 条要求「每个 return 是具名 Terminal」；这条事件是那条纪律
    * 在可观测侧的落点，不是可选的装饰。
    */
-  async function* finish(terminal: Terminal): AsyncGenerator<RunEvent, RunLoopResult> {
+  async function* finish(terminal: Terminal, committed = false): AsyncGenerator<RunEvent, RunLoopResult> {
     const settleInput = {
       verifications,
       recoveryItems,
@@ -291,9 +306,10 @@ export async function* runLoop(
         ? settleOutcome(settleInput)
         : settleWallOutcome(wallKind(terminal), settleInput);
 
+    if (summaryOnly && outcome.kind === "SUCCESS") outcome.kind = "COMPLETED_WITH_LIMITS";
     yield await emit("LoopTerminated", { terminal, outcome });
-    await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
-    return { terminal, outcome };
+    if (!committed) await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
+    return { terminal, outcome, ...(committed ? { statusCommitted: true } : {}) };
   }
 
   /**
@@ -311,15 +327,45 @@ export async function* runLoop(
    * 这正是阶段 3 那条教训的同族：`USER_REJECTED` 结算出来了，
    * 而全程没有任何人拒绝过任何东西。
    */
-  async function* finishOnCallDeadline(): AsyncGenerator<RunEvent, RunLoopResult> {
-    const used = activeNow();
-    state = { ...state, budgetUsage: { ...state.budgetUsage, activeWallClockMs: used } };
-    yield await emit("BudgetHardLimitReached", {
-      axis: "activeWallClockMs",
-      used,
-      limit: spec.budgets.maxActiveWallClockMs,
+  type Hard = Extract<BudgetVerdict, { kind: "HARD" }>;
+  async function* onHardLimit(hits: Hard[]): AsyncGenerator<RunEvent, RunLoopResult> {
+    // 连续失败是独立保护。资源和失败同时触顶时，不能让一次预算追加绕过保护。
+    const failure = hits.find((hit) => hit.axis === "consecutiveFailures");
+    const first = failure ?? hits[0]!;
+    let checkpoint: BudgetCheckpoint | undefined;
+    if (policy.onExhausted === "ASK_USER" && !failure && !summaryOnly) {
+      checkpoint = {
+        checkpointId: ports.ids.next("budget"),
+        blocked: hits.flatMap(({ axis }) => axis === "consecutiveFailures" ? [] : [axis]),
+        createdAt: now(), revision: budget.revision,
+      };
+      // 同事务提交后才向外发通知。退出生成器，释放前台，等待期间不持有活的审批 Promise。
+      lastSequence = await ports.transcript.append({
+        runId, kind: "RUN_META", createdAt: checkpoint.createdAt,
+        meta: { metaKind: "BUDGET_CHECKPOINT", checkpoint },
+        pairedFacts: snapshotFacts(),
+        budgetTransition: { from: "RUNNING", to: "BUDGET_REQUIRED" },
+      });
+    }
+    for (const { axis, used, limit } of hits) yield await emit("BudgetHardLimitReached", { axis, used, limit });
+    if (checkpoint) {
+      yield await emit("BudgetCheckpointSaved", checkpoint);
+      yield await emit("BudgetExtensionRequested", checkpoint);
+      return { terminal: { reason: "BUDGET_REQUIRED", checkpoint }, statusCommitted: true };
+    }
+    return yield* finish(hardLimitIsTurns(first)
+      ? { reason: "MAX_TURNS", turnCount: state.turnCount } : { reason: "BUDGET_EXHAUSTED" });
+  }
+
+  async function* finishOnCallDeadline(total: boolean): AsyncGenerator<RunEvent, RunLoopResult> {
+    // 定时器与系统时钟精度可能不同，事件必须反映实际触发 deadline 的那条轴。
+    const activeWallClockMs = total ? activeNow() : Math.max(activeNow(), budgets.maxActiveWallClockMs);
+    state = { ...state, budgetUsage: { ...state.budgetUsage, activeWallClockMs } };
+    const verdicts = budgetVerdicts({
+      usage: state.budgetUsage, consecutiveFailures: state.consecutiveFailures, budgets, policy,
+      now: total ? Math.max(now(), state.budgetUsage.startedAt + budgets.maxTotalWallClockMs!) : now(),
     });
-    return yield* finish({ reason: "BUDGET_EXHAUSTED" });
+    return yield* onHardLimit(verdicts.filter((v) => v.kind === "HARD"));
   }
 
   // ════════════════════════════════════════════════════════ while(true)
@@ -382,27 +428,19 @@ export async function* runLoop(
      * 之间关机的那一整夜都算进来 —— 隔夜 resume 会在第一次迭代就撞墙。
      */
     const budgetState = { ...state.budgetUsage, activeWallClockMs: activeNow() };
-    const verdict = checkBudgets({
+    const verdicts = budgetVerdicts({
       usage: budgetState,
       consecutiveFailures: state.consecutiveFailures,
-      budgets: spec.budgets,
+      budgets, policy,
       now: now(),
     });
 
-    if (verdict.kind === "HARD") {
-      yield await emit("BudgetHardLimitReached", {
-        axis: verdict.axis,
-        used: verdict.used,
-        limit: verdict.limit,
-      });
-      state = { ...state, budgetUsage: budgetState };
-      return yield* finish(
-        hardLimitIsTurns(verdict)
-          ? { reason: "MAX_TURNS", turnCount: state.turnCount }
-          : { reason: "BUDGET_EXHAUSTED" },
-      );
-    }
-    if (verdict.kind === "SOFT" && !softLimitAnnounced.has(verdict.axis)) {
+    state = { ...state, budgetUsage: budgetState };
+    const hard = verdicts.filter((verdict) => verdict.kind === "HARD");
+    if (hard.length) return yield* onHardLimit(hard);
+    for (const verdict of verdicts) {
+      const warningKey = verdict.axis + ":" + verdict.limit;
+      if (summaryOnly || verdict.kind !== "SOFT" || softLimitAnnounced.has(warningKey)) continue;
       /**
        * U-5：每条轴只报一次。
        *
@@ -410,13 +448,7 @@ export async function* runLoop(
        * 一个本该提示「快到头了，收一收」的信号会退化成刷屏，
        * 而刷屏的信号等于没有信号。
        */
-      softLimitAnnounced.add(verdict.axis);
-      yield await emit("BudgetSoftLimitReached", {
-        axis: verdict.axis,
-        used: verdict.used,
-        limit: verdict.limit,
-        ratio: verdict.ratio,
-      });
+      softLimitAnnounced.add(warningKey);
 
       /**
        * ── C3：软限必须进模型上下文，只 emit 到 trace 等于没有信号 ────────────
@@ -448,11 +480,19 @@ export async function* runLoop(
                 `[系统提示] 预算 ${verdict.axis} 已用 ${verdict.used}／${verdict.limit}，` +
                 `越过了 ${Math.round(verdict.ratio * 100)}% 提醒线。请开始收尾：` +
                 `先把现在就能交付的产物写出来，再用一段话说明还差什么。` +
-                `额度耗尽时本次运行会被直接中断，没落盘的东西不会保留。`,
+                (policy.onExhausted === "ASK_USER"
+                  ? "额度耗尽时本次运行会暂停，由用户决定是否追加。"
+                  : "额度耗尽时本次运行会被直接中断，没落盘的东西不会保留。"),
             },
           ],
-        }),
+        }, undefined, snapshotFacts()),
       };
+      yield await emit("BudgetSoftLimitReached", {
+        axis: verdict.axis,
+        used: verdict.used,
+        limit: verdict.limit,
+        ratio: verdict.ratio,
+      });
     }
 
     yield await emit("TurnStarted", { turn: state.turnCount + 1 });
@@ -463,14 +503,20 @@ export async function* runLoop(
       ids: ports.ids,
       policy: spec.agentSpec.contextPolicy,
       systemPrompt: spec.agentSpec.systemPrompt,
+      history: spec.input.history,
+      historyOmitted: spec.input.historyOmitted,
       timezone: spec.agentSpec.timezone,
       // ADR-0012：UNRESTRICTED 档要在受信事实里如实告诉模型（见 compile.ts）。
       executionPrivilege: executionPrivilegeOf(spec.agentSpec),
-      fixedOverheadTokens: registry.fixedOverheadTokens(),
+      fixedOverheadTokens: summaryOnly ? 0 : registry.fixedOverheadTokens(),
+      summaryOnly,
       resources: ports.resources,
       // 输出预算恢复的落点：抬高的上限必须真的进到这一次请求里，
       // 否则「抬高上限重试」就是拿同样的 max_tokens 再撞一次同一堵墙。
-      reservedOutputTokensOverride: state.maxOutputTokensOverride,
+      // 总结只额外授权一轮，不能借此提高累计输出限额。
+      reservedOutputTokensOverride: summaryOnly && budgets.maxOutputTokens !== undefined
+        ? Math.min(spec.agentSpec.contextPolicy.reservedOutputTokens, budgets.maxOutputTokens - state.budgetUsage.outputTokens)
+        : state.maxOutputTokensOverride,
       runId,
       now: now(),
       /**
@@ -593,6 +639,7 @@ export async function* runLoop(
       totalTokens: compiled.totalTokens,
       fixedOverheadTokens: compiled.fixedOverheadTokens,
       compacted: compiled.compactionApplied.length > 0,
+      ...(frame.history ? { history: frame.history } : {}),
       // 【定】不可信内容流入是**审计事实**，必须落在 Trace 上（见事件类型的注释）。
       // 这里只是把 compile 已经算好的摘要转述出去 —— 循环不做任何 trust 判定。
       trust: {
@@ -652,8 +699,14 @@ export async function* runLoop(
      * 这样走的仍然是同一条 deadline 分支。若在这里直接返回，
      * 「额度恰好为 0」会变成一条没有判据覆盖的独立路径。
      */
-    const remainingActiveMs = spec.budgets.maxActiveWallClockMs - activeNow();
-    const callSignal = interrupts.stepSignal(Math.max(1, remainingActiveMs));
+    const remainingActiveMs = budgets.maxActiveWallClockMs - activeNow();
+    const remainingTotalMs = budgets.maxTotalWallClockMs === undefined
+      ? Infinity : budgets.maxTotalWallClockMs - (now() - state.budgetUsage.startedAt);
+    const totalDeadline = remainingTotalMs < remainingActiveMs;
+    const remainingMs = Math.min(remainingActiveMs, remainingTotalMs);
+    // 不向 Node 定时器传 Infinity 或超过有符号 32 位范围的数。长任务只继承用户取消。
+    const callSignal = policy.mode === "UNLIMITED" || remainingMs > 2_147_483_647
+      ? interrupts.signal : interrupts.stepSignal(Math.max(1, remainingMs));
 
     /**
      * 【定】判别式是「用户没取消，但这次调用的 signal 断了」。
@@ -680,6 +733,8 @@ export async function* runLoop(
         if (sev.type === "text_delta") yield await emit("ModelStreamDelta", { text: sev.text });
       }
     } catch (err) {
+      // 未拿到 usage 的异常仍消耗一次模型调用；不估算未知的 Token 用量。
+      state = { ...state, budgetUsage: { ...state.budgetUsage, modelCalls: state.budgetUsage.modelCalls + 1 } };
       /**
        * 【定】deadline 要在 classifyError 之前分流。
        *
@@ -698,7 +753,7 @@ export async function* runLoop(
         });
         const auditWarning = await auditFailureEvent();
         if (auditWarning) yield auditWarning;
-        return yield* finishOnCallDeadline();
+        return yield* finishOnCallDeadline(totalDeadline);
       }
 
       const e = ports.protocol.classifyError(err);
@@ -747,16 +802,18 @@ export async function* runLoop(
       if (e.category === "CAPACITY") return yield* finish({ reason: "CONTEXT_EXHAUSTED" });
 
       if (
-        e.retryability === "SAME_INPUT_BACKOFF" &&
+        !summaryOnly && e.retryability === "SAME_INPUT_BACKOFF" &&
         state.modelErrorRetries < spec.agentSpec.loopPolicy.maxModelErrorRetries
       ) {
         const attempt = state.modelErrorRetries + 1;
-        await ports.clock.sleep(500 * attempt, interrupts.signal);
         state = nextState(
           state,
           { modelErrorRetries: attempt, consecutiveFailures: state.consecutiveFailures + 1 },
           { reason: "MODEL_ERROR_RETRY", attempt },
         );
+        // 同一轮的重试没有新的 assistant 消息。先记账，避免重启或追加额度重新领取重试次数。
+        lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
+        await ports.clock.sleep(500 * attempt, interrupts.signal);
         yield await emit("LoopContinued", { transition: state.transition as Continue });
         continue;
       }
@@ -871,6 +928,16 @@ export async function* runLoop(
       activeWallClockMs: activeNow(),
     };
 
+    // 形状适配器已省略工具声明，仍须拦住不遵守约束的返回，不能让工具块进入恢复路径。
+    if (summaryOnly && (invocation.toolCalls.length || invocation.content.some((c) => c.type === "tool_call"))) {
+      state = { ...state, budgetUsage: usageAfter };
+      return yield* finish({ reason: "BUDGET_EXHAUSTED" });
+    }
+    if (deadlineHit() && policy.onExhausted === "ASK_USER") {
+      // 尚未执行任何工具。丢弃截断调用，避免崩在助手消息与合成结果之间时被当成待重试操作。
+      state = { ...state, budgetUsage: usageAfter };
+      return yield* finishOnCallDeadline(totalDeadline);
+    }
     // 在写 assistant 消息和执行任何操作前检查整批。等到下一帧再检查配对时，第二次写入可能已发生。
     for (const { toolCallId } of invocation.toolCalls) {
       if (usedToolCallIds.has(toolCallId)) {
@@ -929,7 +996,7 @@ export async function* runLoop(
        * 上面合成未配对 tool_result 的逻辑两条路都要走（不变量 8 与谁 abort 无关），
        * 分流只发生在出口这一行。
        */
-      if (deadlineHit()) return yield* finishOnCallDeadline();
+      if (deadlineHit()) return yield* finishOnCallDeadline(totalDeadline);
       return yield* finish({ reason: "ABORTED_STREAMING" });
     }
 
@@ -953,7 +1020,7 @@ export async function* runLoop(
       invocation.toolCalls.length === 0 && (invocation.droppedToolCalls ?? 0) > 0;
 
     if (emptyOutput || truncatedToolCall) {
-      if (state.outputLimitRecoveries < spec.agentSpec.loopPolicy.maxOutputLimitRecoveries) {
+      if (!summaryOnly && state.outputLimitRecoveries < spec.agentSpec.loopPolicy.maxOutputLimitRecoveries) {
         const attempt = state.outputLimitRecoveries + 1;
         yield await emit("RuntimeErrorOccurred", {
           invocationId: frame.invocationId,
@@ -978,9 +1045,11 @@ export async function* runLoop(
           },
           { reason: "OUTPUT_LIMIT_RECOVERY", attempt },
         );
+        lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
         yield await emit("LoopContinued", { transition: state.transition as Continue });
         continue;
       }
+      state = { ...state, budgetUsage: usageAfter };
       return yield* finish({ reason: "CONTEXT_EXHAUSTED" });
     }
 
@@ -993,13 +1062,15 @@ export async function* runLoop(
       consecutiveFailures: state.consecutiveFailures,
       budgetUsage: { ...usageAfter, turns: state.turnCount + 1, toolCalls: usageAfter.toolCalls + invocation.toolCalls.length },
     };
-    // 未配对时恢复也应扣除已经用掉的模型和工具预算，不能在配对之前多领一轮。
+    // 有工具时先记账，避免恢复时多领一轮。无工具时必须在通知消费者之前把
+    // 末条回复、累计用量和终态一并提交，防止消费完最后一个事件就关机导致重复调用。
+    const complete = !!spec.budgetPolicy && invocation.toolCalls.length === 0;
     let messages = await appendAndPush(state.messages, {
       role: "assistant",
       origin: "MODEL",
       turn: batchCheckpoint.turnCount,
       content: invocation.content,
-    }, undefined, invocation.toolCalls.length ? snapshotFacts(batchCheckpoint) : undefined);
+    }, undefined, invocation.toolCalls.length || complete ? snapshotFacts(batchCheckpoint) : undefined, complete);
 
     // ── ③ 模型不再请求工具 → 结算 outcome，退出
     if (invocation.toolCalls.length === 0) {
@@ -1017,10 +1088,9 @@ export async function* runLoop(
        * 都会变成第二个可以与另一个矛盾的事实。
        */
       const kind = settleOutcome({ verifications, recoveryItems, artifactChecks, completionSignals }).kind;
-      // 走 finish() 而不是直接构造返回值 —— 否则这条最常见的出口
-      // 会绕过事实落盘，resume 读到的预算永远停在上一轮。
       return yield* finish(
-        kind === "SUCCESS" ? { reason: "COMPLETED" } : { reason: "COMPLETED_WITH_LIMITS" },
+        kind === "SUCCESS" && !summaryOnly ? { reason: "COMPLETED" } : { reason: "COMPLETED_WITH_LIMITS" },
+        complete,
       );
     }
 

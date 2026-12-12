@@ -44,6 +44,10 @@ const S = {
   service: null,
   workspaces: [],
   activeWorkspaceId: "",
+  execution: null,
+  checkpointPanel: null,
+  lastCheckpoint: "",
+  incompatible: false,
   runs: [],
   runId: "",
   detail: null,
@@ -300,40 +304,53 @@ function renderService() {
  * 自己列一份的后果是「表单说默认 20，实际在 30 撞墙」，
  * 而那种不一致在绿灯下完全看不出来。
  */
+function toggleBudgetMode() {
+  const unlimited = document.getElementById("budgetmode").value === "UNLIMITED";
+  const guard = document.getElementById("budgetguard");
+  guard.disabled = !unlimited;
+  guard.checked = unlimited ? S.service.longGuardFailures : true;
+  document.getElementById("budgetlong").hidden = !unlimited;
+  document.getElementById("budgetbox").hidden = unlimited;
+  for (const input of document.querySelectorAll("#budgetfields input")) input.disabled = unlimited;
+}
+
 function renderBudgetFields() {
   const box = document.getElementById("budgetfields");
-  if (!box) return;
+  const service = S.service;
+  // 后台刷新不能擦掉用户尚未发送的预算草稿。
+  const key = S.activeWorkspaceId + "/" + service.budgetVersion;
+  if (box.dataset.budgetKey === key) return;
+  if (box.dataset.budgetKey && box.querySelector("input:valid:not(:placeholder-shown)")) {
+    toast("预算默认值或工作区已变更，请重新核对本次预算。", true);
+  }
+  box.dataset.budgetKey = key;
   clear(box);
-  const axes = (S.service && S.service.budgetDefaults) || [];
-  for (const a of axes) {
+  const sourceNames = { BUILTIN: "内置", GLOBAL: "全局", STARTUP: "启动参数" };
+  const execution = S.execution;
+  document.getElementById("budgetmode").value = service.budgetMode;
+  document.getElementById("budgetsource").textContent =
+    "默认" + (service.budgetMode === "UNLIMITED" ? "长任务" : "标准") + "（" +
+    sourceNames[service.budgetModeSource] + "） · 标准预算用尽时" +
+    (service.onBudgetExhausted === "ASK_USER" ? "询问" : "结束") + " · 预警 " +
+    Number((execution.softLimitRatio * 100).toPrecision(12)) + "%";
+  for (const a of service.budgetDefaults) {
     const label = (AXIS_LABEL[a.axis] || a.axis) + (a.unit === "ms" ? "（秒）" : "");
-    // 【定】占位值走 `fmt` —— 与「预算」那一页显示的是同一个函数，
-    // 于是"表单里写的数"与"页面上看到的数"不可能是两个单位。
-    const dflt = a.limit === undefined ? "默认未设上限" : "默认 " + fmt(a.limit, a.unit);
+    const dflt = sourceNames[a.source] + " " + (a.limit === undefined ? "未设上限" : fmt(a.limit, a.unit));
+    const step = a.unit === "ms" ? "0.001" : "1";
     box.appendChild(
       el("div", {}, [
         el("label", { for: "bud_" + a.axis, text: label }),
         el("input", {
-          id: "bud_" + a.axis,
-          type: "number",
-          min: "1",
-          step: "1",
-          "data-axis": a.axis,
-          "data-unit": a.unit,
-          placeholder: dflt,
+          id: "bud_" + a.axis, type: "number", min: step, step,
+          "data-axis": a.axis, "data-unit": a.unit, placeholder: dflt,
         }),
       ]),
     );
   }
-  if (axes.length > 0) {
-    box.appendChild(
-      el("p", {
-        class: "hint",
-        text: "只对这一次提交生效，随 Run 冻结；resume 用的仍是当初冻结的那一份。",
-      }),
-    );
-  }
+  box.appendChild(el("p", { class: "hint", text: "仅影响本次提交。已暂停的任务请从预算页追加。" }));
+  toggleBudgetMode();
 }
+document.getElementById("budgetmode").addEventListener("change", toggleBudgetMode);
 
 /**
  * 读表单里填了值的那几条，转成 `POST /api/runs` 的 `budgets`（按 axis id）。
@@ -383,19 +400,39 @@ function renderWorkspaces() {
 // 切换与提交共享一个短锁，避免界面已经选了 B 而服务器仍在 A 受理请求。
 let pendingWorkspaceAction = false;
 function lockWorkspace(locked) {
-  pendingWorkspaceAction = locked;
-  for (const id of ["wspicker", "wsnew", "startbtn", "meeting"]) document.getElementById(id).disabled = locked;
+  pendingWorkspaceAction = locked || S.incompatible;
+  for (const id of ["wspicker", "wsnew", "startbtn", "meeting", "task", "runmodel"]) document.getElementById(id).disabled = pendingWorkspaceAction;
 }
-function clearWorkspaceSelection() {
-  if (document.getElementById("meeting").checked) setMeeting(false);
+// 先同步撤掉旧内容和所有可操作控件，再发新请求。详情慢或失败时，旧审批也不能留在新标题下。
+function clearRunSelection() {
+  clearTimeout(S.refreshTimer);
+  if (S.sse) S.sse.close();
+  S.sse = null;
   disposeTraceInspector();
   disposeModelAuditViewer();
   S.runId = "";
   S.detail = null;
   S.pending = [];
-  if (S.sse) S.sse.close();
+  S.lastCheckpoint = "";
+  S.checkpointPanel = null;
+  S.stream = "";
+  S.expanded.clear();
+  renderPending();
   document.getElementById("runview").hidden = true;
+  for (const id of ["runbar", "tabs", "view"]) clear(document.getElementById(id));
   document.getElementById("empty").hidden = false;
+}
+function clearWorkspaceSelection() {
+  clearRunSelection();
+  // 另一标签页切换也走这里。原任务草稿和会后跟进切换前的备份均不得带到新目录。
+  if (document.getElementById("meeting").checked) setMeeting(false);
+  freeTask = "";
+  document.getElementById("task").value = "";
+  document.getElementById("startstate").textContent = "";
+  const picker = document.getElementById("runmodel");
+  const initial = Array.from(picker.options).find((o) => o.defaultSelected);
+  if (initial) picker.value = initial.value;
+  document.getElementById("back-to-atlas").href = "/";
 }
 async function switchWorkspace(id) {
   if (!id || id === S.activeWorkspaceId || pendingWorkspaceAction) return;
@@ -510,6 +547,16 @@ function renderRunbar() {
         },
       }),
     );
+  } else if (d.status === "BUDGET_REQUIRED") {
+    actions.appendChild(el("button", {
+      text: "处理待追加预算",
+      onclick: () => { S.tab = "budget"; renderTabs(); renderView(); },
+    }));
+  } else if (d.status === "RECOVERY_REQUIRED") {
+    actions.appendChild(el("button", {
+      text: "处理恢复决策",
+      onclick: () => { S.tab = "recovery"; renderTabs(); renderView(); },
+    }));
   } else if (RESUMABLE.includes(d.status)) {
     /**
      * 【定】只对**可恢复**的状态显示 resume。
@@ -519,7 +566,11 @@ function renderRunbar() {
      * 副作用）。于是这个按钮的语义是「点了必错」，还曾经把服务卡死过。
      * 值域抄 `RunStatus`，与 `--list-runs` 打印的那句提示保持一致。
      */
-    actions.appendChild(el("button", { text: "resume", onclick: () => cmd(rid, "/resume") }, []));
+    const scope = commandScope();
+    const resume = el("button", { text: "resume", onclick: () => cmd(rid, "/resume", {}, scope) });
+    const context = document.createElement("atlas-resume-context");
+    context.configure(d, S.service, (ready) => { resume.disabled = !ready; });
+    actions.append(context, resume);
   } else {
     actions.appendChild(
       el("span", { class: "chip", text: "终态，不可 resume（重跑会重复已结算的副作用）" }),
@@ -627,7 +678,7 @@ function outcomePresentation(outcome) {
  * `budgetAxes` 的 used 来自 inspect，limit 来自这个 Run 冻结的 RunSpec；重新算一份
  * 会把白盒界面变成第二个预算事实源。
  */
-function coreBudgetPresentation(budgetAxes) {
+function coreBudgetPresentation(budgetAxes, softLimitRatio = 0.8) {
   const core = ["turns", "modelCalls", "toolCalls", "activeWallClockMs"];
   const byAxis = new Map((budgetAxes || []).map((a) => [a.axis, a]));
   return core.map((axis) => {
@@ -644,7 +695,7 @@ function coreBudgetPresentation(budgetAxes) {
       value: fmt(a.used, a.unit) + " / " + (limited ? fmt(a.limit, a.unit) : "未设上限"),
       percent: ratio === undefined ? "未设上限" : Math.round(ratio * 100) + "%",
       ratio: ratio === undefined ? 0 : Math.min(1, ratio),
-      tone: ratio === undefined ? "unset" : ratio >= 1 ? "hard" : ratio >= 0.8 ? "soft" : "normal",
+      tone: ratio === undefined ? "unset" : ratio >= 1 ? "hard" : ratio >= softLimitRatio ? "soft" : "normal",
     };
   });
 }
@@ -662,7 +713,7 @@ function renderRunSummary(d) {
       ])
     : el("div", { class: "result-summary neutral" }, [
         el("div", { class: "summary-heading" }, [
-          el("strong", { text: d.liveInThisProcess ? "任务正在执行" : "任务尚未结算" }),
+          el("strong", { text: d.status === "BUDGET_REQUIRED" ? "进度已保存，待追加预算" : d.liveInThisProcess ? "任务正在执行" : "任务尚未结算" }),
           el("span", { class: "chip", text: d.status }),
         ]),
         el("div", { class: "summary-detail", text: "预算用量会随 Run 事实实时更新。" }),
@@ -672,7 +723,7 @@ function renderRunSummary(d) {
   budget.appendChild(
     el("div", { class: "budget-summary-head" }, [
       el("span", {}, [
-        el("strong", { text: "本 Run 冻结预算" }),
+        el("strong", { text: d.budget.policy.mode === "UNLIMITED" ? "长任务 · 不设资源上限" : "当前有效预算" }),
         " ",
         el("span", { class: "mono muted", text: d.spec.runSpecId }),
       ]),
@@ -692,7 +743,7 @@ function renderRunSummary(d) {
     el(
       "div",
       { class: "core-budget-grid" },
-      coreBudgetPresentation(d.budgetAxes).map((m) =>
+      coreBudgetPresentation(d.budgetAxes, d.budget.policy.softLimitRatio).map((m) =>
         el("div", { class: "budget-metric " + (m.tone || "unset") }, [
           el("span", { class: "metric-label", text: m.label }),
           el("strong", { class: "mono metric-value", text: m.missing ? "暂无读数" : m.value }),
@@ -1387,9 +1438,46 @@ const AXIS_LABEL = {
 };
 
 function renderBudget(view, d) {
+  const { policy, checkpoint, decisions, revision } = d.budget;
+  if (d.status === "BUDGET_REQUIRED" && checkpoint) {
+    const panel = S.checkpointPanel || document.createElement("atlas-budget-checkpoint");
+    S.checkpointPanel = panel;
+    const id = d.runId;
+    const activeWorkspaceId = S.activeWorkspaceId;
+    const expectedApprovalMode = S.service.approvalModeId;
+    panel.configure(d, async (body) => {
+      if (S.runId !== id || S.activeWorkspaceId !== activeWorkspaceId) throw new Error("请重新选择任务。");
+      try {
+        await api("/api/runs/" + encodeURIComponent(id) + "/budget", {
+          method: "POST", body: { ...body, activeWorkspaceId, expectedApprovalMode },
+        });
+      } catch (err) {
+        toast(err.message, true);
+        throw err;
+      } finally {
+        await refresh();
+      }
+    }, S.service);
+    view.appendChild(panel);
+    view.appendChild(el("p", { class: "mono muted", text: "checkpoint " + checkpoint.checkpointId }));
+  }
+  if (decisions.length) {
+    const historyPanel = document.createElement("atlas-budget-history");
+    historyPanel.configure(d);
+    view.appendChild(historyPanel);
+  }
+  const unlimited = policy.mode === "UNLIMITED";
+  view.appendChild(el("h4", { text: "当前有效预算 · 修订 " + revision }));
+  view.appendChild(el("p", {
+    class: unlimited ? "warn" : "muted",
+    text: (unlimited ? "长任务 · 按实际用量计量，资源无上限" :
+      "标准预算 · 预警 " + Number((policy.softLimitRatio * 100).toPrecision(12)) + "% · " +
+      (policy.onExhausted === "ASK_USER" ? "触顶时询问" : "触顶时结束")) +
+      " · 连续失败保护" + (policy.guardFailures ? "开启" : "关闭") + (d.budget.summaryOnly ? " · 仅总结" : ""),
+  }));
   for (const a of d.budgetAxes) {
     const ratio = a.limit ? Math.min(1, a.used / a.limit) : 0;
-    const cls = ratio >= 1 ? "hard" : ratio >= 0.8 ? "soft" : "";
+    const cls = ratio >= 1 ? "hard" : ratio >= policy.softLimitRatio ? "soft" : "";
     view.appendChild(
       el("div", { class: "axis" + (a.limit === undefined ? " unset" : "") }, [
         el("div", { class: "label" }, [
@@ -1407,6 +1495,12 @@ function renderBudget(view, d) {
       ]),
     );
   }
+  const initial = el("details", {}, [el("summary", { text: "查看创建执行时的原始上限" })]);
+  for (const item of d.budget.originalAxes) {
+    initial.appendChild(el("div", { class: "mono", text: item.field + " · " +
+      (item.limit === undefined ? "未设上限" : fmt(item.limit, item.unit)) }));
+  }
+  view.appendChild(initial);
   view.appendChild(el("h4", { text: "未达成的必需项（按成因）" }));
   const causes = Object.keys(d.snapshot.unmetCauseCounts);
   view.appendChild(
@@ -1473,7 +1567,7 @@ function renderBudget(view, d) {
 }
 
 function fmt(n, unit) {
-  if (unit === "ms") return Math.round(n / 1000) + "s";
+  if (unit === "ms") return n / 1000 + "s";
   return String(n);
 }
 
@@ -1493,7 +1587,11 @@ function fmt(n, unit) {
  * ══════════════════════════════════════════════════════════════════════
  */
 function unfmt(n, unit) {
-  return unit === "ms" ? n * 1000 : n;
+  const converted = unit === "ms" ? Math.round(n * 1000) : n;
+  if (!Number.isSafeInteger(converted) || converted <= 0 || (unit === "ms" && converted / 1000 !== n)) {
+    throw new Error("预算必须为正整数，时间请精确到毫秒。");
+  }
+  return converted;
 }
 
 // ── 产物
@@ -1621,7 +1719,13 @@ const TRACE_EVENT_META = {
   ArtifactVerified: { label: "产物验证完成", category: "verify", tone: "ok", important: true },
   ActionBatchSettled: { label: "操作批次已结算", category: "tool", tone: "tool" },
   BudgetSoftLimitReached: { label: "预算接近上限", category: "diagnostic", tone: "warn", important: true },
-  BudgetHardLimitReached: { label: "预算达到上限", category: "diagnostic", tone: "bad", important: true },
+  BudgetHardLimitReached: { label: "预算达到上限", category: "diagnostic", tone: "warn", important: true },
+  BudgetCheckpointSaved: { label: "已保存预算检查点", category: "diagnostic", tone: "flow", important: true },
+  BudgetExtensionRequested: { label: "等待追加预算", category: "diagnostic", tone: "warn", important: true },
+  BudgetExtensionGranted: { label: "已追加预算", category: "diagnostic", tone: "ok", important: true },
+  BudgetExtensionDeclined: { label: "用户结束本次执行", category: "diagnostic", tone: "flow", important: true },
+  BudgetModeChanged: { label: "已转为长任务", category: "diagnostic", tone: "warn", important: true },
+  BudgetExecutionResumed: { label: "已从预算检查点继续", category: "diagnostic", tone: "flow", important: true },
   RecoveryRequired: { label: "需要恢复确认", category: "diagnostic", tone: "warn", important: true },
   RecoveryResolved: { label: "恢复项已决定", category: "diagnostic", tone: "flow", important: true },
   ProgressWarning: { label: "已提示模型换策略", category: "diagnostic", tone: "warn", important: true },
@@ -1837,6 +1941,18 @@ function traceEventPresentation(line) {
     case "BudgetHardLimitReached":
       summary = (payload.axis || "未知预算轴") + " · " + (payload.used ?? "?") + " / " + (payload.limit ?? "?");
       abnormal = true;
+      break;
+    case "BudgetCheckpointSaved":
+    case "BudgetExtensionRequested":
+      summary = (payload.checkpointId || "") + " · 触顶项 " + (Array.isArray(payload.blocked) ? payload.blocked.join("、") : "未知");
+      break;
+    case "BudgetExtensionGranted":
+    case "BudgetExtensionDeclined":
+    case "BudgetModeChanged":
+    case "BudgetExecutionResumed":
+      summary = (payload.checkpointId || "") + " · 修订 " + (payload.revision ?? "?") +
+        (payload.decision ? " · " + payload.decision : "") +
+        (payload.increments ? " · " + traceJson(payload.increments) : "");
       break;
     case "RecoveryRequired":
       summary = "待确认项 " + (payload.items ?? "?") + " 个";
@@ -2802,21 +2918,22 @@ function renderRecovery(view, d) {
     const note = el("input", { type: "text", placeholder: "写一句你确认了什么（会进 Trace）" });
     view.appendChild(el("h4", { text: "带决策继续" }));
     view.appendChild(note);
-    view.appendChild(
-      el("div", { class: "row" }, [
-        el("button", {
-          class: "primary",
-          text: "CONTINUE（我已人工确认外部状态）",
-          onclick: () => cmd(d.runId, "/resume", { recoveryDecision: "CONTINUE", recoveryNote: note.value }),
-        }),
-        " ",
-        el("button", {
-          class: "danger",
-          text: "ABORT（不继续，收在 CANCELLED）",
-          onclick: () => cmd(d.runId, "/resume", { recoveryDecision: "ABORT", recoveryNote: note.value }),
-        }),
-      ]),
-    );
+    const scope = commandScope();
+    const resume = el("button", {
+      class: "primary",
+      text: "CONTINUE（我已人工确认外部状态）",
+      onclick: () => cmd(d.runId, "/resume", { recoveryDecision: "CONTINUE", recoveryNote: note.value }, scope),
+    });
+    const context = document.createElement("atlas-resume-context");
+    context.configure(d, S.service, (ready) => { resume.disabled = !ready; });
+    view.append(context, el("div", { class: "row" }, [
+      resume,
+      el("button", {
+        class: "danger",
+        text: "ABORT（不继续，收在 CANCELLED）",
+        onclick: () => cmd(d.runId, "/resume", { recoveryDecision: "ABORT", recoveryNote: note.value }, scope),
+      }),
+    ]));
     view.appendChild(
       el("p", {
         class: "muted",
@@ -2981,7 +3098,7 @@ function approvalCard(p) {
       el("button", {
         class: "primary",
         text: "批准",
-        onclick: () => answer(p.pendingId, { kind: "APPROVAL", approved: true }),
+        onclick: () => answer(p, { kind: "APPROVAL", approved: true }),
       }),
       /**
        * 「批准，且本次 Run 不再问」（ADR-0012）。
@@ -3000,12 +3117,12 @@ function approvalCard(p) {
           "只对这个 Run 生效、不落盘。之后的放行会记为 decidedBy=AUTO —— " +
           "与你亲手批准的那些在时间线上可以区分。",
         onclick: () =>
-          answer(p.pendingId, { kind: "APPROVAL", approved: true, alwaysForRun: true }),
+          answer(p, { kind: "APPROVAL", approved: true, alwaysForRun: true }),
       })]),
       el("button", {
         class: "danger",
         text: "拒绝",
-        onclick: () => answer(p.pendingId, { kind: "APPROVAL", approved: false, reason: "用户在界面上拒绝" }),
+        onclick: () => answer(p, { kind: "APPROVAL", approved: false, reason: "用户在界面上拒绝" }),
       }),
     ]),
   );
@@ -3026,7 +3143,7 @@ function handoffCard(p) {
       el("button", {
         class: "primary",
         text: "我做完了",
-        onclick: () => answer(p.pendingId, { kind: "HANDOFF", note: note.value }),
+        onclick: () => answer(p, { kind: "HANDOFF", note: note.value }),
       }),
     ]),
     // §20.3【定】：完成信号 ≠ 任务成功，系统会重新 Observation。
@@ -3046,7 +3163,7 @@ function questionCard(p) {
       el("button", {
         class: "opt",
         text: o,
-        onclick: () => answer(p.pendingId, { kind: "QUESTION", choice: o }),
+        onclick: () => answer(p, { kind: "QUESTION", choice: o }),
       }),
     );
   }
@@ -3056,22 +3173,30 @@ function questionCard(p) {
     el("div", { class: "row" }, [
       el("button", {
         text: "用我写的",
-        onclick: () => answer(p.pendingId, { kind: "QUESTION", choice: free.value }),
+        onclick: () => answer(p, { kind: "QUESTION", choice: free.value }),
       }),
       // 【定】「你自己定」是一条**正常的降级路径**，不是错误（阶段 3.5 决 3）。
       // 措辞跟着语义走，不要写成「跳过」。
       el("button", {
         text: "你自己定",
-        onclick: () => answer(p.pendingId, { kind: "QUESTION", choice: "" }),
+        onclick: () => answer(p, { kind: "QUESTION", choice: "" }),
       }),
     ]),
   );
   return card;
 }
 
-async function answer(pendingId, payload) {
+async function answer(request, payload) {
+  const { runId, pendingId } = request;
+  // 已移除按钮的点击可能已经入队。即使后端仍在等旧任务，这里也不能批准它。
+  if (runId !== S.runId || !S.pending.some((p) => p.runId === runId && p.pendingId === pendingId)) return;
+  const stream = S.sse;
   try {
-    await api("/api/pending/" + encodeURIComponent(pendingId), { method: "POST", body: payload });
+    await api("/api/pending/" + encodeURIComponent(pendingId), { method: "POST", body: {
+      ...payload, activeWorkspaceId: S.activeWorkspaceId, expectedApprovalMode: S.service.approvalModeId,
+      runId,
+    } });
+    if (stream !== S.sse) return;
     S.pending = S.pending.filter((p) => p.pendingId !== pendingId);
     renderPending();
   } catch (err) {
@@ -3082,26 +3207,62 @@ async function answer(pendingId, payload) {
 
 // ═══════════════════════════════════════════════════════════ 命令与刷新
 
-async function cmd(runId, suffix, body) {
+// 续跑按钮使用渲染那一刻显示的权限。列表刷新先于详情返回时不能偷换成新档位。
+function commandScope() {
+  return { activeWorkspaceId: S.activeWorkspaceId, expectedApprovalMode: S.service.approvalModeId };
+}
+
+async function cmd(runId, suffix, body, scope = commandScope()) {
+  if (S.runId !== runId || S.activeWorkspaceId !== scope.activeWorkspaceId) return;
   try {
     await api("/api/runs/" + encodeURIComponent(runId) + suffix, {
       method: "POST",
-      body: body || {},
+      body: { ...body, ...scope },
     });
     toast("已提交");
     await refresh();
   } catch (err) {
     toast(err.message, true);
+    await refresh().catch((e) => toast(e.message, true));
   }
 }
+
+// 审批模式的改变不产生 RunEvent。只在续跑环境变化时重取详情，避免轮询打断正在编辑的输入。
+async function checkResumeEnvironment() {
+  const detail = S.detail;
+  if (document.hidden || !detail || detail.liveInThisProcess ||
+      (detail.status !== "BUDGET_REQUIRED" && !RESUMABLE.includes(detail.status))) return;
+  const state = await api("/api/state");
+  if (S.detail !== detail) return;
+  const item = state.runs.find((r) => r.runId === detail.runId);
+  if (state.activeWorkspaceId !== S.activeWorkspaceId ||
+      state.service.approvalModeId !== S.service.approvalModeId ||
+      state.service.executionPrivilege !== S.service.executionPrivilege ||
+      (item && (item.liveInThisProcess || item.status !== detail.status))) {
+    await refresh();
+  }
+}
+const checkEnvironment = () => void checkResumeEnvironment().catch((err) => toast(err.message, true));
+window.addEventListener("focus", checkEnvironment);
+setInterval(checkEnvironment, 12000);
 
 let refreshSequence = 0;
 async function refresh() {
   const ticket = ++refreshSequence;
   const state = await api("/api/state");
   if (ticket !== refreshSequence) return;
+  if (!state.preferences?.execution || !state.service?.budgetVersion ||
+      typeof state.service.longGuardFailures !== "boolean" || !state.service.onBudgetExhausted) {
+    S.incompatible = true;
+    clearWorkspaceSelection();
+    for (const control of document.querySelectorAll("button, input, textarea, select")) control.disabled = true;
+    const message = "工作台已更新，请在终端重启 npm run ui 并打开新链接。";
+    document.getElementById("empty").textContent = message;
+    throw new Error(message);
+  }
   if (S.activeWorkspaceId && state.activeWorkspaceId !== S.activeWorkspaceId) clearWorkspaceSelection();
   S.service = state.service;
+  S.execution = state.preferences.execution;
   S.runs = state.runs;
   S.workspaces = state.workspaces || [];
   S.activeWorkspaceId = state.activeWorkspaceId || "";
@@ -3128,7 +3289,13 @@ async function refresh() {
     }
     if (!current()) return;
     S.detail = d;
-    S.pending = d.pending || [];
+    if (d.status === "BUDGET_REQUIRED" && d.budget.checkpoint && S.lastCheckpoint !== d.budget.checkpoint.checkpointId) {
+      S.lastCheckpoint = d.budget.checkpoint.checkpointId;
+      S.tab = "budget";
+      document.getElementById("view").scrollTop = 0;
+    }
+    if (d.status !== "BUDGET_REQUIRED") S.checkpointPanel = null;
+    S.pending = (d.pending || []).filter((p) => p.runId === askedFor);
     document.getElementById("empty").hidden = true;
     document.getElementById("runview").hidden = false;
     renderRunbar();
@@ -3156,12 +3323,8 @@ function scheduleRefresh() {
 }
 
 function selectRun(runId) {
-  disposeTraceInspector();
-  disposeModelAuditViewer();
+  clearRunSelection();
   S.runId = runId;
-  S.detail = null;
-  S.stream = "";
-  S.expanded.clear();
   S.traceUi = createTraceUi(runId);
   S.modelAuditUi = createModelAuditUi(runId);
   renderRuns();
@@ -3180,7 +3343,11 @@ function connectSSE(runId) {
     "/api/runs/" + encodeURIComponent(runId) + "/events?since=" + since + "&t=" + encodeURIComponent(TOKEN),
   );
   S.sse = es;
+  // A → B → A 时 runId 又相同，必须同时校验连接实例，不能让旧流覆盖新卡片。
+  const workspaceId = S.activeWorkspaceId;
+  const current = () => S.sse === es && S.runId === runId && S.activeWorkspaceId === workspaceId;
   es.onmessage = (m) => {
+    if (!current()) return;
     let e;
     try {
       e = JSON.parse(m.data);
@@ -3196,8 +3363,9 @@ function connectSSE(runId) {
     scheduleRefresh();
   };
   es.addEventListener("pending", (m) => {
+    if (!current()) return;
     try {
-      S.pending = JSON.parse(m.data);
+      S.pending = JSON.parse(m.data).filter((p) => p.runId === runId);
       renderPending();
     } catch {
       /* 忽略 */
@@ -3212,6 +3380,7 @@ function connectSSE(runId) {
    * 用户只会看到「不再更新了」。
    */
   es.onerror = () => {
+    if (!current()) return;
     if (es.readyState === EventSource.CLOSED) {
       toast("事件流已断开（服务可能重启过 —— 用终端新打印的 URL 重开）", true);
     }
@@ -3249,14 +3418,18 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
     const mode = document.getElementById("approvalmode").value;
     // 预算：只送填了值的那几条。一条都没填就整个字段不送 ——
     // 送一个空对象与不送在服务端等价，但少一个字段就少一次"它到底改没改"的疑问。
-    const budgets = readBudgetInputs();
+    const budgetMode = document.getElementById("budgetmode").value;
+    const guardFailures = budgetMode === "UNLIMITED" ? document.getElementById("budgetguard").checked : undefined;
+    const budgets = budgetMode === "STANDARD" ? readBudgetInputs() : undefined;
     const picker = document.getElementById("runmodel");
     const modelSelection = JSON.parse(picker.value);
     const r = await api("/api/runs", {
       method: "POST",
-      body: { ...(meeting ? { meeting } : { task }), activeWorkspaceId: S.activeWorkspaceId, modelSelection, approvalMode: mode, ...(budgets ? { budgets } : {}) },
+      body: { ...(meeting ? { meeting } : { task }), activeWorkspaceId: S.activeWorkspaceId, modelSelection, expectedApprovalMode: mode,
+        budgetMode, guardFailures, expectedBudgetVersion: S.service.budgetVersion, ...(budgets ? { budgets } : {}) },
     });
     state.textContent = "";
+    delete document.getElementById("budgetfields").dataset.budgetKey;
     if (meeting) setMeeting(false);
     else document.getElementById("task").value = "";
     picker.value = Array.from(picker.options).find((o) => o.defaultSelected).value;
@@ -3265,6 +3438,8 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
     selectRun(r.runId);
   } catch (err) {
     state.textContent = err.message;
+    // 另一页可能已修改全局预算。只重取数据，保留任务文本供用户核对，绝不自动重试。
+    await refresh().catch((e) => toast(e.message, true));
   } finally {
     lockWorkspace(false);
   }
@@ -3295,7 +3470,7 @@ document.getElementById("approvalmode").addEventListener("change", async (ev) =>
   const mode = ev.target.value;
   const state = document.getElementById("startstate");
   try {
-    await api("/api/approval-mode", { method: "POST", body: { mode } });
+    await api("/api/approval-mode", { method: "POST", body: { mode, activeWorkspaceId: S.activeWorkspaceId, expectedApprovalMode: S.service.approvalModeId } });
     state.textContent =
       mode === "AUTO"
         ? "已切到 AUTO。一般操作自动批准，要求逐次确认和正在等待的操作仍需处理。"
@@ -3347,7 +3522,21 @@ wsForm.addEventListener("submit", async (ev) => {
 const wsWarn = el("div", { class: "ws-warn" });
 document.getElementById("wsbox").appendChild(wsWarn);
 
-void refresh().catch((err) => {
+// 从工作台深链到某次执行，刷新时只在同一项目内定位。Token 仍只存于当前标签页。
+const initialUrl = new URL(location.href);
+const initialRun = initialUrl.searchParams.get("run");
+const fromWorkspace = initialUrl.searchParams.get("project");
+const fromTask = initialUrl.searchParams.get("conversation");
+if (fromTask) document.getElementById("back-to-atlas").href = "/?conversation=" + encodeURIComponent(fromTask);
+void refresh().then(() => {
+  if (!initialRun) return;
+  if (fromWorkspace && fromWorkspace !== S.activeWorkspaceId) {
+    toast("当前项目已变化，请从工作台重新打开执行详情", true);
+    return;
+  }
+  selectRun(initialRun);
+}).catch((err) => {
+  if (S.incompatible) return;
   document.getElementById("empty").textContent =
     "连不上服务：" + err.message + "（Token 过期了？重新用终端打印的那个 URL 打开）";
 });

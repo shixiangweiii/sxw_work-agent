@@ -121,7 +121,8 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
       stream: true,
     };
 
-    if (this.deps.tools.length > 0) {
+    // 仅总结的授权只覆盖一次文字答复。计数请求同样不能声明工具。
+    if (!frame.summaryOnly && this.deps.tools.length > 0) {
       body["tools"] = this.deps.tools.map((t) => ({
         name: t.definition.name,
         description: t.definition.description,
@@ -132,7 +133,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
     // 端点声明说这个开关有效时才发。无效时发它没有坏处但也没有意义 ——
     // 实测四端点全部静默接受，三个不生效，没有一个会告诉你「我不支持」。
     // 串行由 Runtime 自持保证（D-01），这里只是可有可无的加成。
-    if (this.profile.protocol.honorsDisableParallelToolCalls) {
+    if (!frame.summaryOnly && this.profile.protocol.honorsDisableParallelToolCalls) {
       body["tool_choice"] = { type: "auto", disable_parallel_tool_use: true };
     }
 

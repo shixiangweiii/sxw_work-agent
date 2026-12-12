@@ -28,7 +28,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   CollectingTraceSink,
-  DEFAULT_BUDGETS,
   asId,
   canonicalWorkspacePath,
   type ModelInvocationObserver,
@@ -42,10 +41,11 @@ import {
   type ToolSnapshot,
   type TranscriptEntry,
 } from "@workagent/harness-runtime";
+import { OFFICE_BUDGETS } from "../execution-budgets.js";
 import { RandomIdGenerator } from "@workagent/testkit";
 import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
 import { commonTools } from "@workagent/tools-common";
-import type { UiServiceInfo } from "../../../workagent-service/src/api-types.js";
+import type { UiServiceInfo } from "../../../web-api.js";
 import { appendLogSnapshot, microCaseTools } from "@workagent/micro-cases";
 import { compose, DEFAULT_TOOLS, REPO_ROOT, loadEnv, workspaceStorage, type Composed } from "../compose.js";
 import {
@@ -697,7 +697,7 @@ async function main(): Promise<void> {
 
   const inj8 = injectionTest(
     "8",
-    "apps/workagent-ui/public/__boundary_canary.js",
+    "apps/workagent-ui/src/__boundary_canary.tsx",
     '// 判别力实测的临时文件，写完立刻删。\nimport { HarnessRuntime } from "@workagent/harness-runtime";\nexport const x = HarnessRuntime;\n',
   );
   fact("注入后第 8 条命中", inj8.hit ?? "（没命中 —— 这条 grep 没有判别力）");
@@ -705,6 +705,18 @@ async function main(): Promise<void> {
     inj8.hit !== undefined,
     "往 UI 目录注入一行对 Runtime 的 import，第 8 条当场翻红并指出行号",
   );
+
+  const reactInjection = injectionTest(
+    "10", "apps/workagent-ui/src/__unsafe_canary.tsx",
+    'const reply = <div dangerouslySetInnerHTML={{ __html: text }} />;\n',
+  );
+  const relativeImport = injectionTest(
+    "8", "apps/workagent-ui/src/__coupling_canary.tsx",
+    'import type { RunHost } from "../../workagent-service/src/run-host.js";\n',
+  );
+  fact("工作台注入", [reactInjection.hit, relativeImport.hit].join(" / "));
+  // 反例：从第 10 条扫描范围去掉 src，检查器仍受保护但 TSX 注入会漏报。
+  verdict(!!reactInjection.hit && !!relativeImport.hit, "工作台源码的 HTML 直写和相对路径引入 Service 均会翻红");
 
   const inj9 = injectionTest(
     "9",
@@ -2691,7 +2703,7 @@ async function main(): Promise<void> {
         fact("service.budgetDefaults", `${defaults.length} 条 · turns=${dTurns?.limit}`);
         const l4 =
           defaults.length === axes.length &&
-          dTurns?.limit === DEFAULT_BUDGETS.maxTurns &&
+          dTurns?.limit === OFFICE_BUDGETS.maxTurns &&
           dTurns?.field === "maxTurns" &&
           dTotal !== undefined &&
           dTotal.limit === undefined;
@@ -2701,7 +2713,7 @@ async function main(): Promise<void> {
             ? `八条轴的默认值走 Runtime 的 readBudgetLimits（与 budgetAxes 同一张表），` +
               `且「没设上限」的那条如实缺席 limit —— 不是 0，也不是 Infinity`
             : `默认值对不上：${defaults.length} 条（轴有 ${axes.length} 条）、` +
-              `turns=${dTurns?.limit}（期望 ${DEFAULT_BUDGETS.maxTurns}）、` +
+              `turns=${dTurns?.limit}（期望 ${OFFICE_BUDGETS.maxTurns}）、` +
               `totalWallClockMs.limit=${dTotal?.limit}（期望 undefined）`,
         );
       } finally {
@@ -2853,7 +2865,7 @@ async function main(): Promise<void> {
           : `第二组 budgetAxes 没有驱动摘要变化：${JSON.stringify(shifted)}`,
       );
 
-      const uiHtml = readFileSync(resolve(REPO_ROOT, "apps/workagent-ui/public/index.html"), "utf8");
+      const uiHtml = readFileSync(resolve(REPO_ROOT, "apps/workagent-ui/public/inspector.html"), "utf8");
       const uiCss = readFileSync(resolve(REPO_ROOT, "apps/workagent-ui/public/app.css"), "utf8");
       const topbarStart = uiCss.indexOf("#topbar {");
       const topbarEnd = uiCss.indexOf("\n}", topbarStart);

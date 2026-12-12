@@ -130,34 +130,12 @@ export const BOUNDARIES: Boundary[] = [
     allowed: [],
   },
   {
-    /**
-     * ★阶段 4。**UI 不得依赖任何后端模块。**
-     *
-     * §5.5 保留的那条约束是「UI 通过 RunEvent 流驱动，不直接读 Runtime
-     * 内部状态」—— 它现在是**物理成立**的：`public/` 里是浏览器直接跑的
-     * 静态资源，import 不到任何 TS 模块。
-     *
-     * 【定】那这条 grep 是不是恒真式？**不是。** 它成立靠的是「UI 没有构建
-     * 步骤」这个事实，而这个事实随时会被一次「给界面加个打包器」的改动破坏 ——
-     * 那一刻这条 grep 是唯一会说话的东西。恒真式的判据是「无论代码怎么改都为真」，
-     * 这条不是：改成有构建步骤、再 import 一个 Runtime 类型，它立刻红。
-     *
-     * ── 扫描范围：**整个 `apps/workagent-ui/`**，不只是 `public/` ──────────
-     *
-     * 评审（codex 5.2）指出的：只扫 `public/` 的话，ADR-0009 那句
-     * 「加了构建步骤再 import 一个 Runtime 类型，它立刻红」**不成立** ——
-     * 引入打包器之后源码会在 `src/`（不扫），产物落进 `public/` 时包名
-     * 早被打包器消解掉了。也就是说那条 grep 证明的是「往 public 放文件会红」，
-     * 而不是 ADR 声称的那件事。这是我自己的过度声明。
-     *
-     * 放宽到整个 app 目录之后它才对得上：`src/` 里的 import、以及
-     * `package.json` 里新增的前端依赖，都会被扫到。
-     * 唯一要放行的是本包自己的 `name: "@workagent/ui"` 那一行。
-     */
+    // 新工作台经 Vite 打包，旧检查器仍是静态资源。只看打包结果会漏掉类型引用，
+    // 所以要连同原始 TSX、依赖清单和共享线上契约一起检查。
     id: "8",
     desc: "★阶段 4：UI 不得依赖任何后端模块",
-    pattern: "@workagent/",
-    paths: ["apps/workagent-ui"],
+    pattern: "@workagent/|[.][.]/([.][.]/)*(workagent-service|cli|packages|adapters|tools|cases)/",
+    paths: ["apps/workagent-ui", "apps/web-api.ts"],
     allowed: [],
     // 【定】只放行本包自己的包名声明**那一行**，不是整个 package.json ——
     // 往同一个文件里加一个依赖仍然要翻红（用 allowed 就做不到这件事）。
@@ -200,8 +178,8 @@ export const BOUNDARIES: Boundary[] = [
      */
     id: "10",
     desc: "★阶段 4：模型产出不得走 innerHTML / outerHTML / insertAdjacentHTML",
-    pattern: "\\.(inner|outer)HTML|insertAdjacent" + "HTML",
-    paths: ["apps/workagent-ui/public"],
+    pattern: "\\.(inner|outer)HTML|insertAdjacent" + "HTML|dangerouslySetInnerHTML",
+    paths: ["apps/workagent-ui/public", "apps/workagent-ui/src", "apps/workagent-ui/index.html"],
     allowed: [],
   },
   {
@@ -221,7 +199,7 @@ export const BOUNDARIES: Boundary[] = [
     id: "11",
     desc: "★阶段 4：界面不得用内联 style 属性（被自己的 CSP 丢弃）",
     pattern: "style: \"|style=\\\"",
-    paths: ["apps/workagent-ui/public"],
+    paths: ["apps/workagent-ui/public", "apps/workagent-ui/src", "apps/workagent-ui/index.html"],
     allowed: [],
   },
   {
@@ -363,7 +341,7 @@ export function grepBoundary(b: Boundary): string[] {
   try {
     raw = execFileSync(
       "grep",
-      ["-rnE", "--exclude-dir=node_modules", b.pattern, ...b.paths],
+      ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=dist", b.pattern, ...b.paths],
       { cwd: REPO_ROOT, encoding: "utf8" },
     );
   } catch (err) {

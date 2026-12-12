@@ -3,5 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Layer 1：白盒界面。纯静态资源 —— 没有 src/、没有构建步骤、没有一行 import。见边界 grep 第 8 条。"
+  "description": "Atlas 工作台和白盒检查器，通过 HTTP 与 SSE 使用同一个本地服务。",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters -p tsconfig.json"
+  },
+  "dependencies": {
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "vite": "^7.3.1"
+  }
 }

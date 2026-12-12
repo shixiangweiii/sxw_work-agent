@@ -154,7 +154,21 @@ export interface FrameValidation {
 }
 
 /** 配套事实只用于写入。工具结果和本次结算的 RUN_META 必须在同一个事务内提交。 */
-export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & { pairedFacts?: ResumableRunFacts };
+export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & {
+  pairedFacts?: ResumableRunFacts;
+  /** 与记录同事务提交。消费检查点还须锁定读到的最后序号，避免旧决策误用到下一次暂停。 */
+  budgetTransition?: {
+    from: RunStatus;
+    to: RunStatus;
+    expectedSequence?: number;
+  };
+};
+
+/** 同一个进程的不同数据库连接也要独占执行权，关闭或发生异常时应释放。 */
+export interface RunSegment {
+  sequence: number;
+  release(now: number): Promise<void>;
+}
 
 /**
  * TranscriptStorePort —— 消息追加与重建。
@@ -165,9 +179,14 @@ export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & { pairedFacts
 export interface TranscriptStorePort {
   /** 返回最后一条已提交记录的序号，含可选的配套事实。 */
   append(entry: TranscriptAppend): Promise<number>;
+  /** 授权写入和执行权必须一起获取。持有者仍活着时，普通崩溃恢复也不能并发启动。 */
+  beginBudgetSegment(entry: TranscriptAppend & { budgetTransition: NonNullable<TranscriptAppend["budgetTransition"]> }):
+    Promise<RunSegment>;
   /** 从最后一个 COMPACT_BOUNDARY 的原子 summary + kept snapshot 接续重建。 */
   rebuildMessages(runId: RunId): Promise<ContextMessage[]>;
   readAll(runId: RunId): Promise<TranscriptEntry[]>;
+  /** 仅供展示。略去已被更新快照取代的旧 compact 正文，恢复与审计始终读全量。 */
+  readForInspection?(runId: RunId): Promise<TranscriptEntry[]>;
   /**
    * 最后一条**已落盘 transcript 条目**的序号。
    *
@@ -217,7 +236,9 @@ export interface RunStorePort {
     spec: RunSpec;
     status: RunStatus;
     now: Timestamp;
-  }): Promise<void>;
+    /** 有执行策略的首段：任务消息与执行权必须和 Run 同时对其他连接可见。 */
+    initialTask?: ContextMessage;
+  }): Promise<RunSegment | void>;
   /** 读回**冻结的那一份**。取不到说明这个 Run 不存在，不要回退到当前配置。 */
   getRunSpec(runId: RunId): Promise<RunSpec | undefined>;
   getStatus(runId: RunId): Promise<RunStatus | undefined>;
@@ -229,6 +250,9 @@ export interface RunStorePort {
 export interface RunListItem {
   runId: RunId;
   runSpecId: RunSpecId;
+  workspaceId: string;
+  agentSpecId: string;
+  conversationId?: string;
   status: RunStatus;
   /** 任务原文的前若干字符，供终端一眼认出是哪个 Run。 */
   task: string;

@@ -32,7 +32,10 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { parseExecution } from "../../cli/src/execution-budgets.js";
+import type { UiPreferences } from "../../web-api.js";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { canonicalWorkspacePath, workspaceIdOf } from "@workagent/harness-runtime";
@@ -73,6 +76,7 @@ export interface WorkspaceEntry {
  * 这是一个产品状态文件，格式变了就重新选一次目录。
  */
 interface RegistryFile {
+  preferences?: UiPreferences;
   activeId: string;
   workspaces: WorkspaceEntry[];
 }
@@ -110,6 +114,23 @@ export class WorkspaceRegistry {
 
   constructor(private readonly file: string) {
     this.data = this.load();
+  }
+
+  // 服务端口每次启动都可能变化，浏览器的同源存储无法跨端口保留这些偏好。
+  preferences(): UiPreferences {
+    // CLI 和其他本地服务也能读取同一份设置。只刷新全局偏好，不能在
+    // 一个 Run 执行期间因为另一个服务改了 activeId 就切换本进程读写目录。
+    const preferences = this.load().preferences;
+    return {
+      theme: "system", projectRoot: join(homedir(), "Atlas"), ...preferences,
+      execution: parseExecution(preferences?.execution),
+    };
+  }
+
+  savePreferences(preferences: UiPreferences): void {
+    const next = { ...this.data, preferences };
+    this.save(next);
+    this.data = next;
   }
 
   list(): WorkspaceEntry[] {
@@ -253,9 +274,20 @@ export class WorkspaceRegistry {
     }
   }
 
-  private save(): void {
+  private save(updated?: RegistryFile): void {
+    // 创建/激活项目时带上磁盘中的最新预算，不能把旧服务缓存的长任务模式写回。
+    const stored = this.load();
+    const data = updated ? { ...stored, preferences: updated.preferences }
+      : { ...this.data, preferences: stored.preferences };
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileSync(this.file, `${JSON.stringify(this.data, null, 2)}\n`, "utf8");
+    // CLI 也会读取全局预算，不能在写文件的间隙读到半份 JSON。
+    const temp = this.file + "." + randomUUID();
+    try {
+      writeFileSync(temp, JSON.stringify(data, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+      renameSync(temp, this.file);
+    } finally {
+      rmSync(temp, { force: true });
+    }
   }
 }
 

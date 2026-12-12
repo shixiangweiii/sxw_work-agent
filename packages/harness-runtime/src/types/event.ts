@@ -17,6 +17,8 @@ import type {
   Timestamp,
 } from "./ids.js";
 import type { Continue, Terminal } from "./loop.js";
+import type { ContextFrame } from "./context.js";
+import type { AppliedBudgetDecision, BudgetCheckpoint } from "../budget/policy.js";
 import type { ExecutionPrivilege, ModelUsage, RunOutcome } from "./run.js";
 import type { RuntimeErrorRecord } from "./error.js";
 import type { ApprovalDecidedBy, DataMovementDescriptor } from "./tool.js";
@@ -46,6 +48,12 @@ export type RunEvent =
   | Ev<"TurnStarted", { turn: number }>
   | Ev<"LoopContinued", { transition: Continue }>
   | Ev<"LoopTerminated", { terminal: Terminal; outcome: RunOutcome }>
+  | Ev<"BudgetCheckpointSaved", BudgetCheckpoint>
+  | Ev<"BudgetExtensionRequested", BudgetCheckpoint>
+  | Ev<"BudgetExtensionGranted", AppliedBudgetDecision>
+  | Ev<"BudgetExtensionDeclined", AppliedBudgetDecision>
+  | Ev<"BudgetModeChanged", AppliedBudgetDecision>
+  | Ev<"BudgetExecutionResumed", { checkpointId: string; revision: number }>
   /**
    * `trust` 是阶段 3 收口批补的。
    *
@@ -62,6 +70,7 @@ export type RunEvent =
         totalTokens: number;
         fixedOverheadTokens: number;
         compacted: boolean;
+        history?: ContextFrame["history"];
         trust: { hasExternalUntrusted: boolean; untrustedItems: number };
       }>
   | Ev<"ContextCompacted",

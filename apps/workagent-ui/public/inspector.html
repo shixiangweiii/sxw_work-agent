@@ -3,27 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/atlas.svg" />
     <title>Atlas · 白盒界面</title>
     <link rel="stylesheet" href="/app.css" />
+    <link rel="stylesheet" href="/budget-panel.css" />
+    <script src="/budget-panel.js"></script>
   </head>
   <body>
     <!--
-      Layer 1（V05 §5）。
-
-      【定】这个目录里**一行 import 都没有**，一个构建步骤都没有。
-      边界 grep 第 8 条守的就是这件事（表在 apps/cli/src/verify/boundaries.ts）：
-      界面只能拿到 HTTP 给它的东西，拿不到 Runtime 的任何类型或函数。
-      —— 那条规则扫的就是本目录，所以这里连它的模式串都不能原样写出来，
-      否则这个注释自己会被报成违规（第一次跑就是这样）。
-      §5.5 保留的那条约束（UI 通过 RunEvent 流驱动，不直接读 Runtime 内部状态）
-      因此是**物理成立**的，不是君子协定。
-
-      【定】第二条：模型产出的文本一律 textContent，绝不 innerHTML
-      （边界 grep 第 10 条）。审批面板是 EXECUTE 唯一的人工边界，
-      而它要显示的东西全部由模型给 —— 一个可以被展示内容伪造的边界不再是边界。
-      CLI 那边同一件事的形态是剥离 ANSI 与零宽字符（main.ts 的 forTerminal）。
+      白盒检查器保留原生静态实现。工作台与它都只使用本地 HTTP 和 SSE，
+      不引入 Service 和 Runtime 的模块。白盒中的模型原文一律作为文本展示，
+      防止模型控制审批面板的内容和布局。
     -->
     <header id="topbar">
+      <a id="back-to-atlas" href="/">← 返回工作台</a>
       <div id="svcinfo" class="svcinfo"></div>
     </header>
 
@@ -75,23 +68,18 @@
             <option value="CONFIRM">逐次确认：每个需要审批的操作都问</option>
             <option value="AUTO">AUTO：自动批准一般操作</option>
           </select>
-          <!--
-            逐 Run 的预算覆盖。默认折叠、留空 = 用默认值。
-
-            为什么它存在：实测 Run run_6c3fec671ceb（抓网页 → 下图 → 打 zip）
-            八条轴里**只有 turns 撞了墙**（18/20），其余七条全部宽裕，
-            而 maxTurns 在那之前是全仓唯一调不动的东西。
-
-            【定】它与上面那个审批档位选择器**不是一类控件**，别合并：
-            档位拨的是进程级的那一个开关（拨完留在那一档，顶栏徽章跟着变），
-            预算随 RunSpec 冻结 —— 每个 Run 一份，互不影响。
-            合并会让人以为「改完预算它就一直是这个值了」。
-
-            【定】改这里也**救不了**一个已经撞了 MAX_TURNS 的旧 Run：
-            resume 读的是冻结在 RunSpec 里的那一份。
-          -->
+          <label for="budgetmode" class="inline">本次执行预算</label>
+          <select id="budgetmode">
+            <option value="STANDARD">标准预算</option>
+            <option value="UNLIMITED">长任务（不限预算）</option>
+          </select>
+          <div class="hint" id="budgetsource"></div>
+          <div class="warn" id="budgetlong" hidden>
+            长任务不限制轮次、时长、调用次数或 Token，可能产生较高费用。审批与执行权限不变。
+            <label><input id="budgetguard" type="checkbox" checked> 保留连续失败保护</label>
+          </div>
           <details id="budgetbox">
-            <summary>预算（可选，留空用默认）</summary>
+            <summary>自定义标准预算（留空继承）</summary>
             <div id="budgetfields"></div>
           </details>
           <button type="submit" id="startbtn">开始</button>

@@ -8,6 +8,7 @@ export * from "./verification/index.js";
 export * from "./loop/index.js";
 export * from "./facade/index.js";
 export * from "./budget/index.js";
+export * from "./budget/policy.js";
 export * from "./trace/index.js";
 export * from "./model/capability/index.js";
 export * from "./workspace/index.js";

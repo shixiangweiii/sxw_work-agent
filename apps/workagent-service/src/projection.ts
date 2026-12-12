@@ -48,7 +48,7 @@ import type {
   UiTranscriptEntry,
   UiTurn,
   UiUserMessage,
-} from "./api-types.js";
+} from "../../web-api.js";
 
 export interface ProjectionInput {
   entries: TranscriptEntry[];
@@ -94,7 +94,7 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
      * 这里原本写死 `"EVENT"`，只有 assistant 的 tool_call 分支会改写成
      * TRANSCRIPT。于是一条由 **tool_result 先创建**的活动（前段 transcript 缺失、
      * 或 compact 之后只剩结果时的现实形态）会带着 `track: "EVENT"` 与一个
-     * **transcript 的序号** —— 而 `api-types.ts` 专门声明了两条轨道的证据等级
+     * **transcript 的序号** —— 而 `web-api.ts` 专门声明了两条轨道的证据等级
      * 不同。标错的字段比没有这个字段更糟。
      */
     track: UiSource["track"],
@@ -437,6 +437,18 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
           `（${Math.round(ev.payload.ratio * 100)}%）`,
         "WARN",
       );
+    case "BudgetCheckpointSaved":
+      return mk("进度已保存 · " + ev.payload.checkpointId);
+    case "BudgetExtensionRequested":
+      return mk("等待预算决策 · " + ev.payload.blocked.join("、"), "WARN");
+    case "BudgetExtensionGranted":
+      return mk(ev.payload.decision === "SUMMARY" ? "获准仅总结已有结果" : "已批准预算增量 " + JSON.stringify(ev.payload.increments));
+    case "BudgetExtensionDeclined":
+      return mk("用户决定结束本次执行");
+    case "BudgetModeChanged":
+      return mk("获准转为长任务模式");
+    case "BudgetExecutionResumed":
+      return mk("已从预算检查点继续 · " + ev.payload.checkpointId);
     case "BudgetHardLimitReached":
       return mk(`预算硬墙 ${ev.payload.axis}：${ev.payload.used} / ${ev.payload.limit}`, "ERROR");
     case "ProgressWarning":

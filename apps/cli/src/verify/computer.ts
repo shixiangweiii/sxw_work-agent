@@ -53,7 +53,7 @@ import { createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
 import { approveExcept } from "@workagent/testkit";
 import { HelperDriver, parseComputerFlags, type ComputerApprovalView } from "@workagent/tools-computer";
 import { PendingHub } from "../../../workagent-service/src/human-channels.js";
-import type { UiPending } from "../../../workagent-service/src/api-types.js";
+import type { UiPending } from "../../../web-api.js";
 import { COMPUTER_USE_PROMPT, REPO_ROOT, autoGrantVerdict, compose, type Composed } from "../compose.js";
 import { BOUNDARIES, grepBoundary } from "./boundaries.js";
 import {

@@ -14,11 +14,12 @@
  */
 
 import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
-import { mkdirSync, lstatSync } from "node:fs";
+import { mkdirSync, lstatSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   ApprovalDecider,
+  BudgetDecision,
   ApprovalDecision,
   PreparedAction,
   RunEvent,
@@ -27,7 +28,6 @@ import type {
   TranscriptEntry,
 } from "@workagent/harness-runtime";
 import {
-  DEFAULT_BUDGETS,
   NullTraceSink,
   asId,
   executionPrivilegeOf,
@@ -57,6 +57,8 @@ import {
   BUDGET_VALUE_FLAGS,
   compose,
   DEFAULT_STATE_DIR,
+  ENDPOINT_SELECTIONS,
+  endpointChoices,
   defaultCloudSandboxConfigPath,
   defaultMcpConfigPath,
   prepareDwsTools,
@@ -79,6 +81,8 @@ import {
 import { assertKnownArgs, argValue, RUN_VALUE_FLAGS } from "./entry-args.js";
 import { FileTraceSink } from "./trace/file-sink.js";
 import { finishRendering, renderEvent } from "./render.js";
+import { executionPlan, readExecutionPreferences, parseBudgetOptions } from "./execution-budgets.js";
+import { requestBudget, parseBudgetDecision, START_BUDGET_FLAGS, RESUME_BUDGET_FLAGS } from "./budget-prompt.js";
 import { StdinChannel } from "./stdin-channel.js";
 
 type Mode = "start" | "resume" | "list";
@@ -157,6 +161,7 @@ interface Args {
    * 因此走同一条判据，而不是"命令行严一点、接口松一点"。
    */
   budgets: Record<string, string>;
+  budgetDecision?: BudgetDecision;
   /**
    * 本机 computer use（ADR-0013）。默认 off；`--computer view|control` ＋
    * `--computer-apps` 显式开启。与 `--sandbox` 正交（见 tools/computer/src/config.ts）。
@@ -165,7 +170,7 @@ interface Args {
 }
 
 const cliFlags = {
-  valueFlags: ["task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
+  valueFlags: [...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
   switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
   help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
@@ -181,11 +186,11 @@ function assertModeArgs(argv: string[], mode: Mode): void {
     start: [
       ...common, "meeting",
       "task", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
-      ...BUDGET_VALUE_FLAGS,
+      ...BUDGET_VALUE_FLAGS, ...START_BUDGET_FLAGS,
     ],
     resume: [
       ...common, "meeting",
-      "resume", "trace", "no-trace", "recovery-decision", "recovery-note",
+      ...RESUME_BUDGET_FLAGS, "failure-guard", "resume", "trace", "no-trace", "recovery-decision", "recovery-note",
       "computer-allow-browsers", ...RUN_VALUE_FLAGS,
     ],
   };
@@ -212,6 +217,10 @@ function parseArgs(argv: string[]): Args {
   const resumeId = get("resume");
   const mode: Mode = argv.includes("--list-runs") ? "list" : resumeId ? "resume" : "start";
   assertModeArgs(argv, mode);
+  const budgetDecision = parseBudgetDecision(get);
+  if (mode === "resume" && get("failure-guard") !== undefined && !budgetDecision) {
+    throw new Error("恢复时只有转长任务可以设置连续失败保护");
+  }
   const meeting = argv.includes("--meeting");
   if (meeting && ["--task", "--computer", "--mcp-config", "--cloud-sandbox-config", "--computer-apps",
     "--computer-allow-browsers", "--sandbox"].some((flag) => argv.includes(flag))) {
@@ -263,6 +272,7 @@ function parseArgs(argv: string[]): Args {
     mcpConfig: get("mcp-config") ?? defaultMcpConfigPath(),
     cloudSandboxConfig: get("cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
     budgets: parseBudgetFlags(argv),
+    budgetDecision,
     computer: parseComputerFlags(get("computer"), get("computer-apps"), argv.includes("--computer-allow-browsers")),
   };
 }
@@ -312,6 +322,7 @@ export function interactiveApproval(
   describeGui: (a: PreparedAction) => Promise<ComputerApprovalView | undefined>,
   /** 部署配置里与审批相关的那几项（ADR-0018 的 trustUploadsToPool）。 */
   autoGrantOpts: AutoGrantOptions = {},
+  elevated = new Set<string>(),
 ): ApprovalDecider {
   /**
    * ── E-3：默认档位不再是「批准一切」────────────────────────────────────
@@ -348,7 +359,6 @@ export function interactiveApproval(
    * 与人亲手敲的 `y`（`HUMAN`）事后可区分。
    * ══════════════════════════════════════════════════════════════════════
    */
-  const elevated = new Set<string>();
 
   /**
    * 【定】档位判定住在 Composition Root（`compose.ts` 的 `autoGrantVerdict`），
@@ -634,7 +644,7 @@ function listRuns(dbPath: string): void {
       );
     }
     console.log(
-      `\n可恢复的状态：CANCELLED / RECOVERY_REQUIRED / RUNNING（上次崩了）。` +
+      `\n可恢复的状态：CANCELLED / RECOVERY_REQUIRED / BUDGET_REQUIRED / RUNNING（上次崩了）。` +
         `\n  npm run dev -- --resume <RunId>`,
     );
   });
@@ -665,6 +675,23 @@ async function main(): Promise<void> {
     return;
   }
 
+  const preferencesFile = process.env.WORKAGENT_PREFERENCES_FILE ?? resolve(REPO_ROOT, DEFAULT_STATE_DIR, "workspaces.json");
+  const newBudget = args.mode === "start" ? executionPlan(
+    readExecutionPreferences(preferencesFile), args.budgets, parseBudgetOptions((key) => argValue(argv, key)),
+  ).select() : undefined;
+  // 更换日常默认模型不应改变恢复目标。显式指定端点仍由 Runtime 检查冻结身份。
+  if (args.mode === "resume" && !argv.includes("--endpoint") && existsSync(args.dbPath)) {
+    const lookup = openDb({ path: args.dbPath });
+    try {
+      const frozen = await new SqliteRunStore(lookup).getRunSpec(asId<RunId>(args.runId));
+      const original = endpointChoices.find((name) =>
+        ENDPOINT_SELECTIONS[name].endpointId === frozen?.agentSpec.model.endpointId);
+      if (original) args.endpoint = original;
+    } finally {
+      lookup.close();
+    }
+  }
+  const elevated = new Set<string>();
   mkdirSync(args.workspace, { recursive: true });
   console.log(`workspace: ${args.workspace}`);
   console.log(`db       : ${args.dbPath}`);
@@ -752,7 +779,7 @@ async function main(): Promise<void> {
   let traceTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   let traceExecutionPrivilege: ExecutionPrivilege = args.sandbox;
   const traceTarget = args.trace;
-  const fileSink = traceTarget
+  const newSink = () => traceTarget
     ? new FileTraceSink(
         // N-1：文件名按 runId 定，resume 往同一个文件续写下一段。
         // 显式 --trace 时听用户的，那是「我要这一段单独存一份」的意思。
@@ -778,7 +805,9 @@ async function main(): Promise<void> {
         }),
       )
     : undefined;
-  const trace: TraceSinkPort = fileSink ?? new NullTraceSink();
+  // 互动追加会在同一进程创建新执行段。每段独立写 header / footer。
+  let fileSink = newSink();
+  const trace: TraceSinkPort = fileSink ? { emit: (event) => fileSink!.emit(event) } : new NullTraceSink();
 
   let mcp: Awaited<ReturnType<typeof connectMcpServers>> | undefined;
   /**
@@ -851,6 +880,7 @@ async function main(): Promise<void> {
         async (a) => guiDescribe?.(a),
         // ADR-0018：与 Web 入口读同一个字段（run-host.ts），两个入口的放行档位才一致
         { cloudUploadsTrusted: cloudSandboxConfig?.trustUploadsToPool === true },
+        elevated,
       ),
       ...(computerDriver ? { computer: { config: args.computer, driver: computerDriver } } : {}),
       ...(cloudSandboxConfig ? { cloudSandbox: { config: cloudSandboxConfig } } : {}),
@@ -906,23 +936,11 @@ async function main(): Promise<void> {
       console.log(`stdin    : 运行期直接敲一句话回车 = 插话；审批时回车 = 应答`);
     }
 
-    /**
-     * 预算：**只打被覆盖的轴**，没覆盖就一行都不打。
-     *
-     * 【定】它与 `--sandbox` 那种"必须一直看得见"不是一类东西 ——
-     * 预算不是安全边界，而每个 Run 的实际限额在界面「预算」页与
-     * 冻结的 `spec.budgets` 上都查得到。默认值天天打反而会被读者划过去。
-     *
-     * 但**被覆盖了就必须打**：一个静默生效的 `--max-turns 60` 与一个
-     * 被吞掉的 `--max-turns 60`，在用户那里完全不可区分（M-5 的形态）。
-     */
-    const overridden = Object.keys(args.budgets);
-    if (overridden.length > 0) {
-      const line = readBudgetLimits(composed.startupBudgets)
-        .filter((a) => overridden.includes(String(a.axis)))
-        .map((a) => `${a.field} ${a.limit}（默认 ${DEFAULT_BUDGETS[a.field] ?? "未设"}）`)
-        .join("，");
-      console.log(`budget   : ${line}`);
+    if (newBudget) {
+      const { budgets, budgetPolicy } = newBudget;
+      console.log("budget   : " + budgetPolicy.mode + " · " + budgetPolicy.onExhausted + " · " +
+        readBudgetLimits(budgets, budgetPolicy).map((a) => a.field + " " + (a.limit ?? "不限")).join("，"));
+      if (budgetPolicy.mode === "UNLIMITED") console.log("长任务不限制累计用量，模型调用可能持续产生费用。");
     }
 
     for (const n of composed.notices) {
@@ -944,33 +962,27 @@ async function main(): Promise<void> {
         return;
       }
       console.log(`resume   : ${runId}（上次状态 ${snapshot.status}，已跑 ${snapshot.turnCount} 轮）`);
-      /**
-       * 【定】resume 用的是**冻结在 RunSpec 里的**预算，不是今天的默认值，
-       * 更不是这次命令行上的 `--max-turns`。必须说出来。
-       *
-       * 不说的后果很具体：一个撞了 MAX_TURNS 的 Run，用户第一反应是
-       * `--max-turns 40 --resume <id>`，然后看着它**立刻又停在同一个数字上**，
-       * 而命令行上明明写着 40。参数没被吞（`assertKnownArgs` 认得它），
-       * 它只是对这条路径无效 —— 这正是"看起来生效、实际什么都没变"的形状，
-       * 而本仓对这个形状的处置一律是：让它开口说话。
-       */
       const frozenSpec = await composed.ports.runs.getRunSpec(asId<RunId>(runId));
       if (!frozenSpec) throw new Error(`Run ${runId} 有状态但缺少 RunSpec`);
       traceTask = frozenSpec.input.task;
       traceTimezone = frozenSpec.agentSpec.timezone;
       traceExecutionPrivilege = executionPrivilegeOf(frozenSpec.agentSpec);
-      console.log(
-        `           预算用的是**启动时冻结的那一份**（maxTurns ${frozenSpec.budgets.maxTurns}）——` +
-          `这次命令行上的 --max-* 对它无效。`,
-      );
-      console.log();
+      console.log("budget   : " + snapshot.budget.policy.mode + " · 启动时冻结的预算及已批准的增量（第 " +
+        snapshot.budget.revision + " 次调整）" +
+        snapshot.budget.axes.map((a) => a.axis + " " + a.used + "/" + (a.limit ?? "不限")).join("，"));
+      if (snapshot.budget.checkpoint && !args.budgetDecision && !args.recoveryDecision) {
+        args.budgetDecision = await requestBudget(snapshot.budget,
+          args.dbPath === ":memory:" ? undefined : recoveryCommand(argv, runId), stdin, sigint.signal);
+        if (!args.budgetDecision) return;
+      }
       gen = composed.runtime.resume(asId<RunId>(runId), {
+        ...(args.budgetDecision ? { budgetDecision: args.budgetDecision } : {}),
         ...(args.recoveryDecision ? { recoveryDecision: args.recoveryDecision } : {}),
         ...(args.recoveryNote ? { recoveryNote: args.recoveryNote } : {}),
       }) as typeof gen;
     } else {
       console.log();
-      const spec = composed.makeRunSpec(args.task);
+      const spec = composed.makeRunSpec(args.task, "CLI", undefined, newBudget);
       traceTask = spec.input.task;
       traceTimezone = spec.agentSpec.timezone;
       traceExecutionPrivilege = executionPrivilegeOf(spec.agentSpec);
@@ -984,95 +996,105 @@ async function main(): Promise<void> {
       if (runId) composed.runtime.cancel(asId<RunId>(runId), "SIGINT");
     });
 
-    let r = await gen.next();
-    while (!r.done) {
-      const e: RunEvent = r.value;
-      if (!runId) {
-        runId = String(e.runId);
-        // 插话要知道往哪个 Run 排队。start() 的 runId 是第一个事件才带出来的。
-        currentRunId = runId;
+    while (true) {
+      let r = await gen.next();
+      while (!r.done) {
+        const e: RunEvent = r.value;
+        if (!runId) {
+          runId = String(e.runId);
+          // 插话要知道往哪个 Run 排队。start() 的 runId 是第一个事件才带出来的。
+          currentRunId = runId;
+        }
+        renderEvent(e);
+        r = await gen.next();
       }
-      renderEvent(e);
-      r = await gen.next();
-    }
-    finishRendering();
+      finishRendering();
 
-    const { terminal, outcome } = r.value as {
-      terminal: { reason: string; recoveryItems?: Array<{ what: string; sideEffectState: string }> };
-      outcome?: {
-        kind: string;
-        summary?: string;
-        incompleteItems: Array<{ what: string; why: string }>;
-        recoveryItems: Array<{ what: string; sideEffectState: string }>;
+      const { terminal, outcome } = r.value as {
+        terminal: { reason: string; recoveryItems?: Array<{ what: string; sideEffectState: string }> };
+        outcome?: {
+          kind: string;
+          summary?: string;
+          incompleteItems: Array<{ what: string; why: string }>;
+          recoveryItems: Array<{ what: string; sideEffectState: string }>;
+        };
       };
-    };
 
-    console.log(`\n${"─".repeat(60)}`);
-    console.log(`RunId   : ${runId}`);
-    console.log(`Terminal: ${terminal.reason}`);
-    // outcome 缺席只有一种情况：停在 RECOVERY_REQUIRED 这个非终态上 ——
-    // Run 没结束，自然没有结果可结算。
-    console.log(`Outcome : ${outcome?.kind ?? "（未结算：Run 停在非终态）"}`);
-    // R-7：kind 只说了「算不算成功」，summary 才说了「究竟发生了什么」。
-    // 少了这一行，模型明确拒绝任务的那种 Run，用户看到的只有一个 SUCCESS。
-    if (outcome?.summary) {
-      console.log(`Summary : ${outcome.summary}`);
-    }
-    if (terminal.reason === "RECOVERY_REQUIRED") {
-      console.log("需要人工确认后才能继续：");
-      for (const i of terminal.recoveryItems ?? []) console.log(`  - ${forTerminal(i.what)}（${i.sideEffectState}）`);
-      const command = recoveryCommand(argv, runId);
-      if (args.dbPath === ":memory:") {
-        console.log("本次使用内存库，退出后无法续跑。请直接核对外部状态，勿重复提交。");
-      } else if (!command) {
-        console.log("参数包含无法安全显示的字符。请核实外部状态后使用原入口和配置，指定 --resume 和 --recovery-decision。");
-      } else {
-        console.log(
-          `\n人工确认外部状态后，带决策继续：\n` +
-            `  ${command} --recovery-decision CONTINUE --recovery-note "..."\n` +
-            `  ${command} --recovery-decision ABORT`,
-        );
+      console.log(`\n${"─".repeat(60)}`);
+      console.log(`RunId   : ${runId}`);
+      console.log(`Terminal: ${terminal.reason}`);
+      // 等待预算或外部核实时尚未结算。
+      console.log(`Outcome : ${outcome?.kind ?? "（未结算：Run 停在非终态）"}`);
+      // R-7：kind 只说了「算不算成功」，summary 才说了「究竟发生了什么」。
+      // 少了这一行，模型明确拒绝任务的那种 Run，用户看到的只有一个 SUCCESS。
+      if (outcome?.summary) {
+        console.log(`Summary : ${outcome.summary}`);
       }
-    }
-    if (outcome && outcome.incompleteItems.length > 0) {
-      console.log("未完成项：");
-      for (const i of outcome.incompleteItems) console.log(`  - ${i.what}：${i.why}`);
-    }
-    if (outcome && outcome.recoveryItems.length > 0) {
-      console.log("状态未知项（需人工确认）：");
-      for (const i of outcome.recoveryItems) console.log(`  - ${i.what}（${i.sideEffectState}）`);
-    }
+      if (terminal.reason === "RECOVERY_REQUIRED") {
+        console.log("需要人工确认后才能继续：");
+        for (const i of terminal.recoveryItems ?? []) console.log(`  - ${forTerminal(i.what)}（${i.sideEffectState}）`);
+        const command = recoveryCommand(argv, runId);
+        if (args.dbPath === ":memory:") {
+          console.log("本次使用内存库，退出后无法续跑。请直接核对外部状态，勿重复提交。");
+        } else if (!command) {
+          console.log("参数包含无法安全显示的字符。请核实外部状态后使用原入口和配置，指定 --resume 和 --recovery-decision。");
+        } else {
+          console.log(
+            `\n人工确认外部状态后，带决策继续：\n` +
+              `  ${command} --recovery-decision CONTINUE --recovery-note "..."\n` +
+              `  ${command} --recovery-decision ABORT`,
+          );
+        }
+      }
+      if (outcome && outcome.incompleteItems.length > 0) {
+        console.log("未完成项：");
+        for (const i of outcome.incompleteItems) console.log(`  - ${i.what}：${i.why}`);
+      }
+      if (outcome && outcome.recoveryItems.length > 0) {
+        console.log("状态未知项（需人工确认）：");
+        for (const i of outcome.recoveryItems) console.log(`  - ${i.what}（${i.sideEffectState}）`);
+      }
 
-    const entries = await composed.ports.transcript.readAll(asId<RunId>(runId));
-    console.log(`transcript: ${entries.length} 条`);
+      const entries = await composed.ports.transcript.readAll(asId<RunId>(runId));
+      console.log(`transcript: ${entries.length} 条`);
 
-    /**
-     * footer 把「跑完之后的事实」补进 artifact：终止原因、outcome、以及从
-     * transcript 的 RUN_META 读回的预算使用。
-     *
-     * 为什么预算要从 transcript 读而不是从事件流里凑：事件流里的 usage 是逐次的，
-     * 累计量的权威副本在 RUN_META 里（A-7 之后就是这样）。凑出来的数和权威副本
-     * 万一对不上，事后没人分得清哪个是对的。
-     */
-    if (fileSink) {
-      fileSink.finish({
-        terminal,
-        outcome: outcome ?? null,
-        transcriptEntries: entries.length,
-        /**
-         * transcript 条目占用的序号（D-2 的可核对形态）。
-         *
-         * 事件不落 transcript，所以事件流里会有空洞；把 transcript 这一侧的号
-         * 也写进 artifact，两条轨道就能只凭这一个文件对齐 ——
-         * 空洞应当恰好被这个列表填满，既不重号也不缺号。
-         */
-        transcriptSequences: entries.map((e) => e.sequence),
-        budgetUsage: readLastBudget(entries),
-        finishedAt: new Date().toISOString(),
-      });
-      console.log(`trace     : ${fileSink.filePath}`);
-      const traceId = await fileSink.published;
-      if (traceId) console.log("Langfuse  " + traceId);
+      /**
+       * footer 把「跑完之后的事实」补进 artifact：终止原因、outcome、以及从
+       * transcript 的 RUN_META 读回的预算使用。
+       *
+       * 为什么预算要从 transcript 读而不是从事件流里凑：事件流里的 usage 是逐次的，
+       * 累计量的权威副本在 RUN_META 里（A-7 之后就是这样）。凑出来的数和权威副本
+       * 万一对不上，事后没人分得清哪个是对的。
+       */
+      if (fileSink) {
+        fileSink.finish({
+          terminal,
+          outcome: outcome ?? null,
+          transcriptEntries: entries.length,
+          /**
+           * transcript 条目占用的序号（D-2 的可核对形态）。
+           *
+           * 事件不落 transcript，所以事件流里会有空洞；把 transcript 这一侧的号
+           * 也写进 artifact，两条轨道就能只凭这一个文件对齐 ——
+           * 空洞应当恰好被这个列表填满，既不重号也不缺号。
+           */
+          transcriptSequences: entries.map((e) => e.sequence),
+          budgetUsage: readLastBudget(entries),
+          finishedAt: new Date().toISOString(),
+        });
+        console.log(`trace     : ${fileSink.filePath}`);
+        const traceId = await fileSink.published;
+        if (traceId) console.log("Langfuse  " + traceId);
+      }
+      if (terminal.reason !== "BUDGET_REQUIRED") break;
+      elevated.delete(runId);
+      const snapshot = await composed.runtime.inspect(asId<RunId>(runId));
+      if (!snapshot?.budget.checkpoint) break;
+      const decision = await requestBudget(snapshot.budget,
+        args.dbPath === ":memory:" ? undefined : recoveryCommand(argv, runId), stdin, sigint.signal);
+      if (!decision) break;
+      fileSink = newSink();
+      gen = composed.runtime.resume(asId<RunId>(runId), { budgetDecision: decision });
     }
   } finally {
     // compose、resume 与运行中任一异常都必须经过这里；readline 与 MCP

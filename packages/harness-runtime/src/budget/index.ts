@@ -22,6 +22,7 @@
 
 import type { ContextBudgetPolicy } from "../types/context.js";
 import type { BudgetUsage, RunBudgets } from "../types/run.js";
+import type { RunBudgetPolicy } from "./policy.js";
 
 /**
  * reservedOutputTokens 必须同时覆盖推理与正文。
@@ -113,6 +114,7 @@ export interface CheckBudgetsInput {
   usage: BudgetUsage;
   consecutiveFailures: number;
   budgets: RunBudgets;
+  policy?: RunBudgetPolicy;
   /** 当前时刻。用于 totalWallClockMs（**不是** active —— 那个是累计值）。 */
   now: number;
 }
@@ -128,22 +130,24 @@ export interface CheckBudgetsInput {
  * 那一整夜都算进来。`startedAt` 只服务 `maxTotalWallClockMs` 这条独立的轴。
  */
 export function checkBudgets(input: CheckBudgetsInput): BudgetVerdict {
+  return budgetVerdicts(input)[0] ?? { kind: "OK" };
+}
+
+/** 同一批可能跨过多条轴。返回全部硬限，否则返回全部软限，不让先提醒过的轴遮住后面的轴。 */
+export function budgetVerdicts(input: CheckBudgetsInput): Exclude<BudgetVerdict, { kind: "OK" }>[] {
   const ratio = input.budgets.softLimitRatio;
   const axes = readBudgetAxes(input);
-
+  const hard: Extract<BudgetVerdict, { kind: "HARD" }>[] = [];
+  const soft: Extract<BudgetVerdict, { kind: "SOFT" }>[] = [];
   for (const { axis, used, limit } of axes) {
     if (limit === undefined) continue;
-    if (used >= limit) return { kind: "HARD", axis, used, limit };
-  }
-
-  for (const { axis, used, limit } of axes) {
+    if (used >= limit) hard.push({ kind: "HARD", axis, used, limit });
     // consecutiveFailures 不报软限：它的限值通常是 3，0.8×3=2.4，
     // 第 3 次失败前一轮就提醒没有意义，只会制造噪音。
-    if (limit === undefined || axis === "consecutiveFailures") continue;
-    if (used >= limit * ratio) return { kind: "SOFT", axis, used, limit, ratio };
+    if (axis === "consecutiveFailures") continue;
+    if (used >= limit * ratio) soft.push({ kind: "SOFT", axis, used, limit, ratio });
   }
-
-  return { kind: "OK" };
+  return hard.length ? hard : soft;
 }
 
 /** 一条轴的读数。`limit` 缺席 = 这条轴未设限（`maxTotalWallClockMs` 默认就是）。 */
@@ -203,8 +207,8 @@ export interface BudgetAxisReading {
  * ══════════════════════════════════════════════════════════════════════
  */
 export function readBudgetAxes(input: CheckBudgetsInput): BudgetAxisReading[] {
-  const { usage, budgets, consecutiveFailures, now } = input;
-  return [
+  const { usage, budgets, consecutiveFailures, now, policy } = input;
+  const axes: BudgetAxisReading[] = [
     { axis: "turns", field: "maxTurns", used: usage.turns, limit: budgets.maxTurns, unit: "count" },
     {
       axis: "activeWallClockMs",
@@ -259,6 +263,12 @@ export function readBudgetAxes(input: CheckBudgetsInput): BudgetAxisReading[] {
       unit: "count",
     },
   ];
+  if (policy?.mode === "UNLIMITED") {
+    for (const axis of axes) {
+      if (axis.axis !== "consecutiveFailures" || !policy.guardFailures) delete axis.limit;
+    }
+  }
+  return axes;
 }
 
 // ═══════════════════════════════════════════════════ 调用方可以覆盖的限额
@@ -274,6 +284,7 @@ export function readBudgetAxes(input: CheckBudgetsInput): BudgetAxisReading[] {
  */
 export function readBudgetLimits(
   budgets: RunBudgets,
+  policy?: RunBudgetPolicy,
 ): Array<Pick<BudgetAxisReading, "axis" | "field" | "limit" | "unit">> {
   const zero: BudgetUsage = {
     turns: 0,
@@ -285,7 +296,7 @@ export function readBudgetLimits(
     activeWallClockMs: 0,
     startedAt: 0,
   };
-  return readBudgetAxes({ usage: zero, budgets, consecutiveFailures: 0, now: 0 }).map(
+  return readBudgetAxes({ usage: zero, budgets, policy, consecutiveFailures: 0, now: 0 }).map(
     ({ axis, field, limit, unit }) => ({ axis, field, limit, unit }),
   );
 }
@@ -337,7 +348,7 @@ export function applyBudgetOverrides(
      * 与「我要了 3 轮」不可区分。报错比替他做决定便宜。
      * 时间轴（ms）同理 —— 半毫秒没有意义。
      */
-    if (!Number.isInteger(value)) {
+    if (!Number.isSafeInteger(value)) {
       throw new Error(`预算轴 "${axis}" 必须是整数，收到：${JSON.stringify(raw)}`);
     }
     // 【定】走 Object.assign 而不是 `next[field] = value`：后者要把 RunBudgets

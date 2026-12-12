@@ -21,7 +21,7 @@ import type {
 } from "../types/run.js";
 import type { ActionBatchId, ActionId, ModelInvocationId, RunId } from "../types/ids.js";
 import { asId, digest } from "../types/ids.js";
-import type { RunListItem, RuntimePorts, ToolExecutionContext } from "../ports/index.js";
+import type { RunListItem, RunSegment, RuntimePorts, ToolExecutionContext } from "../ports/index.js";
 import { assertResumeEndpointMatches, freezeRunSpec } from "../model/capability/profile-loader.js";
 import {
   assertResumeExecutionPrivilegeMatches,
@@ -33,11 +33,12 @@ import type {
   ToolSnapshot,
   VerificationResult,
 } from "../types/tool.js";
-import type { ContextMessage } from "../types/transcript.js";
+import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
+import { applyDecision, budgetNotice, budgetSnapshot, BudgetDecisionConflict, readBudgetState, type BudgetDecision } from "../budget/policy.js";
 import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { ModelContent } from "../types/context.js";
 import { readProgressCheckpoint } from "../loop/progress-guard.js";
-import { runLoop } from "../loop/run-loop.js";
+import { runLoop, taskMessage } from "../loop/run-loop.js";
 import { settleWallOutcome } from "../verification/settle-outcome.js";
 import { RunInterrupts } from "../loop/interrupt/index.js";
 import {
@@ -48,6 +49,7 @@ import {
   readActionPreFingerprints,
   readReceipts,
   readRunFacts,
+  rebuildFromEntries,
   type UnpairedToolUse,
 } from "../transcript/index.js";
 import { executeBatch } from "../action/settle-batch.js";
@@ -106,6 +108,8 @@ export interface StartResult {
 type ResumeBranch = "IDEMPOTENT_RETRY" | "OBSERVE_FIRST" | "RECOVERY_REQUIRED" | "UNKNOWN_TOOL";
 
 export interface ResumeOptions {
+  /** 预算同意只授权额度；与工具审批及未知副作用核实完全分离。 */
+  budgetDecision?: BudgetDecision;
   /**
    * 对 RECOVERY_REQUIRED 的显式决策。
    *
@@ -138,8 +142,6 @@ export class HarnessRuntime {
   async *start(spec: RunSpec): AsyncGenerator<RunEvent, StartResult> {
     const runId = asId<RunId>(this.deps.ports.ids.next("run"));
     const interrupts = new RunInterrupts();
-    this.interruptsByRun.set(String(runId), interrupts);
-    this.running.add(String(runId));
 
     /**
      * 【定】M-4：进 RunSpec 的是**深冻结**的那一份。
@@ -166,17 +168,24 @@ export class HarnessRuntime {
       this.deps.currentExecutionPrivilege ?? "SANDBOXED",
     );
     const frozen = freezeRunSpec(spec);
-    await this.deps.ports.runs.createRun({
+    const budget = readBudgetState(frozen);
+    const initialTask = frozen.budgetPolicy ? taskMessage(frozen.input.task) : undefined;
+    const segment = await this.deps.ports.runs.createRun({
       runId,
       spec: frozen,
+      initialTask,
       status: "RUNNING",
       now: this.deps.ports.clock.now(),
     });
 
+    this.interruptsByRun.set(String(runId), interrupts);
+    this.running.add(String(runId));
     try {
       const gen = runLoop({
         runId,
         spec: frozen,
+        budget,
+        initialTask,
         ports: this.deps.ports,
         interrupts,
         approvalDecider: this.deps.approvalDecider,
@@ -189,10 +198,13 @@ export class HarnessRuntime {
         yield r.value;
         r = await gen.next();
       }
-      await this.setStatus(runId, terminalToStatus(r.value.terminal));
+      // 已在循环里完成原子提交的状态不能在通知消费者后重复写入。
+      if (!r.value.statusCommitted) await this.setStatus(runId, terminalToStatus(r.value.terminal));
       return r.value;
     } finally {
       this.running.delete(String(runId));
+      this.interruptsByRun.delete(String(runId));
+      await segment?.release(this.deps.ports.clock.now());
     }
   }
 
@@ -321,6 +333,11 @@ export class HarnessRuntime {
           `这个 Run 无法安全恢复。`,
       );
     }
+    if ((current === "BUDGET_REQUIRED") !== (opts.budgetDecision !== undefined) ||
+        (opts.budgetDecision !== undefined && opts.recoveryDecision !== undefined)) {
+      throw new BudgetDecisionConflict(current === "BUDGET_REQUIRED"
+        ? "请对当前预算检查点给出独立的处理决定" : "该预算检查点已处理或不属于当前执行");
+    }
     if (current === "COMPLETED" || current === "FAILED") {
       throw new Error(
         `Run ${runId} 已处于终态 ${current}，拒绝 resume。` +
@@ -351,12 +368,17 @@ export class HarnessRuntime {
     const interrupts = new RunInterrupts();
     this.interruptsByRun.set(key, interrupts);
     this.running.add(key);
+    let segment: RunSegment | undefined;
 
     try {
       const entries = await ports.transcript.readAll(runId);
       const usedToolCallIds = priorToolCallIds(entries);
-      const messages = await ports.transcript.rebuildMessages(runId);
-      const lastSeq = await ports.transcript.lastSequence(runId);
+      const messages = rebuildFromEntries(entries);
+      const lastSeq = entries.at(-1)?.sequence ?? 0;
+      let budget = readBudgetState(spec, entries);
+      if (!!budget.checkpoint !== (current === "BUDGET_REQUIRED")) {
+        throw new BudgetDecisionConflict("检查点与当前状态不一致，请重新读取任务");
+      }
 
       // 【定】§18.4：保留已完成副作用**和预算使用**。事实从 transcript 读回，
       // 不从零重建 —— 否则反复 crash + resume 就能绕开所有预算硬墙。
@@ -404,6 +426,60 @@ export class HarnessRuntime {
         });
         messages.push(message);
       };
+
+      if (current === "BUDGET_REQUIRED") {
+        if (!priorFacts || !opts.budgetDecision || findUnpairedToolUses(messages).length ||
+            recoveryItems.some((item) => item.blocksRun)) {
+          throw new BudgetDecisionConflict("预算暂停缺少已配对的安全检查点，拒绝继续");
+        }
+        const decision = applyDecision(budget, opts.budgetDecision, priorFacts, ports.clock.now());
+        const stop = decision.decision === "STOP";
+        const continueTask = decision.decision === "EXTEND" || decision.decision === "UNLIMITED";
+        const entry: Omit<TranscriptEntry, "sequence"> = {
+          runId, kind: continueTask ? "MESSAGE" : "RUN_META", createdAt: decision.at,
+          meta: { metaKind: "BUDGET_DECISION", decision },
+          message: continueTask ? {
+            role: "user", origin: "RUNTIME", turn: priorFacts.turnCount,
+            content: [{ type: "text", text: budgetNotice(decision) }],
+          } : undefined,
+        };
+        // 任何事件和调用都要晚于授权事务。旧标签页即使碰上下一次 BUDGET_REQUIRED，
+        // 也不能消费较新的检查点。已提交的 SUMMARY 同时消耗唯一一次总结授权。
+        segment = await ports.transcript.beginBudgetSegment({
+          ...entry,
+          budgetTransition: { from: "BUDGET_REQUIRED", to: stop ? "FAILED" : "RUNNING", expectedSequence: lastSeq },
+        });
+        lastSequence = segment.sequence;
+        budget = readBudgetState(spec, [...entries, { ...entry, sequence: lastSequence }]);
+        if (entry.message) messages.push(entry.message);
+        if (stop) yield await emit("BudgetExtensionDeclined", decision);
+        else {
+          yield await emit("BudgetExtensionGranted", decision);
+          if (decision.decision === "UNLIMITED") yield await emit("BudgetModeChanged", decision);
+          yield await emit("BudgetExecutionResumed", { checkpointId: decision.checkpointId, revision: decision.revision });
+        }
+      } else if (spec.budgetPolicy || budget.decisions.length) {
+        // 首次执行和未追加过额度的普通恢复也可能仍在另一个进程中运行。
+        segment = await ports.transcript.beginBudgetSegment({
+          runId, kind: "RUN_META", createdAt: ports.clock.now(), meta: { metaKind: "BUDGET_SEGMENT_RESUMED" },
+          budgetTransition: { from: current, to: current, expectedSequence: lastSeq },
+        });
+        lastSequence = segment.sequence;
+      }
+      // SUMMARY 的授权只消费一次。提交后进程崩溃时无法证明旧请求未发出，不能再次调用。
+      const stopped = budget.decisions.at(-1)?.decision === "STOP";
+      if (stopped || (budget.summaryOnly && !opts.budgetDecision)) {
+        const terminal: Terminal = { reason: "BUDGET_EXHAUSTED" };
+        const text = messages.findLast((m) => m.origin === "MODEL" && m.content.some((c) => c.type === "text"));
+        const summary = text?.content.flatMap((c) => c.type === "text" ? [c.text] : []).join("\n");
+        const outcome = settleWallOutcome("BUDGET_EXHAUSTED", {
+          verifications, recoveryItems, artifactChecks, completionSignals,
+          summary: [stopped ? "用户选择结束本次执行。" : "一次性总结已中断，不重复提交。", summary].filter(Boolean).join("\n"),
+        });
+        if (!stopped) await this.setStatus(runId, "FAILED");
+        yield await emit("LoopTerminated", { terminal, outcome });
+        return { terminal, outcome };
+      }
 
       yield await emit("ResumeStarted", {
         fromSequence: lastSeq,
@@ -513,6 +589,7 @@ export class HarnessRuntime {
                 turnCount: priorFacts?.turnCount ?? 0,
                 consecutiveFailures: priorFacts?.consecutiveFailures ?? 0,
                 budgetUsage: priorFacts?.budgetUsage ?? emptyBudget(ports.clock.now()),
+                budgetWarnings: priorFacts?.budgetWarnings, retries: priorFacts?.retries,
                 verifications,
                 recoveryItems,
                 artifactChecks,
@@ -554,6 +631,7 @@ export class HarnessRuntime {
         resumeBranchCounts: branchCounts, turnCount: priorFacts?.turnCount ?? turn,
         consecutiveFailures: priorFacts?.consecutiveFailures ?? 0,
         budgetUsage: priorFacts?.budgetUsage ?? emptyBudget(ports.clock.now()),
+        budgetWarnings: priorFacts?.budgetWarnings, retries: priorFacts?.retries,
         verifications, recoveryItems, artifactChecks, completionSignals, lastSequence,
       });
       for (const u of unpaired) {
@@ -789,11 +867,12 @@ export class HarnessRuntime {
         // 先持久化人工销账。状态改为 RUNNING 后崩溃也不会复活已处理的阻塞项。
         await ports.transcript.append(makeRunFactsEntry(runId, facts, ports.clock.now()));
       }
-      await this.setStatus(runId, "RUNNING");
+      if (current !== "BUDGET_REQUIRED") await this.setStatus(runId, "RUNNING");
 
       const gen = runLoop({
         runId,
         spec,
+        budget,
         ports,
         interrupts,
         approvalDecider: this.deps.approvalDecider,
@@ -810,10 +889,12 @@ export class HarnessRuntime {
         yield r.value;
         r = await gen.next();
       }
-      await this.setStatus(runId, terminalToStatus(r.value.terminal));
+      if (!r.value.statusCommitted) await this.setStatus(runId, terminalToStatus(r.value.terminal));
       return r.value;
     } finally {
       this.running.delete(key);
+      this.interruptsByRun.delete(key);
+      await segment?.release(ports.clock.now());
     }
   }
 
@@ -952,27 +1033,34 @@ export class HarnessRuntime {
    *
    * 改成 async 是必然的：事实在库里。没有外部调用者依赖它的同步性。
    */
-  async inspect(runId: RunId): Promise<RunSnapshot | undefined> {
+  async inspect(runId: RunId, existingEntries?: TranscriptEntry[]): Promise<RunSnapshot | undefined> {
     const ports = this.deps.ports;
     const spec = await ports.runs.getRunSpec(runId);
     if (!spec) return undefined;
 
-    const entries = await ports.transcript.readAll(runId);
+    const entries = existingEntries ?? await ports.transcript.readAll(runId);
     const facts = readRunFacts(entries);
-    const messages = await ports.transcript.rebuildMessages(runId);
+    const messages = rebuildFromEntries(entries);
+    const status = (await ports.runs.getStatus(runId))!;
+    const budgetUsage = facts?.budgetUsage ?? emptyBudget(spec.createdAt);
+    const consecutiveFailures = facts?.consecutiveFailures ?? 0;
+    const inspectedAt = ports.clock.now();
+    const budgetAt = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED"
+      ? entries.at(-1)?.createdAt ?? spec.createdAt : inspectedAt;
 
     return {
       runId,
       runSpecId: spec.id,
       // 同 resume()：spec 在就意味着状态行在（同一个事务写下的）。
-      status: (await ports.runs.getStatus(runId))!,
+      status,
       turnCount: facts?.turnCount ?? 0,
-      consecutiveFailures: facts?.consecutiveFailures ?? 0,
+      consecutiveFailures,
       // 没有 RUN_META（Run 刚建、一轮都没跑完）时如实回落到空预算，
       // 但 startedAt 用 spec 的创建时刻 —— 那个是真的。
-      budgetUsage: facts?.budgetUsage ?? emptyBudget(spec.createdAt),
+      budgetUsage,
+      budget: budgetSnapshot(readBudgetState(spec, entries), { budgetUsage, consecutiveFailures }, budgetAt),
       messageCount: messages.length,
-      inspectedAt: ports.clock.now(),
+      inspectedAt,
       // 阶段 2 测量装置的对外出口（P1-2）。见 RunSnapshot 上的注释。
       resumeBranchCounts: { ...(facts?.resumeBranchCounts ?? {}) },
       unmetCauseCounts: tallyUnmetCauses(facts?.verifications ?? []),
@@ -1045,6 +1133,8 @@ function terminalToStatus(t: Terminal): RunStatus {
     // 【定】非终态。Run 还活着，等用户的恢复决策。
     case "RECOVERY_REQUIRED":
       return "RECOVERY_REQUIRED";
+    case "BUDGET_REQUIRED":
+      return "BUDGET_REQUIRED";
     default:
       return "FAILED";
   }

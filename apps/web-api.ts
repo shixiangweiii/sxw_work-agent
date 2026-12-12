@@ -1,22 +1,6 @@
 /**
- * Layer 1 ↔ Layer 2 的线上契约（V05 §5.4）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】它**不是** Runtime 类型的再导出。
- *
- * 界面拿到的是投影结果，不是执行状态。两者长得像的地方（status、budgetUsage）
- * 是因为投影**原样转述**了它们（不得绕过 #6），不是因为共用类型。
- * 一旦这里 `export type RunStatus = import("@workagent/harness-runtime").RunStatus`，
- * 下一步就会有人在界面里 import Runtime 的枚举来做判断 ——
- * 而 §5.2【定】说的正是「合法状态迁移不由 UI 拥有」。
- *
- * ── 为什么没有 packages/application-api-contracts ──────────────────────
- *
- * §27.2 的目录规划里有这个包。本批不建：UI 是浏览器里的原生 JS，
- * 它 import 不了任何 TS 类型（边界 grep 第 8 条正是这么守的），
- * 所以这个包只会有**一个**消费者。而「类型、事件、类都在但运行时从不执行」
- * 是本仓明令要避免的形态 —— 一个只有一个消费者的契约包，就是那种形态的包装版。
- * ══════════════════════════════════════════════════════════════════════
+ * 工作台、检查器与本地 Service 共用的 HTTP 契约。
+ * 这里只有线上的数据结构。禁止引入后端模块或运行时枚举，UI 不推导执行语义。
  */
 
 // ══════════════════════════════════════════════════════ 投影项（§5.3）
@@ -440,6 +424,11 @@ export interface UiServiceInfo {
    * `--max-turns` 调过之后两者会不一样，而那正是对的。
    */
   budgetDefaults: UiBudgetDefault[];
+  budgetMode: UiBudgetMode;
+  budgetModeSource: UiBudgetSource;
+  budgetVersion: string;
+  longGuardFailures: boolean;
+  onBudgetExhausted: "ASK_USER" | "STOP";
   traceDir: string;
 }
 
@@ -462,7 +451,42 @@ export interface UiNotice {
 }
 
 /** 一条轴的默认限额。`limit` 缺席 = 这条轴没设上限（`maxTotalWallClockMs` 就是）。 */
+export type UiBudgetMode = "STANDARD" | "UNLIMITED";
+export type UiBudgetSource = "BUILTIN" | "GLOBAL" | "STARTUP";
+export interface UiExecutionPreferences {
+  defaultMode: UiBudgetMode;
+  budgetOverrides: Record<string, number>;
+  softLimitRatio: number;
+  onExhausted: "ASK_USER" | "STOP";
+  defaultExtraTurns: number;
+  guardFailures: boolean;
+}
+
+export interface UiBudgetDecision {
+  checkpointId: string;
+  decision: "EXTEND" | "UNLIMITED" | "STOP" | "SUMMARY";
+  increments?: Record<string, number>;
+  guardFailures?: boolean;
+}
+
+export interface UiRunBudget {
+  policy: {
+    mode: UiBudgetMode;
+    onExhausted: "ASK_USER" | "STOP";
+    defaultExtraTurns: number;
+    guardFailures: boolean;
+    softLimitRatio: number;
+  };
+  revision: number;
+  originalAxes: Omit<UiBudgetDefault, "source">[];
+  summaryOnly: boolean;
+  checkpoint?: { checkpointId: string; blocked: string[]; createdAt: number };
+  decisions: (UiBudgetDecision & { at: number; revision: number; before: UiBudgetAxis[]; after: UiBudgetAxis[] })[];
+}
+
 export interface UiBudgetDefault {
+  source: UiBudgetSource;
+  builtinLimit?: number;
   axis: string;
   /** `RunBudgets` 上的字段名。界面只用来显示，覆盖时送的是 `axis`。 */
   field: string;
@@ -496,16 +520,50 @@ export interface UiWorkspace {
   traceDir: string;
 }
 
+/** 一个项目中可反复追问的任务。执行顺序与更新时间独立，恢复不会创建新条目。 */
+export interface UiConversation {
+  id: string;
+  title: string;
+  archived: boolean;
+  updatedAt: number;
+  runIds: string[];
+  status: string;
+  meeting: boolean;
+}
+
+/** 本次执行实际带入的脱离工具协议的历史摘录。 */
+export interface UiHistoryEntry {
+  runId: string;
+  status: string;
+  user: string[];
+  reply: string;
+  artifacts: string[];
+  truncated: boolean;
+}
+
+export interface UiPreferences {
+  execution: UiExecutionPreferences;
+  developerMode?: boolean;
+  theme: "light" | "dark" | "system";
+  projectRoot: string;
+}
+
 export interface UiStateResponse {
+  preferences: UiPreferences;
   service: UiServiceInfo;
   runs: UiRunListItem[];
   pending: UiPending[];
   workspaces: UiWorkspace[];
   activeWorkspaceId: string;
+  defaultProjectRoot: string;
+  conversations: UiConversation[];
 }
 
 export interface UiRunDetail {
   runId: string;
+  history?: UiHistoryEntry[];
+  /** 更早且整次未带入模型的执行数。 */
+  historyOmitted?: number;
   status: string;
   task: string;
   liveInThisProcess: boolean;
@@ -522,6 +580,7 @@ export interface UiRunDetail {
     unmetCauseCounts: Record<string, number>;
   };
   budgetAxes: UiBudgetAxis[];
+  budget: UiRunBudget;
   spec: {
     runSpecId: string;
     /**
@@ -555,6 +614,8 @@ export interface UiRunDetail {
       approvalTimeoutMs?: number;
     };
   };
+  earlierTurns?: number;
+  earlierInterjections?: Array<{ sequence: number; text: string }>;
   timeline: UiTranscriptEntry[];
   turns: UiTurn[];
   artifacts: UiArtifactRecord[];
@@ -592,6 +653,7 @@ export interface UiRunDetail {
 }
 
 export interface UiArtifactRecord {
+  drift?: "CHANGED" | "UNAVAILABLE";
   artifactId: string;
   logicalId: string;
   version: number;

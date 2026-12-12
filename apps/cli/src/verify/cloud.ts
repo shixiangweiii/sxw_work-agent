@@ -102,20 +102,19 @@ async function run(raw: Record<string, unknown>, root: string, opts: FakePoolOpt
  * `npm run ui` 根本没有 cloud_shell。调 startService 会跳过出事的那一跳
  * （与 `read_blob.line_offset` 那次一字不差）。
  *
- * 【定】注册表 `.workagent-state/workspaces.json` 的位置写死、没有覆盖参数，
- * 而服务启动会把 workspace 登记进去。仪器不得在被测系统之外留痕 ——
- * 所以先备份、finally 里原样恢复。
+ * 使用验收工作区内的私有注册表。不能备份再覆盖用户工作区，
+ * 否则验收期间其他页面保存的偏好会丢失。
  */
 async function serviceBanner(args: string[]): Promise<string> {
   const { spawn } = await import("node:child_process");
-  const { existsSync, readFileSync: rf, writeFileSync: wf, rmSync } = await import("node:fs");
   const { resolve } = await import("node:path");
-  const registry = resolve(process.cwd(), ".workagent-state", "workspaces.json");
-  const backup = existsSync(registry) ? rf(registry) : undefined;
+  const workspace = args[args.indexOf("--workspace") + 1];
+  if (!workspace || !args.includes("--workspace")) throw new Error("验收必须指定临时项目");
+  const registry = resolve(workspace, ".workagent", "workspaces.json");
   const child = spawn("npx", ["tsx", "apps/workagent-service/src/main.ts", ...args], {
     cwd: process.cwd(),
     stdio: ["ignore", "pipe", "pipe"],
-    env: process.env,
+    env: { ...process.env, WORKAGENT_PREFERENCES_FILE: registry },
   });
   let out = "";
   try {
@@ -138,8 +137,6 @@ async function serviceBanner(args: string[]): Promise<string> {
   } finally {
     child.kill("SIGTERM");
     await new Promise((r) => setTimeout(r, 800));
-    if (backup !== undefined) wf(registry, backup);
-    else if (existsSync(registry)) rmSync(registry);
   }
   return out;
 }

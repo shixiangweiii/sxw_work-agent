@@ -770,3 +770,16 @@ h4 { margin: 18px 0 6px; font-size: 12px; color: var(--fg-dim); font-weight: 500
 .ws-warn { color: var(--warn); font-size: 12px; margin-top: 6px; }
 
 #runmodelinfo { white-space: pre-line; overflow-wrap: anywhere; }
+
+#back-to-atlas {
+  flex: none;
+  color: var(--accent);
+  text-decoration: none;
+  margin: 0 18px 0 0;
+}
+#back-to-atlas:hover { text-decoration: underline; }
+
+#budgetmode { width: 100%; background: var(--bg-2); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 6px; font: inherit; }
+#budgetlong { color: var(--warn); padding: 8px; background: var(--bg-3); border-radius: 5px; font-size: 12px; }
+#budgetlong label { display: block; margin-top: 6px; }
+.status.BUDGET_REQUIRED { color: var(--warn); }

@@ -11,8 +11,10 @@ import {
   asId,
   freezeRunSpec,
   type AgentSpecSnapshot,
+  type ContextMessage,
   type RunId,
   type RunListItem,
+  type RunSegment,
   type RunSpec,
   type RunSpecId,
   type RunStatus,
@@ -20,6 +22,7 @@ import {
   type Timestamp,
 } from "@workagent/harness-runtime";
 import { inTransaction, type Db } from "./db.js";
+import { SqliteTranscriptStore } from "./transcript-store.js";
 
 export class SqliteRunStore implements RunStorePort {
   constructor(private readonly db: Db) {}
@@ -36,7 +39,8 @@ export class SqliteRunStore implements RunStorePort {
     spec: RunSpec;
     status: RunStatus;
     now: Timestamp;
-  }): Promise<void> {
+    initialTask?: ContextMessage;
+  }): Promise<RunSegment | void> {
     const { runId, spec, status, now } = input;
     const agentJson = JSON.stringify(spec.agentSpec);
     const agentHash = sha256(agentJson);
@@ -46,7 +50,7 @@ export class SqliteRunStore implements RunStorePort {
     const { agentSpec: _omit, ...rest } = spec;
     const specJson = JSON.stringify(rest);
 
-    inTransaction(this.db, () => {
+    const insert = () => {
       this.db
         .prepare(
           `INSERT OR IGNORE INTO agent_spec_snapshots (content_hash, snapshot_json)
@@ -68,7 +72,16 @@ export class SqliteRunStore implements RunStorePort {
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
         .run(String(runId), String(spec.id), spec.input.task, status, now, now);
-    });
+    };
+    if (input.initialTask) {
+      // 在同一写事务里创建执行、保存首条用户消息、取得执行权。否则另一个进程
+      // 能在 createRun 返回前把刚创建的 RUNNING 当作崩溃任务接管。
+      return new SqliteTranscriptStore(this.db).beginBudgetSegment({
+        runId, kind: "MESSAGE", message: input.initialTask, createdAt: now,
+        budgetTransition: { from: status, to: status, expectedSequence: 0 },
+      }, insert);
+    }
+    inTransaction(this.db, insert);
   }
 
   /**
@@ -123,12 +136,21 @@ export class SqliteRunStore implements RunStorePort {
   async list(limit = 50): Promise<RunListItem[]> {
     const rows = this.db
       .prepare(
-        `SELECT run_id, run_spec_id, task, status, created_at, updated_at
-           FROM runs ORDER BY updated_at DESC LIMIT ?`,
+        `SELECT r.run_id, r.run_spec_id, r.task, r.status, r.created_at, r.updated_at,
+                json_extract(s.spec_json, '$.workspace.workspaceId') AS workspace_id,
+                json_extract(s.spec_json, '$.origin.conversationId') AS conversation_id,
+                json_extract(a.snapshot_json, '$.agentSpecId') AS agent_spec_id
+           FROM runs r
+           JOIN run_specs s ON r.run_spec_id = s.run_spec_id
+           JOIN agent_spec_snapshots a ON s.agent_spec_content_hash = a.content_hash
+          ORDER BY r.updated_at DESC, r.rowid DESC LIMIT ?`,
       )
       .all(limit) as unknown as Array<{
       run_id: string;
       run_spec_id: string;
+      workspace_id: string;
+      conversation_id: string | null;
+      agent_spec_id: string;
       task: string;
       status: string;
       created_at: number;
@@ -138,6 +160,9 @@ export class SqliteRunStore implements RunStorePort {
     return rows.map((r) => ({
       runId: asId<RunId>(r.run_id),
       runSpecId: asId<RunSpecId>(r.run_spec_id),
+      workspaceId: r.workspace_id,
+      agentSpecId: r.agent_spec_id,
+      ...(r.conversation_id ? { conversationId: r.conversation_id } : {}),
       status: r.status as RunStatus,
       task: r.task,
       createdAt: Number(r.created_at),

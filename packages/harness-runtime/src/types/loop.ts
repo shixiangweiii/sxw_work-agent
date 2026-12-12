@@ -10,6 +10,7 @@
 import type { BudgetUsage, RecoveryItem } from "./run.js";
 import type { RuntimeErrorRecord } from "./error.js";
 import type { ContextMessage } from "./transcript.js";
+import type { BudgetCheckpoint } from "../budget/policy.js";
 
 /**
  * 每个 continue 站点必须构造完整的一份，不做零散字段赋值 ——
@@ -77,6 +78,7 @@ export type Terminal =
   | { reason: "ABORTED_TOOLS" }
   | { reason: "CONTEXT_EXHAUSTED" }
   | { reason: "BUDGET_EXHAUSTED" }
+  | { reason: "BUDGET_REQUIRED"; checkpoint: BudgetCheckpoint }
   | { reason: "QUOTA_EXHAUSTED" }
   | { reason: "MODEL_ERROR"; error: RuntimeErrorRecord }
   | { reason: "MAX_TURNS"; turnCount: number }

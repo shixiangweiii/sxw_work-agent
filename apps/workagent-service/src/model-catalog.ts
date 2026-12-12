@@ -3,7 +3,7 @@ import {
   type ComposeOptions, type EndpointChoice, type PreparedEndpoint,
 } from "../../cli/src/compose.js";
 
-import type { UiModelOption } from "./api-types.js";
+import type { UiModelOption } from "../../web-api.js";
 
 /** 配置只在服务启动时读取。浏览器拿到的 options 与含凭证的装配数据分开保存。 */
 export class ModelCatalog {

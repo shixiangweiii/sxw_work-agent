@@ -126,7 +126,9 @@ export class SqliteArtifactStore implements ArtifactStorePort {
        * 谁都认不出是哪份产物。而中文文件名恰恰是本项目的主场景。
        */
       const slug = input.logicalId.replace(/[^\p{L}\p{N}]+/gu, "_").replace(/^_|_$/g, "");
-      const artifactId = `art_${slug.slice(0, 40) || "unnamed"}_v${version}_${hash.slice(0, 8)}`;
+      // 按 Unicode 码点截断，避免把扩展汉字切成半个代理对，落库时变成无法查询的编号。
+      const shortName = Array.from(slug).slice(0, 40).join("") || "unnamed";
+      const artifactId = `art_${shortName}_v${version}_${hash.slice(0, 8)}`;
 
       this.db
         .prepare(
