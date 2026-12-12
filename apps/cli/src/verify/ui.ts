@@ -2219,7 +2219,7 @@ async function main(): Promise<void> {
         endpoint: "bailian",
         token: TOKEN,
         composeOverrides: {
-          modelPortOverride: new ScriptedModelPort([{ text: "不该走到这里。", toolCalls: [] }]),
+          modelPortOverride: new ScriptedModelPort([{ text: "已人工核实，完成。", toolCalls: [] }]),
           tools: toolsFor(["append_log"]),
           timezone: currentServiceTimezone,
         },
@@ -2260,6 +2260,24 @@ async function main(): Promise<void> {
             resumedHeader["segmentIndex"] === 0,
           "resume 段的 task、timezone 与执行权限来自旧 Run 冻结的 RunSpec，而不是当前服务配置或占位值",
         );
+
+        const ack = await call(svcR, `/api/runs/${runIdR}/resume`, {
+          method: "POST", body: { recoveryDecision: "CONTINUE" },
+        });
+        const settled = await waitFor(async () => {
+          const r = await call(svcR, `/api/runs/${runIdR}`);
+          return r.body["status"] === "COMPLETED" ? r.body : undefined;
+        });
+        const lines = (await call(svcR, `/api/runs/${runIdR}/trace`)).body["lines"] as Array<{
+          kind: string; recoveryItems?: unknown[]; outcome?: { recoveryItems?: unknown[] } | null;
+        }>;
+        const footers = lines.filter((line) => line.kind === "footer");
+        const counts = footers.map((line) => line.recoveryItems?.length ?? 0);
+        fact("人工继续前后，两个 Trace 段尾的待核实项数", counts.join(" → "));
+        // 单行反例：settleRecord() 只在非空时更新恢复项，后一份 footer 会继续携带前一段的未销账项。
+        verdict(ack.status === 200 && settled !== undefined && counts.join() === "1,0" &&
+          footers[1]?.outcome?.recoveryItems?.length === 0,
+          "同一服务人工销账后，续跑段不重复挂出旧待核实项，历史段保留原记录");
       } finally {
         await svcR.close();
       }

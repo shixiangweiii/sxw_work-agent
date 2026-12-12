@@ -14,7 +14,7 @@
  */
 
 import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync, lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -219,8 +219,9 @@ function parseArgs(argv: string[]): Args {
   }
   if (meeting && mode === "start") {
     for (const file of ["minutes.md", "corrections.md"]) {
-      if (!statSync(resolve(workspace, file), { throwIfNoEntry: false })?.isFile())
-        throw new Error("会后跟进缺少 " + file + "，请在工作区准备纪要和更正。");
+      const stat = lstatSync(resolve(workspace, file), { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.nlink !== 1)
+        throw new Error("请在当前工作区准备单链接普通文件 " + file);
     }
   }
 
@@ -639,8 +640,25 @@ function listRuns(dbPath: string): void {
   });
 }
 
+// 只保留原入口与恢复可用的显式参数。路径按 POSIX shell 的单引号规则转义。
+// 终端无法忠实呈现控制字符时不提供可复制命令，删字符会让命令指向别的文件。
+function recoveryCommand(argv: string[], runId: string): string | undefined {
+  const parts = ["npm", "run", argv.includes("--meeting") ? "meeting" : "dev", "--"];
+  for (const name of ["workspace", "db", ...RUN_VALUE_FLAGS, "trace"]) {
+    const value = argValue(argv, name);
+    if (value !== undefined) parts.push("--" + name, value);
+  }
+  for (const flag of ["--computer-allow-browsers", "--no-trace"]) {
+    if (argv.includes(flag)) parts.push(flag);
+  }
+  parts.push("--resume", runId);
+  if (parts.some((s) => /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(s))) return undefined;
+  return parts.map((s) => /^[a-zA-Z0-9_./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'").join(" ");
+}
+
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const args = parseArgs(argv);
 
   if (args.mode === "list") {
     listRuns(args.dbPath);
@@ -762,31 +780,7 @@ async function main(): Promise<void> {
     : undefined;
   const trace: TraceSinkPort = fileSink ?? new NullTraceSink();
 
-  /**
-   * 【定】MCP 在 `compose()` **之前**连好，连不上就抛（ADR-0011）。
-   *
-   * 工具面要冻结进 `RunSpec`，所以 `tools/list` 必须先跑完；
-   * 而"连不上就抛"放在这里，是因为**这是最便宜的发现时机** ——
-   * 降级成"少几个工具"的失败形态特别难查：同一句任务昨天能开浏览器
-   * 今天不能，而 Run 照常跑到底，最后告诉你"我访问不了那个页面"。
-   */
-  const dws = await prepareDwsTools(args.dwsConfig);
-  if (args.meeting && !dws?.snapshots.some((t) => t.definition.name === "dws_todo_create_self")) {
-    throw new Error("会后跟进需要 read-write 模式的 --dws-config，创建时逐笔人工确认。");
-  }
-  const mcp = args.meeting ? undefined : await connectMcpServers({
-    configPath: args.mcpConfig,
-    workspaceRoot: args.workspace,
-  });
-  /**
-   * 云沙箱（ADR-0016）。文件不存在 = 这台机器没接池子，`cloud_shell` 就不装；
-   * 文件存在但内容不对 = 启动失败（`loadCloudSandboxConfig` 抛）。
-   *
-   * ⚠️ 这里**只读配置、不探连通性**。连不上要等到第一次调用才会报
-   * `TOOL_CLOUD_POOL_ERROR` —— 代价如实记：它比「启动就失败」晚，
-   * 但探一次活要么拖慢每条命令的启动，要么在池子刚好重启时误判。
-   */
-  const cloudSandboxConfig = args.meeting ? undefined : loadCloudSandboxConfig(args.cloudSandboxConfig);
+  let mcp: Awaited<ReturnType<typeof connectMcpServers>> | undefined;
   /**
    * ⚠️ CLI 入口：MCP 进程随这条命令一起结束。浏览器关掉、登录态没了，
    * 下一个 Run 要重新登录。要跨 Run 保留请用 `npm run ui`。
@@ -818,6 +812,32 @@ async function main(): Promise<void> {
   process.once("exit", () => void (mcpClosed || mcp?.close()));
 
   try {
+    // DWS 预检、MCP 连接与云配置失败也要释放 readline，否则真终端上已打印错误却不会退出。
+    /**
+     * 【定】MCP 在 `compose()` **之前**连好，连不上就抛（ADR-0011）。
+     *
+     * 工具面要冻结进 `RunSpec`，所以 `tools/list` 必须先跑完；
+     * 而"连不上就抛"放在这里，是因为**这是最便宜的发现时机** ——
+     * 降级成"少几个工具"的失败形态特别难查：同一句任务昨天能开浏览器
+     * 今天不能，而 Run 照常跑到底，最后告诉你"我访问不了那个页面"。
+     */
+    const dws = await prepareDwsTools(args.dwsConfig);
+    if (args.meeting && !dws?.snapshots.some((t) => t.definition.name === "dws_todo_create_self")) {
+      throw new Error("会后跟进需要 read-write 模式的 --dws-config，创建时逐笔人工确认。");
+    }
+    mcp = args.meeting ? undefined : await connectMcpServers({
+      configPath: args.mcpConfig,
+      workspaceRoot: args.workspace,
+    });
+    /**
+     * 云沙箱（ADR-0016）。文件不存在 = 这台机器没接池子，`cloud_shell` 就不装；
+     * 文件存在但内容不对 = 启动失败（`loadCloudSandboxConfig` 抛）。
+     *
+     * ⚠️ 这里**只读配置、不探连通性**。连不上要等到第一次调用才会报
+     * `TOOL_CLOUD_POOL_ERROR` —— 代价如实记：它比「启动就失败」晚，
+     * 但探一次活要么拖慢每条命令的启动，要么在池子刚好重启时误判。
+     */
+    const cloudSandboxConfig = args.meeting ? undefined : loadCloudSandboxConfig(args.cloudSandboxConfig);
     const composed = compose({
       mcp, dws,
       meeting: args.meeting,
@@ -1001,11 +1021,18 @@ async function main(): Promise<void> {
     if (terminal.reason === "RECOVERY_REQUIRED") {
       console.log("需要人工确认后才能继续：");
       for (const i of terminal.recoveryItems ?? []) console.log(`  - ${forTerminal(i.what)}（${i.sideEffectState}）`);
-      console.log(
-        `\n人工确认外部状态后，带决策继续：\n` +
-          `  npm run dev -- --resume ${runId} --recovery-decision CONTINUE --recovery-note "..."\n` +
-          `  npm run dev -- --resume ${runId} --recovery-decision ABORT`,
-      );
+      const command = recoveryCommand(argv, runId);
+      if (args.dbPath === ":memory:") {
+        console.log("本次使用内存库，退出后无法续跑。请直接核对外部状态，勿重复提交。");
+      } else if (!command) {
+        console.log("参数包含无法安全显示的字符。请核实外部状态后使用原入口和配置，指定 --resume 和 --recovery-decision。");
+      } else {
+        console.log(
+          `\n人工确认外部状态后，带决策继续：\n` +
+            `  ${command} --recovery-decision CONTINUE --recovery-note "..."\n` +
+            `  ${command} --recovery-decision ABORT`,
+        );
+      }
     }
     if (outcome && outcome.incompleteItems.length > 0) {
       console.log("未完成项：");

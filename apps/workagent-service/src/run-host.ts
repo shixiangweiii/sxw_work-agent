@@ -526,7 +526,9 @@ export class RunHost {
      * 的事实，不是一个可以用默认值糊过去的缺省。`inspect()` 那边已经为此抛了。
      */
     const status = snapshot.status;
-    const outcome = live?.outcome ?? loadTraceOutcome(traceFile);
+    // CANCELLED 可以继续。运行中和待核实的段都没有结算，不能把旧段的结果呈现为本段结果。
+    const settled = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
+    const outcome = settled ? live?.outcome ?? loadTraceOutcome(traceFile) : undefined;
     /**
      * 【定】`RECOVERY_REQUIRED` 的项优先从 **transcript 的 RUN_META** 读。
      *
@@ -539,7 +541,7 @@ export class RunHost {
     const recoveryItems: RecoveryItem[] =
       status === "RECOVERY_REQUIRED"
         ? (facts?.recoveryItems ?? live?.recoveryItems ?? [])
-        : (outcome?.recoveryItems ?? live?.recoveryItems ?? []);
+        : (outcome?.recoveryItems ?? []);
 
     const cursor = Math.max(
       0,
@@ -1214,9 +1216,10 @@ export class RunHost {
    */
   private settleRecord(record: LiveRun, result: DriveResult): void {
     record.terminalReason = result.terminal.reason;
-    if (result.outcome) record.outcome = result.outcome;
+    record.outcome = result.outcome;
     const items = result.terminal.recoveryItems;
-    if (items && items.length > 0) record.recoveryItems = [...items];
+    // LiveRun 跨段复用，CONTINUE 后已销账的项不能再次写进新段的 footer。
+    record.recoveryItems = items?.length ? [...items] : undefined;
   }
 
   private ensureRecord(runId: string): LiveRun {
@@ -1435,7 +1438,8 @@ function loadTraceOutcome(path: string): RunOutcome | undefined {
   let found: RunOutcome | undefined;
   for (const row of readJsonl(path)) {
     const r = row as { kind?: string; outcome?: RunOutcome | null };
-    if (r.kind === "footer" && r.outcome) found = r.outcome;
+    if (r.kind === "header") found = undefined;
+    if (r.kind === "footer") found = r.outcome ?? undefined;
   }
   return found;
 }

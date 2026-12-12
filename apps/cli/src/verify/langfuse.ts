@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { startFakeProvider } from "./fixtures/fake-provider.js";
-import { chmodSync, cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, linkSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -208,6 +208,36 @@ async function verifyEntrypoints(canary: string) {
       !JSON.stringify(requests).includes(canary) && !JSON.stringify(requests).includes("reasoning-canary") &&
       jsonl.filter((l) => l.kind === "header").map((l) => l.entry).join(",") === "web,cli" && writes === 1,
       "真实 Web 与 CLI 共用 Trace，段独立且子级归属正确，未知写入手工处置后仍只有一笔，正文和恢复说明未导出");
+    // 真实入口收尾。DWS 配置失败时没有任何 trace 可发，进程仍须归还交互式 stdin。
+    const meeting = join(root, "team's notes");
+    mkdirSync(meeting);
+    const minutes = join(meeting, "minutes.md");
+    const corrections = join(meeting, "corrections.md");
+    writeFileSync(minutes, "本人负责测试跟进");
+    const tty = join(root, "tty.mjs");
+    writeFileSync(tty, 'Object.defineProperty(process.stdin,"isTTY",{value:true});');
+    const meetingArgs = ["--import", tty, ...args("cli", "--meeting")];
+    meetingArgs[meetingArgs.indexOf("--workspace") + 1] = meeting;
+    async function missingConfig() {
+      try {
+        await promisify(execFile)(process.execPath, [...meetingArgs, "--dws-config", join(root, "missing")],
+          { ...opts, timeout: 8000, encoding: "utf8" });
+      } catch (e) {
+        const err = e as { code?: number; stderr: string };
+        return err.code === 1 ? err.stderr : "未正常退出";
+      }
+      return "错误地启动";
+    }
+    linkSync(minutes, corrections);
+    const linkError = await missingConfig();
+    unlinkSync(corrections);
+    writeFileSync(corrections, "无更正");
+    const configError = await missingConfig();
+    fact("交互 CLI 预检", JSON.stringify([linkError.trim().slice(-100), configError.trim().slice(-100)]));
+    // 单行反例：去掉 nlink 约束时第一项误入配置加载，删除 finally 中的 stdin.close() 时第二项超时。
+    verdict(linkError.includes("corrections.md") || linkError.includes("minutes.md"),
+      "会后跟进预检在调用外部配置前拒绝多链接输入");
+    verdict(configError.includes("无法读取 DWS 配置"), "交互式启动配置错误时立即以失败退出，避免 readline 挂住终端");
     reject = true;
     const failed = await cli("--task", canary);
     const file = failed.stdout.match(/trace\s+: (.+\.jsonl)/)?.[1];
@@ -217,6 +247,44 @@ async function verifyEntrypoints(canary: string) {
     verdict(requests.length === 3 && failed.stderr.includes("Langfuse 本机导出失败") &&
       !/Langfuse  [a-f0-9]{32}/.test(failed.stdout) && footer?.outcome?.kind === "SUCCESS",
       "采集器返回 503 时 CLI 不输出成功 Trace ID，JSONL 仍保留本地成功结算");
+    reject = false;
+    const agenda = await startFakeProvider(
+      { name: "read_file", input: { path: "minutes.md" } },
+      { name: "read_file", input: { path: "corrections.md" } },
+      { name: "update_plan", input: { goal: "交接", constraints: "本人", reason: "试验", pending: "跟进" } },
+      { name: "dws_todo_open", input: {} },
+      { name: "write_file", input: { path: "plan.md", artifact_role: "DELIVERABLE", content: "- [ ] 测试跟进 | 无" } },
+      { name: "dws_todo_create_self", input: { title: "测试跟进" } },
+    );
+    try {
+      template.expectedBaseUrlHost = new URL(agenda.baseUrl).host;
+      writeFileSync(join(profiles, profile), JSON.stringify(template));
+      writeFileSync(join(root, ".env"), "dashscope_model=" + template.modelId +
+        "\ndashscope_api_key=fake-only\ndashscope_base_url_Anthropic=" + agenda.baseUrl);
+      const configPath = join(root, "meeting-account.json");
+      cpSync(join(config, "dws.json"), configPath);
+      unlinkSync(join(config, "dws.json"));
+      const prompt = spawn(process.execPath, [...meetingArgs, "--dws-config", configPath], { ...opts, timeout: 30000 });
+      let text = "";
+      let replied = false;
+      prompt.stdout.on("data", (data) => {
+        text += data;
+        if (!replied && text.includes("[y/N]")) {
+          replied = true;
+          prompt.stdin.write("y\n");
+        }
+      });
+      prompt.stderr.resume();
+      const [code] = await once(prompt, "close");
+      const hint = text.split("\n").find((line) => line.includes("--recovery-decision CONTINUE")) ?? "";
+      const expected = "npm run meeting -- --workspace '" + meeting.replaceAll("'", "'\\''") + "'";
+      fact("会后跟进恢复指令", hint);
+      // 单行反例：恢复指令固定为 dev 时缺少预设，省略 --dws-config 则恢复装配不一致。
+      verdict(code === 0 && replied && hint.includes(expected) && hint.includes("--dws-config " + configPath) &&
+        hint.includes("--resume run_") && requests.at(-1)?.[0]?.name === "run" &&
+        metadata(requests.at(-1)?.[0]).result === "RECOVERY_REQUIRED",
+        "会后跟进丢回执时，CLI 给出保留预设、带引号工作区及指定账号的续跑指令，观测段标记为待恢复");
+    } finally { agenda.server.close(); }
   } finally {
     provider.server.close();
     collector.close();
