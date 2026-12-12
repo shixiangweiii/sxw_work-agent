@@ -13,7 +13,8 @@
  *   npm run dev -- --resume run_xxx --recovery-decision CONTINUE --recovery-note "已人工确认"
  */
 
-import { mkdirSync } from "node:fs";
+import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -84,6 +85,7 @@ type Mode = "start" | "resume" | "list";
 
 interface Args {
   mode: Mode;
+  meeting: boolean;
   task: string;
   workspace: string;
   /**
@@ -164,7 +166,7 @@ interface Args {
 
 const cliFlags = {
   valueFlags: ["task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
-  switches: ["no-trace", "list-runs", "computer-allow-browsers"],
+  switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
   help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
 };
@@ -177,12 +179,12 @@ function assertModeArgs(argv: string[], mode: Mode): void {
   const allowed: Record<Mode, string[]> = {
     list: [...common, "list-runs"],
     start: [
-      ...common,
+      ...common, "meeting",
       "task", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
       ...BUDGET_VALUE_FLAGS,
     ],
     resume: [
-      ...common,
+      ...common, "meeting",
       "resume", "trace", "no-trace", "recovery-decision", "recovery-note",
       "computer-allow-browsers", ...RUN_VALUE_FLAGS,
     ],
@@ -210,6 +212,17 @@ function parseArgs(argv: string[]): Args {
   const resumeId = get("resume");
   const mode: Mode = argv.includes("--list-runs") ? "list" : resumeId ? "resume" : "start";
   assertModeArgs(argv, mode);
+  const meeting = argv.includes("--meeting");
+  if (meeting && ["--task", "--computer", "--mcp-config", "--cloud-sandbox-config", "--computer-apps",
+    "--computer-allow-browsers", "--sandbox"].some((flag) => argv.includes(flag))) {
+    throw new Error("会后跟进使用固定任务和文件、计划、待办工具，不接受额外任务或执行环境选项。");
+  }
+  if (meeting && mode === "start") {
+    for (const file of ["minutes.md", "corrections.md"]) {
+      if (!statSync(resolve(workspace, file), { throwIfNoEntry: false })?.isFile())
+        throw new Error("会后跟进缺少 " + file + "，请在工作区准备纪要和更正。");
+    }
+  }
 
   const decision = get("recovery-decision");
   if (decision !== undefined && decision !== "CONTINUE" && decision !== "ABORT") {
@@ -226,7 +239,8 @@ function parseArgs(argv: string[]): Args {
 
   return {
     mode,
-    task: get("task") ?? "看看 workspace 根目录里有什么，然后写一份 summary.txt 说明你看到了什么。",
+    meeting,
+    task: meeting ? meetingTask : get("task") ?? "看看 workspace 根目录里有什么，然后写一份 summary.txt 说明你看到了什么。",
     workspace,
     // 决 3：默认放行（有限 auto-grant）。ADR-0012 起它是三档轴的中间一档。
     approval: parseApprovalMode(get("approval")),
@@ -757,7 +771,10 @@ async function main(): Promise<void> {
    * 今天不能，而 Run 照常跑到底，最后告诉你"我访问不了那个页面"。
    */
   const dws = await prepareDwsTools(args.dwsConfig);
-  const mcp = await connectMcpServers({
+  if (args.meeting && !dws?.snapshots.some((t) => t.definition.name === "dws_todo_create_self")) {
+    throw new Error("会后跟进需要 read-write 模式的 --dws-config，创建时逐笔人工确认。");
+  }
+  const mcp = args.meeting ? undefined : await connectMcpServers({
     configPath: args.mcpConfig,
     workspaceRoot: args.workspace,
   });
@@ -769,7 +786,7 @@ async function main(): Promise<void> {
    * `TOOL_CLOUD_POOL_ERROR` —— 代价如实记：它比「启动就失败」晚，
    * 但探一次活要么拖慢每条命令的启动，要么在池子刚好重启时误判。
    */
-  const cloudSandboxConfig = loadCloudSandboxConfig(args.cloudSandboxConfig);
+  const cloudSandboxConfig = args.meeting ? undefined : loadCloudSandboxConfig(args.cloudSandboxConfig);
   /**
    * ⚠️ CLI 入口：MCP 进程随这条命令一起结束。浏览器关掉、登录态没了，
    * 下一个 Run 要重新登录。要跨 Run 保留请用 `npm run ui`。
@@ -796,13 +813,14 @@ async function main(): Promise<void> {
   const shutdownMcp = async (): Promise<void> => {
     if (mcpClosed) return;
     mcpClosed = true;
-    await mcp.close();
+    await mcp?.close();
   };
-  process.once("exit", () => void (mcpClosed || mcp.close()));
+  process.once("exit", () => void (mcpClosed || mcp?.close()));
 
   try {
     const composed = compose({
       mcp, dws,
+      meeting: args.meeting,
       workspaceRoot: args.workspace,
       approvalDecider: interactiveApproval(
         () => args.approval,

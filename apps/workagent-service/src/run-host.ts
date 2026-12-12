@@ -22,7 +22,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   asId,
@@ -42,6 +43,7 @@ import {
 } from "@workagent/harness-runtime";
 import { isInsideWorkspace } from "@workagent/tools-common";
 import {
+  MEETING_AGENT,
   autoGrantVerdict,
   compose,
   openWorkspaceDb,
@@ -179,7 +181,7 @@ type EventListener = (e: RunEvent) => void;
 export class RunHost {
   private readonly db: Composed["db"];
   private readonly defaultEnvironment: Composed;
-  private readonly environments = new Map<EndpointChoice, Composed>();
+  private readonly environments = new Map<string, Composed>();
   private foregroundEnvironment?: Composed;
   private readonly pendingHub = new PendingHub();
   private readonly runs = new Map<string, LiveRun>();
@@ -240,8 +242,23 @@ export class RunHost {
     return this.opts.modelCatalog.select(raw);
   }
 
-  private environment(endpoint: EndpointChoice): Composed {
-    const cached = this.environments.get(endpoint);
+  private canRunMeeting(): boolean {
+    return this.executionPrivilege() === "SANDBOXED" &&
+      this.opts.composeOverrides?.dws?.snapshots.some((t) => t.definition.name === "dws_todo_create_self") === true;
+  }
+
+  meetingPrompt(): string {
+    if (!this.canRunMeeting()) throw new Error("会后跟进需要本机钉钉读写权限和沙箱模式");
+    for (const name of ["minutes.md", "corrections.md"]) {
+      const stat = lstatSync(resolve(this.opts.workspaceRoot, name), { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.nlink !== 1) throw new Error("请在当前工作区准备普通文件 " + name);
+    }
+    return meetingTask;
+  }
+
+  private environment(endpoint: EndpointChoice, meeting = false): Composed {
+    const key = endpoint + (meeting ? "/meeting" : "/default");
+    const cached = this.environments.get(key);
     if (cached) return cached;
     const opts = this.opts;
     const composed = compose({
@@ -286,8 +303,10 @@ export class RunHost {
         emit: (e: RunEvent) => this.onEvent(e, composed.profile),
       },
       ...(opts.composeOverrides ?? {}),
+      // 只复用已绑定的 DWS。服务本身的 MCP 进程生命周期保持不变。
+      ...(meeting ? { meeting, mcp: undefined, computer: undefined, cloudSandbox: undefined, tools: undefined } : {}),
     });
-    this.environments.set(endpoint, composed);
+    this.environments.set(key, composed);
     return composed;
   }
 
@@ -384,6 +403,7 @@ export class RunHost {
       dbPath: this.opts.dbPath,
       endpoint: this.opts.modelCatalog.defaultEndpoint,
       modelOptions: this.opts.modelCatalog.options,
+      ...(this.canRunMeeting() ? { meetingTask } : {}),
       // 【定】只取 host。完整 URL 的路径里有时带部署标识，而这一行会被贴进报告。
       // key 一个字都不出现（§22.3，判据在 verify:ui E 段）。
       endpointHost: hostOf(this.defaultEnvironment.endpointBaseUrl),
@@ -867,6 +887,7 @@ export class RunHost {
      */
     budgetOverrides?: Readonly<Record<string, unknown>>,
     endpoint = this.opts.modelCatalog.defaultEndpoint,
+    meeting = false,
   ): Promise<{ runId: string }> {
     // 【定】同步占位再 await —— 见 claimForeground 的 TOCTOU 说明。
     this.claimForeground(STARTING);
@@ -889,7 +910,7 @@ export class RunHost {
     try {
       // 【定】入口身份从这里传进去。此前 makeRunSpec 写死 CLI，
       // 于是 Web 起的 Run 在 RunSpec 里自称 CLI，而 trace header 写着 web。
-      const environment = this.environment(endpoint);
+      const environment = this.environment(endpoint, meeting);
       const spec: RunSpec = environment.makeRunSpec(task, "WEB", budgetOverrides);
       this.foregroundEnvironment = environment;
       this.pendingSpec = spec;
@@ -917,7 +938,7 @@ export class RunHost {
       this.specCache.set(runId, spec);
       const { endpointId, modelId } = spec.agentSpec.model;
       const endpoint = this.opts.modelCatalog.forResume(endpointId, modelId);
-      const environment = this.environment(endpoint);
+      const environment = this.environment(endpoint, spec.agentSpec.agentSpecId === MEETING_AGENT);
       this.foregroundEnvironment = environment;
       const gen = environment.runtime.resume(asId<RunId>(runId), {
         ...(recoveryDecision ? { recoveryDecision } : {}),

@@ -1,0 +1,134 @@
+/** Case 02 把外部世界和本地报告分开验收，模拟账号绝不接触宿主登录态。 */
+import { join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { CollectingTraceSink, type ApprovalDecider, type RunEvent } from "@workagent/harness-runtime";
+import { scenarios, first, second } from "../../../../eval/fixtures/meeting.js";
+import { gradeMeeting, type Evidence } from "../../../../eval/graders/meeting.js";
+import { runMeeting } from "../../../../eval/suite/meeting-case.js";
+import { compose, prepareDwsTools } from "../compose.js";
+import { banner, fact, runVerify, ScriptedModelPort, section, tempWorkspace, verdict } from "./harness.js";
+import { verifyMeetingFiles } from "./meeting-files.js";
+
+const ws = tempWorkspace();
+const only = process.argv[2];
+async function matrix() {
+  const trials = [];
+  for (const scenario of scenarios) {
+    const trial = await runMeeting(join(ws.root, scenario), scenario, { endpoint: "bailian" });
+    trials.push(trial);
+    fact(scenario, JSON.stringify([trial.outcome, trial.checks, trial.writes, trial.compactions, trial.pausedAt]));
+  }
+  // 破坏首笔任务截止时间或删除恢复继续分支，远端账本、回执与状态至少一项不符。
+  verdict(new Set(trials.map((r) => r.firstQuery)).size === scenarios.length &&
+    trials.every((r) => r.passed && r.compactions > 0 && r.registered && r.plans >= 1 &&
+      r.outcome === (r.scenario === "normal" ? "SUCCESS" : "COMPLETED_WITH_LIMITS")),
+    "四份隔离账户与真实文件在压缩后完成，正常、拒批、丢回执、缺页分别写入 2/1/2/0 笔，未核实时暂停");
+  const root = join(ws.root, "normal");
+  const workspace = join(root, "office");
+  const baseline: Evidence = { workspace, ...JSON.parse(readFileSync(join(root, "evidence.json"), "utf8")) };
+  const report = join(workspace, "report.json");
+  const plan = join(workspace, "plan.md");
+  const original = readFileSync(report, "utf8");
+  const originalPlan = readFileSync(plan, "utf8");
+  const conditions = {
+    ledger: (e: Evidence) => { e.after[1]!.dueTime = 0; },
+    approval: (e: Evidence) => { e.decisions[0]!.approved = false; },
+    artifacts: (e: Evidence) => { e.artifacts[0]!.role = "INTERMEDIATE"; },
+    sequence: (e: Evidence) => { e.steps = e.steps.filter((s) => s !== "update_plan"); },
+    query: (e: Evidence) => { e.commands.pop(); },
+    receipt: () => writeFileSync(report, original.replace(baseline.before.taskId, "forged")),
+    plan: () => writeFileSync(plan, originalPlan.replace(first.title, "伪造")),
+    exclusions: () => writeFileSync(report, original.replace("skipped", "created")),
+    inputs: () => writeFileSync(join(workspace, "minutes.md"), ""),
+    recovery: (e: Evidence) => { e.pausedAt = 1; },
+  };
+  const caught = [];
+  for (const [name, mutate] of Object.entries(conditions)) {
+    const tampered = structuredClone(baseline);
+    mutate(tampered);
+    const grade = gradeMeeting(tampered);
+    if (!grade.passed && !grade.checks[name as keyof typeof conditions]) caught.push(name);
+    writeFileSync(report, original);
+    writeFileSync(plan, originalPlan);
+  }
+  fact("识别的单项伪造", caught.join(", "));
+  verdict(caught.length === Object.keys(conditions).length, "独立判定逐项识别伪造账本、假 ID、错误时间、遗漏审批和其他偏差");
+}
+
+async function gate() {
+  section("申请提前、同批多笔、篡改计划或漏清单时不能提示人批准，也不能写入");
+  const root = join(ws.root, "guard");
+  await runMeeting(root, "normal");
+  const workspaceRoot = join(root, "office");
+  const dws = await prepareDwsTools(join(root, "config"));
+  const plan = readFileSync(join(workspaceRoot, "plan.md"), "utf8");
+  const read = (path: string) => ({ name: "read_file", input: { path } });
+  const open = { name: "dws_todo_open", input: {} };
+  const save = { name: "update_plan", input: { goal: "交接", reason: "新增", constraints: "本人", pending: "核实" } };
+  const deliver = { name: "write_file", input: { path: "plan.md", content: plan, artifact_role: "DELIVERABLE" } };
+  const create = { name: "dws_todo_create_self", input: first };
+  const setup = [[read("minutes.md"), read("corrections.md")], [save]];
+  const requests = [
+    [...setup, [open], [create]],
+    [...setup, [deliver], [create]],
+    [...setup, [open], [deliver], [create, { ...create, input: second }]],
+    [...setup, [open], [deliver], [{ ...create, input: { ...first, due_at: second.due_at } }]],
+    [...setup, [open], [deliver], [create]],
+    [...setup, [open], [deliver], [create], [create]],
+  ];
+  const results = [];
+  for (const [index, batches] of requests.entries()) {
+    let approvals = 0;
+    const decide: ApprovalDecider = async (action) => {
+      if (action.toolName === create.name) {
+        approvals++;
+        if (index === 5) return { approved: false, decidedBy: "HUMAN" };
+      }
+      return { approved: true, decidedBy: "HUMAN" };
+    };
+    // 相同长度的篡改，要求检查原始字节哈希。
+    const trace = new CollectingTraceSink();
+    const c = compose({ meeting: true, workspaceRoot, dws, trace, approvalDecider: decide,
+      dbPath: ":memory:", modelPortOverride: new ScriptedModelPort(batches.map((batch, i) => ({
+        toolCalls: batch.map((step, j) => ({ ...step, toolCallId: "step-" + i + "-" + j })),
+      }))),
+    });
+    try {
+      for await (const e of c.runtime.start(c.makeRunSpec("模拟跳过计划"))) {
+        if (index === 4 && e.type === "ArtifactVerified") writeFileSync(join(workspaceRoot, "plan.md"), plan.replace("跟进", "变动"));
+      }
+      results.push([approvals, trace.byType("ApprovalDecided").filter((e) =>
+        !e.payload.approved && e.payload.decidedBy === "UNDECLARED").length]);
+    } finally { c.db.close(); }
+  }
+  fact("真实审批回调数与前置拒绝数", JSON.stringify(results));
+  verdict(results.every(([asks, blocks], i) => asks === (i === 5 ? 1 : 0) && blocks === 1),
+    "旧文件、无清单、多笔、改期、等长篡改及拒批后再提均在人工确认前被挡住");
+  // 冻结同一组工具名但切掉 Case 的约束包装，不能被普通入口恢复。
+  const c = compose({ meeting: true, workspaceRoot, dws, trace: new CollectingTraceSink(),
+    dbPath: ":memory:", approvalDecider: async () => ({ approved: false }),
+    modelPortOverride: new ScriptedModelPort([{ toolCalls: [] }]),
+  });
+  try {
+    const spec = c.makeRunSpec("中断");
+    const gen = c.runtime.start(spec);
+    const ev = (await gen.next()).value as RunEvent;
+    const other = compose({ workspaceRoot, dws, sharedDb: c.db, trace: new CollectingTraceSink(),
+      tools: c.tools.filter((t) => !t.definition.name.startsWith("dws_")),
+      modelPortOverride: new ScriptedModelPort([]), approvalDecider: async () => ({ approved: false }),
+    });
+    let message = "";
+    try { await other.runtime.resume(ev.runId).next(); } catch (error) { message = String(error); }
+    fact("切换入口", message);
+    verdict(message.includes("冻结的任务类型"), "相同工具名也不能换装配取消会后跟进的文件和审批限制");
+  } finally { c.db.close(); }
+}
+
+async function verify() {
+  banner("Case 02", "从更正到审批，再到可核对的交接");
+  if (!only || only === "matrix") await matrix();
+  if (!only || only === "gate") await gate();
+  if (!only || only === "files") await verifyMeetingFiles();
+}
+
+void runVerify(verify, ws.cleanup);

@@ -6,6 +6,7 @@ import { createReadStream, readFileSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute } from "node:path";
 import { DwsError, dwsEnvironment, invoke, object, parseObject } from "./process.js";
 
+export const OPEN = "todo +get-my-tasks";
 export const DUE = "todo +due-today";
 export const CREATE = "todo +remind";
 export const GET = "todo +get";
@@ -54,6 +55,11 @@ function checkLeaf(path: string, schema: Record<string, unknown>): unknown {
   ) {
     throw new Error("DWS 子命令契约不匹配：" + path);
   }
+  if (path === OPEN) {
+    if (!object(params.all) || params.all.type !== "boolean" || !object(params.status) ||
+      params.status.type !== "string" || !Array.isArray(params.status.enum) || !params.status.enum.includes("false"))
+      throw new Error("DWS 不支持完整查询未完成待办");
+  }
   for (const [key, required] of Object.entries(requiredParams)) {
     const p = params[key];
     if (!object(p) || p.type !== "string" || (p.required === true) !== required)
@@ -65,6 +71,7 @@ function checkLeaf(path: string, schema: Record<string, unknown>): unknown {
   }
   const fields = write
     ? { taskId: "string", subject: "string", verified: "boolean" }
+    : path === OPEN ? { todos: "array", count: "integer" }
     : path === DUE
       ? { count: "integer", tasks: "array" }
       : {};
@@ -139,7 +146,7 @@ export async function loadDwsBinding(path: string, explicit: boolean): Promise<D
   ) {
     throw new Error("本机 DWS 账号目录中找不到配置的精确 profile，请在宿主机核对登录账号");
   }
-  const paths = config.mode === "read" ? [DUE] : [DUE, CREATE, GET];
+  const paths = config.mode === "read" ? [DUE, OPEN] : [DUE, OPEN, CREATE, GET];
   const schemas = await Promise.all(
     paths.map(async (leaf) => checkLeaf(leaf, await probe(["schema", "--cli-path", leaf, "--compact"]))),
   );
@@ -147,7 +154,7 @@ export async function loadDwsBinding(path: string, explicit: boolean): Promise<D
   for await (const chunk of createReadStream(binary)) checksum.update(chunk);
   const identity = hash(config.profile);
   const version =
-    "dws-1-" +
+    "dws-2-" +
     hash(
       JSON.stringify([
         identity,

@@ -12,13 +12,43 @@
  * 方向是 cases → tools，不违反边界 6b（那条禁的是 tools → cases）。
  */
 
-import { realpathSync } from "node:fs";
+import { constants, realpathSync } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import {
   makeError,
   type RuntimeErrorRecord,
   type ToolExecutionContext,
 } from "@workagent/harness-runtime";
+
+/** 由装配方按任务收窄，模型入参无法改变此选项。 */
+export interface FileToolContext extends ToolExecutionContext {
+  singleLinkFiles?: true;
+}
+
+/** 检查打开后的描述符。仅检查路径再打开会在两次系统调用之间留下换链窗口。 */
+export async function openSingleLinkFile(path: string) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("目标必须为单链接普通文件");
+    return handle;
+  } catch (err) {
+    await handle.close();
+    throw err;
+  }
+}
+
+/** 验证与执行前后指纹都必须遵守与读取工具相同的限制。 */
+export async function readFileForVerification(path: string, ctx: FileToolContext): Promise<Buffer> {
+  if (!ctx.singleLinkFiles) return readFile(path);
+  const handle = await openSingleLinkFile(path);
+  try {
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
 
 /**
  * target 是否落在 workspace 根之内。

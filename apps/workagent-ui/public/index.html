@@ -52,6 +52,8 @@
 
         <form id="newrun">
           <label for="task">新任务</label>
+          <label id="meeting-choice" hidden><input id="meeting" type="checkbox"> 会后跟进 · 钉钉待办</label>
+          <p id="meeting-help" class="hint" hidden>从当前目录读取 minutes.md 和 corrections.md。写入 plan.md 和 report.json，已有文件会覆盖。每笔新待办都需要你确认。</p>
           <textarea id="task" rows="4" placeholder="例如：盘点 2026Q2归档/ 下的四个子目录，写一份交接清单"></textarea>
           <label for="runmodel" class="inline">本次任务模型</label>
           <select id="runmodel" aria-describedby="runmodelinfo" required></select>

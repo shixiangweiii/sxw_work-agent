@@ -93,6 +93,9 @@ export class WorkspaceHosts {
     return this.registry.list();
   }
 
+  private switching = false;
+  get isSwitching(): boolean { return this.switching; }
+
   activeEntry(): WorkspaceEntry | undefined {
     return this.registry.active();
   }
@@ -133,6 +136,7 @@ export class WorkspaceHosts {
   async switchTo(
     id: string,
   ): Promise<{ ok: boolean; entry?: WorkspaceEntry; error?: string; warning?: string }> {
+    if (this.switching) return { ok: false, error: "工作区切换中，请稍后再试" };
     const entry = this.registry.get(id);
     if (!entry) return { ok: false, error: `没有这个 workspace：${id}` };
     if (this.current?.id === id) return { ok: true, entry: this.registry.activate(id) };
@@ -147,7 +151,12 @@ export class WorkspaceHosts {
     }
 
     // 【定】先关旧的再开新的。两个 host 同时活着，就会有两个「当前 workspace」。
-    if (this.current) await this.current.host.close();
+    this.switching = true;
+    try {
+      if (this.current) await this.current.host.close();
+    } finally {
+      this.switching = false;
+    }
     this.current = undefined;
 
     const activated = this.registry.activate(id)!;

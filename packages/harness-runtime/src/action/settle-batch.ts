@@ -1130,7 +1130,12 @@ export async function* executeBatch(
     }
   }
 
-  const results = calls.map((c) => ledger.get(c.toolCallId)!);
+  const results = calls.map((c) => {
+    const result = ledger.get(c.toolCallId)!;
+    if (result.type === "tool_result" && causeByCall.get(c.toolCallId) === "USER_REJECTED")
+      result.deniedByHuman = true;
+    return result;
+  });
 
   yield ev(deps, "ActionBatchSettled", {
     batchId,

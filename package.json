@@ -40,7 +40,7 @@
     "verify:cloud": "tsx apps/cli/src/verify/cloud.ts",
     "verify:model-audit": "tsx apps/cli/src/verify/model-audit.ts",
     "verify:resource": "tsx apps/cli/src/verify/resource.ts",
-    "verify:all": "npm run verify:endpoint-profile && npm run verify:pairing && npm run verify:resume && npm run verify:compact && npm run verify:persistence && npm run verify:budget && npm run verify:crash && npm run verify:drift && npm run verify:tools && npm run verify:artifact && npm run verify:progress && npm run verify:shell && npm run verify:ui && npm run verify:mcp && npm run verify:computer && npm run verify:cloud && npm run verify:dws && npm run verify:model-audit && npm run verify:resource && npm run verify:scenarios && npm run verify:langfuse && npm run verify:plan",
+    "verify:all": "npm run verify:endpoint-profile && npm run verify:pairing && npm run verify:resume && npm run verify:compact && npm run verify:persistence && npm run verify:budget && npm run verify:crash && npm run verify:drift && npm run verify:tools && npm run verify:artifact && npm run verify:progress && npm run verify:shell && npm run verify:ui && npm run verify:mcp && npm run verify:computer && npm run verify:cloud && npm run verify:dws && npm run verify:model-audit && npm run verify:resource && npm run verify:scenarios && npm run verify:langfuse && npm run verify:plan && npm run verify:meeting",
     "eval:suite": "tsx eval/suite/index.ts",
     "eval:resource-archive": "tsx eval/suite/resource-archive-main.ts",
     "probe:reasoning-tokens": "tsx apps/cli/src/verify/reasoning-tokens.ts",
@@ -48,7 +48,10 @@
     "probe:requirement-extraction": "tsx apps/cli/src/verify/requirement-extraction.ts",
     "probe:cloud-live": "tsx apps/cli/src/verify/probe-cloud-live.ts",
     "verify:langfuse": "tsx apps/cli/src/verify/langfuse.ts",
-    "verify:plan": "tsx apps/cli/src/verify/plan.ts"
+    "eval:meeting": "tsx eval/suite/meeting-main.ts",
+    "verify:plan": "tsx apps/cli/src/verify/plan.ts",
+    "meeting": "tsx apps/cli/src/main.ts --meeting",
+    "verify:meeting": "tsx apps/cli/src/verify/meeting.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.65.0",

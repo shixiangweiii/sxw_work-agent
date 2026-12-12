@@ -25,17 +25,20 @@
  * 而别名表是永久负担。
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type {
   ToolDefinition,
-  ToolExecutionContext,
   ToolExecutionOutcome,
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId } from "@workagent/harness-runtime";
 import { artifactKindOf } from "../artifact-checks/index.js";
-import { cancelledError, classifyFsError, resolveToolPath, writeBoundaryRefusal } from "./fs-common.js";
+import {
+  cancelledError, classifyFsError, readFileForVerification, resolveToolPath,
+  writeBoundaryRefusal, type FileToolContext,
+} from "./fs-common.js";
 
 export const writeFileDefinition: ToolDefinition = {
   id: asId("tool_write_file"),
@@ -133,9 +136,32 @@ export const writeFileDefinition: ToolDefinition = {
  */
 const kindOf = artifactKindOf;
 
+// 受限写入只能原子替换目录项，不在可能被替换为链接的旧 inode 上截断或写入。
+async function replaceRegularFile(target: string, content: string, signal: AbortSignal) {
+  const temp = target + ".tmp-" + randomUUID();
+  const handle = await open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(content, { encoding: "utf8", signal });
+    } finally {
+      await handle.close();
+    }
+    const previous = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (previous && (!previous.isFile() || previous.nlink !== 1)) throw new Error("目标必须为单链接普通文件");
+    signal.throwIfAborted();
+    await rename(temp, target);
+  } catch (err) {
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
+}
+
 export async function executeWriteFile(
   input: { path: string; content: string; artifact_role?: string },
-  ctx: ToolExecutionContext,
+  ctx: FileToolContext,
 ): Promise<ToolExecutionOutcome> {
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
 
@@ -155,8 +181,12 @@ export async function executeWriteFile(
   }
 
   try {
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, input.content, "utf8");
+    if (ctx.singleLinkFiles) {
+      await replaceRegularFile(target, input.content, ctx.signal);
+    } else {
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, input.content, "utf8");
+    }
 
     /**
      * §17：产物由**工具显式声明**后登记，Runtime 不扫 workspace 自动派生。
@@ -215,11 +245,11 @@ export async function executeWriteFile(
  */
 export async function verifyWriteFile(
   input: { path: string; content: string },
-  ctx: ToolExecutionContext,
+  ctx: FileToolContext,
 ): Promise<{ ok: boolean; detail: string }> {
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
   try {
-    const actual = await readFile(target, "utf8");
+    const actual = (await readFileForVerification(target, ctx)).toString("utf8");
     if (actual === input.content) {
       return { ok: true, detail: `重新读取 ${input.path}，内容与预期一致（${actual.length} 字符）` };
     }

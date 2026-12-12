@@ -399,6 +399,7 @@ export type UiModelOption = {
 );
 
 export interface UiServiceInfo {
+  meetingTask?: string;
   modelOptions: ReadonlyArray<UiModelOption>;
   workspaceRoot: string;
   dbPath: string;

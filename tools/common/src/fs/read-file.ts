@@ -33,12 +33,11 @@
 import { open, stat } from "node:fs/promises";
 import type {
   ToolDefinition,
-  ToolExecutionContext,
   ToolExecutionOutcome,
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId, makeError } from "@workagent/harness-runtime";
-import { classifyFsError, resolveToolPath } from "./fs-common.js";
+import { classifyFsError, openSingleLinkFile, resolveToolPath, type FileToolContext } from "./fs-common.js";
 import { checkReadAllowed } from "./read-guard.js";
 
 /** 单次返回的行数上限。超出走分页，不截断。 */
@@ -114,7 +113,7 @@ export const readFileDefinition: ToolDefinition = {
 
 export async function executeReadFile(
   input: { path: string; start_line?: number; limit?: number },
-  ctx: ToolExecutionContext,
+  ctx: FileToolContext,
 ): Promise<ToolExecutionOutcome> {
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
 
@@ -149,7 +148,8 @@ export async function executeReadFile(
 
   let handle;
   try {
-    const s = await stat(target);
+    if (ctx.singleLinkFiles) handle = await openSingleLinkFile(target);
+    const s = handle ? await handle.stat() : await stat(target);
     if (s.isDirectory()) {
       return {
         ok: false,
@@ -179,7 +179,7 @@ export async function executeReadFile(
       };
     }
 
-    handle = await open(target, "r");
+    handle ??= await open(target, "r");
     const buf = await handle.readFile();
     /**
      * 【定】「按文本读到的东西可能不是文本」这件事必须如实上报。

@@ -18,7 +18,9 @@ function schema(path) {
     : path === "todo +get"
       ? { "task-id": param(true) }
       : {};
-  const fields = write
+  const open = path === "todo +get-my-tasks";
+  if (open) Object.assign(parameters, { all: { type: "boolean" }, status: { type: "string", enum: ["true", "false"] } });
+  const fields = open ? { count: "integer", todos: "array" } : write
     ? { taskId: "string", verified: "boolean", subject: "string" }
     : path === "todo +get"
       ? {}
@@ -52,7 +54,16 @@ else {
     JSON.stringify({ argv, tz: process.env.TZ, modelKeyInherited: !!process.env.dashscope_api_key }) + "\n",
   );
   const state = JSON.parse(readFileSync(join(root, "state"), "utf8"));
-  if (argv[1] === "+due-today") {
+  if (argv[1] === "+get-my-tasks") {
+    if (!argv.includes("--all") || arg("--status") !== "false") process.exit(3);
+    if (control.mode === "retry-read" && !state.retried) {
+      writeFileSync(join(root, "state"), JSON.stringify({ ...state, retried: true }));
+      console.error(JSON.stringify({ error: { retryable: true, retry_after_seconds: 0.2 } }));
+      process.exit(1);
+    }
+    const todos = state.todos ?? [];
+    success({ todos, count: todos.length, complete: control.mode !== "partial" });
+  } else if (argv[1] === "+due-today") {
     const tasks =
       control.mode === "empty"
         ? []
@@ -89,8 +100,16 @@ else {
     state.id = "created-" + state.writes;
     state.title = arg("--task");
     state.due = argv.includes("--at") ? Date.parse(arg("--at")) : null;
+    if (state.todos) {
+      state.id = "todo-" + crypto.randomUUID().slice(0, 8);
+      state.todos.push({ taskId: state.id, subject: state.title, dueTime: state.due });
+    }
     writeFileSync(join(root, "state"), JSON.stringify(state));
-    if (control.mode === "lost") process.exit(1);
+    if (control.mode === "retry-write") {
+      console.error(JSON.stringify({ error: { retryable: true, retry_after_seconds: 0.2 } }));
+      process.exit(1);
+    }
+    if (control.mode === "lost" || (control.mode === "lost-second" && state.writes === 2)) process.exit(1);
     if (control.mode === "conflicting-error") {
       output({ ok: false, error: { subtype: "confirmation_required", execution_started: true } });
       process.exitCode = 1;

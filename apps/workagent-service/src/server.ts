@@ -365,7 +365,27 @@ async function handle(
 
   if (req.method === "POST" && path === "/api/runs") {
     const body = await readJsonBody(req);
-    const task = String(body["task"] ?? "").trim();
+    const meeting = body["meeting"] === true;
+    // 校验用户提交时见到的工作区，防止另一标签页已切到不同目录。
+    if (workspaces.isSwitching || ((meeting || body["activeWorkspaceId"] !== undefined) &&
+        body["activeWorkspaceId"] !== workspaces.activeEntry()?.id)) {
+      sendJson(res, 409, { error: "当前工作区已变化，请刷新确认后重新提交。" });
+      return;
+    }
+    let task = String(body["task"] ?? "").trim();
+    if (body["meeting"] !== undefined && typeof body["meeting"] !== "boolean") {
+      sendJson(res, 400, { error: "meeting 必须为布尔值" });
+      return;
+    }
+    if (meeting) {
+      try {
+        if (task) throw new Error("会后跟进使用固定任务，不能同时提交自由文本");
+        task = host().meetingPrompt();
+      } catch (error) {
+        sendJson(res, 400, { error: (error as Error).message });
+        return;
+      }
+    }
     if (!task) {
       sendJson(res, 400, { error: "任务为空" });
       return;
@@ -443,7 +463,7 @@ async function handle(
         return;
       }
     }
-    const r = await host().startRun(task, budgets, endpoint);
+    const r = await host().startRun(task, budgets, endpoint, meeting);
     if (requested !== undefined) host().setApprovalMode(requested);
     sendJson(res, 200, r);
     return;

@@ -60,7 +60,7 @@ import {
 import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/ask-user.js";
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
-import { resolveToolPath } from "./fs/fs-common.js";
+import { readFileForVerification, resolveToolPath } from "./fs/fs-common.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
 export * from "./fs/fs-common.js";
@@ -492,7 +492,7 @@ export class CommonVerifier implements VerificationPort {
     if (!OBSERVED_TOOLS.has(action.toolName)) return undefined;
     const path = String((action.normalizedInput as Record<string, unknown>)["path"] ?? "");
     if (!path) return undefined;
-    return snapshotFile(resolveToolPath(ctx.workspaceRoot, path));
+    return snapshotFile(resolveToolPath(ctx.workspaceRoot, path), ctx);
   }
 
   async observePost(
@@ -503,7 +503,7 @@ export class CommonVerifier implements VerificationPort {
     const input = action.normalizedInput as Record<string, unknown>;
     const path = String(input["path"] ?? "");
     if (!path) return undefined;
-    const now = await snapshotFile(resolveToolPath(ctx.workspaceRoot, path));
+    const now = await snapshotFile(resolveToolPath(ctx.workspaceRoot, path), ctx);
     // 【定】读不了 ≠ 不存在。给不出结论就返回 undefined，降级到分支三。
     if (!now) return undefined;
     const cur = now.fingerprint as unknown as FileFingerprint;
@@ -623,9 +623,9 @@ export interface FileFingerprint {
  * 说的都是「我看不了」，不是「它没有」—— 两者在恢复判定里的结论完全相反，
  * 混在一起会得到一个自信的错误答案。看不了就返回 undefined。
  */
-async function snapshotFile(target: string): Promise<ObservationResult | undefined> {
+async function snapshotFile(target: string, ctx: ToolExecutionContext): Promise<ObservationResult | undefined> {
   try {
-    const buf = await readFile(target);
+    const buf = await readFileForVerification(target, ctx);
     return {
       fingerprint: { exists: true, bytes: buf.byteLength, sha256: sha256(buf) },
       at: Date.now(),

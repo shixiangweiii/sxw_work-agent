@@ -216,6 +216,8 @@ function renderService() {
     el("span", { class: cls || "" }, [label + " ", el("b", { text: value })]);
   box.appendChild(item("默认端点", s.endpoint + "（" + s.endpointHost + "）"));
   box.appendChild(item("服务默认模型", s.modelId));
+  document.getElementById("meeting-choice").hidden = !s.meetingTask;
+  if (!s.meetingTask && document.getElementById("meeting").checked) setMeeting(false);
   renderModelOptions(s);
   renderModelInfo();
   // 工具数 × 180 是 §16.1【定·实测】的固定开销。摆在顶栏是刻意的：
@@ -378,18 +380,29 @@ function renderWorkspaces() {
   }
 }
 
+// 切换与提交共享一个短锁，避免界面已经选了 B 而服务器仍在 A 受理请求。
+let pendingWorkspaceAction = false;
+function lockWorkspace(locked) {
+  pendingWorkspaceAction = locked;
+  for (const id of ["wspicker", "wsnew", "startbtn", "meeting"]) document.getElementById(id).disabled = locked;
+}
+function clearWorkspaceSelection() {
+  if (document.getElementById("meeting").checked) setMeeting(false);
+  disposeTraceInspector();
+  disposeModelAuditViewer();
+  S.runId = "";
+  S.detail = null;
+  S.pending = [];
+  if (S.sse) S.sse.close();
+  document.getElementById("runview").hidden = true;
+  document.getElementById("empty").hidden = false;
+}
 async function switchWorkspace(id) {
-  if (!id || id === S.activeWorkspaceId) return;
+  if (!id || id === S.activeWorkspaceId || pendingWorkspaceAction) return;
+  lockWorkspace(true);
   try {
     const r = await api("/api/workspaces/" + encodeURIComponent(id) + "/activate", { method: "POST" });
-    // 【定】切换之后必须把当前选中的 Run 清掉 —— 另一个 workspace 有它自己的库，
-    // 旧 runId 在那边根本不存在，留着会让详情区停在一个查不到的 Run 上。
-    disposeModelAuditViewer();
-    S.runId = "";
-    S.detail = null;
-    if (S.sse) S.sse.close();
-    document.getElementById("runview").hidden = true;
-    document.getElementById("empty").hidden = false;
+    clearWorkspaceSelection();
     await refresh();
     /**
      * 【定】warning 要用**错误样式**显示，虽然切换是成功的。
@@ -404,6 +417,8 @@ async function switchWorkspace(id) {
     // 有 Run 在跑时服务端回 409 —— 那是一个用户能自己解决的冲突，如实转述。
     toast(err.message, true);
     renderWorkspaces(); // 把下拉框拨回真正激活的那个
+  } finally {
+    lockWorkspace(false);
   }
 }
 
@@ -3080,8 +3095,12 @@ async function cmd(runId, suffix, body) {
   }
 }
 
+let refreshSequence = 0;
 async function refresh() {
+  const ticket = ++refreshSequence;
   const state = await api("/api/state");
+  if (ticket !== refreshSequence) return;
+  if (S.activeWorkspaceId && state.activeWorkspaceId !== S.activeWorkspaceId) clearWorkspaceSelection();
   S.service = state.service;
   S.runs = state.runs;
   S.workspaces = state.workspaces || [];
@@ -3098,8 +3117,16 @@ async function refresh() {
      * 人是看不出来的（两个 Run 长得像）。
      */
     const askedFor = S.runId;
-    const d = await api("/api/runs/" + encodeURIComponent(askedFor));
-    if (S.runId !== askedFor) return;
+    const current = () => ticket === refreshSequence && S.runId === askedFor &&
+      state.activeWorkspaceId === S.activeWorkspaceId;
+    let d;
+    try {
+      d = await api("/api/runs/" + encodeURIComponent(askedFor));
+    } catch (err) {
+      if (current()) toast(err.message, true);
+      return;
+    }
+    if (!current()) return;
     S.detail = d;
     S.pending = d.pending || [];
     document.getElementById("empty").hidden = true;
@@ -3138,7 +3165,7 @@ function selectRun(runId) {
   S.traceUi = createTraceUi(runId);
   S.modelAuditUi = createModelAuditUi(runId);
   renderRuns();
-  void refresh();
+  void refresh().catch((err) => toast(err.message, true));
   connectSSE(runId);
 }
 
@@ -3199,13 +3226,24 @@ function truncate(s, n) {
 
 document.getElementById("runmodel").addEventListener("change", renderModelInfo);
 
+let freeTask = "";
+function setMeeting(enabled) {
+  const input = document.getElementById("task");
+  if (enabled && !input.readOnly) freeTask = input.value;
+  input.readOnly = enabled;
+  input.value = enabled ? S.service.meetingTask : freeTask;
+  document.getElementById("meeting").checked = enabled;
+  document.getElementById("meeting-help").hidden = !enabled;
+}
+document.getElementById("meeting").addEventListener("change", (e) => setMeeting(e.target.checked));
 document.getElementById("newrun").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const task = document.getElementById("task").value.trim();
   if (!task) return;
-  const btn = document.getElementById("startbtn");
+  const meeting = document.getElementById("meeting").checked;
+  if (pendingWorkspaceAction || !S.activeWorkspaceId) return;
   const state = document.getElementById("startstate");
-  btn.disabled = true;
+  lockWorkspace(true);
   state.textContent = "正在启动……";
   try {
     const mode = document.getElementById("approvalmode").value;
@@ -3216,10 +3254,11 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
     const modelSelection = JSON.parse(picker.value);
     const r = await api("/api/runs", {
       method: "POST",
-      body: { task, modelSelection, approvalMode: mode, ...(budgets ? { budgets } : {}) },
+      body: { ...(meeting ? { meeting } : { task }), activeWorkspaceId: S.activeWorkspaceId, modelSelection, approvalMode: mode, ...(budgets ? { budgets } : {}) },
     });
     state.textContent = "";
-    document.getElementById("task").value = "";
+    if (meeting) setMeeting(false);
+    else document.getElementById("task").value = "";
     picker.value = Array.from(picker.options).find((o) => o.defaultSelected).value;
     renderModelInfo();
     await refresh();
@@ -3227,7 +3266,7 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
   } catch (err) {
     state.textContent = err.message;
   } finally {
-    btn.disabled = false;
+    lockWorkspace(false);
   }
 });
 
@@ -3282,7 +3321,8 @@ wsForm.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const input = document.getElementById("wsinput");
   const path = input.value.trim();
-  if (!path) return;
+  if (!path || pendingWorkspaceAction) return;
+  lockWorkspace(true);
   try {
     const r = await api("/api/workspaces", { method: "POST", body: { path } });
     /**
@@ -3296,8 +3336,10 @@ wsForm.addEventListener("submit", async (ev) => {
     for (const w of r.warnings || []) wsWarn.appendChild(el("div", { text: "⚠️ " + w }));
     input.value = "";
     wsForm.hidden = true;
+    lockWorkspace(false);
     await switchWorkspace(r.workspace.id);
   } catch (err) {
+    lockWorkspace(false);
     clear(wsWarn);
     wsWarn.appendChild(el("div", { class: "bad", text: err.message }));
   }

@@ -127,7 +127,7 @@ async function runCases() {
     expected(
       "仅暴露查询、缺账号及变松的确认契约拒绝装配",
       [ro.snapshots.map((s) => s.definition.name), missing, drift],
-      [[today], true, true],
+      [[today, "dws_todo_open"], true, true],
     );
   }
   // 单行反例：投影时用固定文本代替 row.title，模型下一次请求中的标题会错。
@@ -208,6 +208,42 @@ async function runCases() {
     );
     control();
   }
+  if (group("open")) {
+    const observations = [];
+    const candidate = { taskId: "account-id", subject: "  跟进文档  $(echo local)", dueTime: 0, private: "PRIVATE_CANARY" };
+    for (const mode of ["retry-read", "retry-write", "partial", "concurrent"]) {
+      const isRead = mode === "retry-read";
+      put("state", { writes: 0, todos: isRead ? [candidate] : [] });
+      control(mode);
+      const { c, model } = newRun(dws, [
+        { toolCalls: [isRead ? call("dws_todo_open") : createCall()] }, done,
+      ], async () => {
+        // 在审批完成时模拟另一端刚提交了同名事项。
+        if (mode === "concurrent") put("state", { writes: 0, todos: [candidate] });
+        return { approved: true, decidedBy: "HUMAN" };
+      }, join(root, mode));
+      const offset = log().length;
+      try {
+        const { events, result } = await start(c);
+        const next = JSON.stringify(model.requestBodies[1] ?? {});
+        observations.push([
+          result.terminal.reason, writes(), log().slice(offset).map((r) => r.argv[1]),
+          next.includes(candidate.taskId), next.includes("PRIVATE_CANARY"),
+          events.filter((e) => e.type === "ToolProgress").length,
+        ]);
+      } finally { c.db.close(); }
+    }
+    const query = "+get-my-tasks";
+    expected("只读短暂故障重试一次，写超时停住，缺页和审批期出现同名项均零写入", observations, [
+      ["COMPLETED", 0, [query, query], true, false, 1],
+      ["RECOVERY_REQUIRED", 1, [query, "+remind"], false, false, 0],
+      ["COMPLETED_WITH_LIMITS", 0, [query], false, false, 0],
+      ["COMPLETED_WITH_LIMITS", 0, [query], false, false, 0],
+    ]);
+    put("state", { writes: 0 });
+    control();
+  }
+
   // 单行反例：删掉 CLI 在 AUTO 之前对 humanApproval 的 ask 分支，确认次数不符。
   if (group("cli")) {
     const counts: number[] = [];
@@ -360,6 +396,56 @@ async function runCases() {
       ["MODEL_DUPLICATE_TOOL_CALL_ID", 1, 1],
       ["MODEL_DUPLICATE_TOOL_CALL_ID", 1, 1],
     ]);
+  }
+  if (group("meeting-web")) {
+    const workspaceRoot = join(root, "web-meeting");
+    mkdirSync(workspaceRoot);
+    const registryFile = join(root, "meeting-registry.json");
+    const startWeb = (turns: ScriptedTurn[]) => startService({
+      workspaceRoot, registryFile, endpoint: "bailian", approvalMode: "AUTO",
+      composeOverrides: { dws, modelPortOverride: new ScriptedModelPort(turns) },
+    });
+    const input = (path: string) => ({ ...call("read_file", { path }), toolCallId: path });
+    control("lost");
+    const before = writes();
+    let id = "";
+    const svc = await startWeb([
+      { toolCalls: [input("minutes.md"), input("corrections.md")] },
+      { toolCalls: [call("update_plan", { goal: "交接", reason: "讨论结束", constraints: "本人", pending: "跟进" })] },
+      { toolCalls: [call("dws_todo_open")] },
+      { toolCalls: [call("write_file", {
+        path: "plan.md", content: "- [ ] " + title + " | " + deadline, artifact_role: "DELIVERABLE",
+      })] },
+      { toolCalls: [createCall()] },
+    ]);
+    const seen = [];
+    try {
+      const info = await api(svc, "/api/state");
+      const request = { meeting: true, activeWorkspaceId: info.data.activeWorkspaceId };
+      seen.push(info.data.service.meetingTask?.includes("minutes.md") === true,
+        (await api(svc, "/api/runs", { ...request, activeWorkspaceId: "other" })).status,
+        (await api(svc, "/api/runs", request)).status);
+      writeFileSync(join(workspaceRoot, "minutes.md"), title);
+      writeFileSync(join(workspaceRoot, "corrections.md"), deadline);
+      seen.push((await api(svc, "/api/runs", { ...request, task: "覆盖预设" })).status);
+      id = (await api(svc, "/api/runs", request)).data.runId;
+      const card = await until(async () =>
+        (await api(svc, "/api/state")).data.pending?.find((p: { kind: string }) => p.kind === "APPROVAL"));
+      seen.push(card.approval.humanApproval.details.includes("标题 " + title));
+      await api(svc, "/api/pending/" + card.pendingId, { kind: "APPROVAL", approved: true });
+      await until(async () => (await api(svc, "/api/runs/" + id)).data.status === "RECOVERY_REQUIRED" || undefined);
+    } finally { await svc.close(); }
+    control();
+    const second = await startWeb([done]);
+    try {
+      const resumed = await api(second, "/api/runs/" + id + "/resume", { recoveryDecision: "CONTINUE" });
+      seen.push(resumed.status);
+      if (resumed.status === 200) await until(async () =>
+        (await api(second, "/api/runs/" + id)).data.status === "COMPLETED" || undefined);
+      seen.push(writes() - before);
+      expected("会后跟进通过 Web 预检、人工批准、丢回执、重启后按原预设恢复且不重发", seen,
+        [true, 409, 400, 400, true, 200, 1]);
+    } finally { await second.close(); }
   }
   // 单行反例：清空写入审批卡的 details，HTTP 上可见的待办内容消失。
   if (group("web")) {

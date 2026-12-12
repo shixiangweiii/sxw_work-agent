@@ -78,7 +78,7 @@ export interface HarnessRuntimeDeps {
    */
   currentToolSnapshots?: ToolSnapshot[];
   /** 装配层检查本地工具能否按冻结契约恢复，必须在事件或状态落盘前完成。 */
-  assertResumeTools?: (frozen: readonly ToolSnapshot[]) => void;
+  assertResumeTools?: (frozen: readonly ToolSnapshot[], agent: RunSpec["agentSpec"]["agentSpecId"]) => void;
   /**
    * 当前进程装配出来的执行特权档位（ADR-0012）。
    *
@@ -330,7 +330,7 @@ export class HarnessRuntime {
     if (this.running.has(key)) {
       throw new Error(`Run ${runId} 已有一个循环在执行，拒绝并发 resume（一个 Run 只有一个循环）。`);
     }
-    this.deps.assertResumeTools?.(spec.agentSpec.toolSnapshots);
+    this.deps.assertResumeTools?.(spec.agentSpec.toolSnapshots, spec.agentSpec.agentSpecId);
     /**
      * 【定】RECOVERY_REQUIRED 必须拿到一个显式决策才能离开。
      *

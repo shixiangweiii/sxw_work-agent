@@ -6,6 +6,9 @@
  * 形状适配器都不知道。
  */
 
+import { meetingTools } from "../../../cases/meeting-actions/src/task.js";
+import { meetingFiles, meetingVerification } from "../../../cases/meeting-actions/src/files.js";
+import { meetingApproval } from "../../../cases/meeting-actions/src/approval.js";
 import { config as loadDotenv } from "dotenv";
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
@@ -165,6 +168,7 @@ export function workspaceStorage(workspaceRoot: string): {
 }
 
 /** 日常入口装入通用工具。测量夹具通过 ComposeOptions.tools 显式选择。 */
+export const MEETING_AGENT = "agent_meeting_v1";
 export const DEFAULT_TOOLS = [...commonTools];
 const measurementIds = new Set(microCaseTools.map((tool) => tool.toolId));
 
@@ -748,6 +752,7 @@ export function gitProvenance(): GitProvenance {
 export type RunEntry = "CLI" | "WEB" | "EVAL";
 
 export interface ComposeOptions {
+  meeting?: boolean;
   /** Web 服务启动时解析的配置，各 workspace 共用同一份。 */
   preparedEndpoint?: PreparedEndpoint;
   /** 借用 workspace 的 SQLite 连接，由创建它的 RunHost 统一关闭。 */
@@ -1132,7 +1137,11 @@ export function compose(opts: ComposeOptions): Composed {
     });
     toolNotices.push(...cloudSandbox.notices);
   }
-  const localTools = opts.tools ?? DEFAULT_TOOLS;
+  const agentSpecId = asId<AgentSpecId>(opts.meeting ? MEETING_AGENT : "agent_default");
+  if (opts.meeting && (!opts.dws || opts.cloudSandbox || opts.computer || opts.mcp || opts.tools ||
+      opts.executionPrivilege === "UNRESTRICTED")) throw new Error("会后跟进只能使用受限装配");
+  const localTools = opts.meeting
+    ? DEFAULT_TOOLS.filter((t) => meetingTools.has(t.definition.name)) : opts.tools ?? DEFAULT_TOOLS;
   const selectedMeasurements = new Set(
     localTools.filter((tool) => measurementIds.has(tool.toolId)).map((tool) => tool.toolId),
   );
@@ -1289,9 +1298,13 @@ export function compose(opts: ComposeOptions): Composed {
     artifactChecks: new CommonArtifactChecker({ workspaceRoot: opts.workspaceRoot }),
   };
 
+  if (opts.meeting) {
+    ports.tools = meetingFiles(opts.workspaceRoot, ports.tools, ports);
+    ports.verification = meetingVerification(opts.workspaceRoot, ports.verification);
+  }
   const runtime = new HarnessRuntime({
     ports,
-    approvalDecider: opts.approvalDecider,
+    approvalDecider: opts.meeting ? meetingApproval(opts.workspaceRoot, ports, opts.approvalDecider) : opts.approvalDecider,
     workspaceRoot: opts.workspaceRoot,
     // §18.3：resume 时拿它跟 RunSpec 里冻结的那一份比对。
     // 「当前端点是谁」是 Composition Root 的知识 —— 从这里往里传，
@@ -1300,13 +1313,19 @@ export function compose(opts: ComposeOptions): Composed {
     // 同上，第二维：resume 时用来判断冻结快照里的**外部工具**有没有漂移。
     // 【定】只比对，不顶替 —— §18.2 的分支判定读的永远是冻结的那份。
     currentToolSnapshots: tools,
-    assertResumeTools(frozen) {
+    assertResumeTools(frozen, originalAgent) {
+      if (originalAgent !== agentSpecId)
+        throw new ResumeToolsetMismatchError("拒绝 resume：执行入口与冻结的任务类型不一致，请使用原入口。");
       const prior = frozen.filter((t) => isDwsTool(t.definition.name));
       const installed = opts.dws?.snapshots ?? [];
       if (prior.length !== installed.length || prior.some((t) => !installed.some((n) => n.toolId === t.toolId && n.version === t.version))) {
         throw new ResumeToolsetMismatchError("拒绝 resume：DWS 账号、模式、二进制或命令契约与冻结快照不一致，请恢复原配置或新建任务。");
       }
       try { opts.dws?.assertBinary(); } catch { throw new ResumeToolsetMismatchError("拒绝 resume：DWS 二进制已变更"); }
+      // DWS 受限工具装配不能从普通入口恢复成带 Shell 的装配，反方向同理。
+      if (prior.length && !isDeepStrictEqual(
+        frozen.map((t) => t.toolId).sort(), tools.map((t) => t.toolId).sort(),
+      )) throw new ResumeToolsetMismatchError("拒绝 resume：外部待办任务的工具范围已变，请使用原入口和工具配置。");
       // 模型按当前装配选工具，结算按冻结声明保留计划。任一方向变化都会让两侧语义分叉。
       if (!isDeepStrictEqual(planTools(frozen), checkpoints)) {
         throw new ResumeToolsetMismatchError("拒绝 resume：计划检查点工具与冻结声明不一致，请使用原装配或新建任务。");
@@ -1351,7 +1370,7 @@ export function compose(opts: ComposeOptions): Composed {
        * `SqliteRunStore.createRun()` 对序列化后的 AgentSpec 现算。
        * 此前这里写死 `"micro@0.1.0"`，一个叫 hash 的字段装着人工常量。
        */
-      agentSpecId: asId<AgentSpecId>("agent_default"),
+      agentSpecId,
       version: "0.1.0",
       model: {
         endpointId: profile.endpointId,
