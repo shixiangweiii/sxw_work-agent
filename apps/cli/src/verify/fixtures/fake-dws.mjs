@@ -126,7 +126,7 @@ else {
     success({
       taskId: control.mode === "wrong-id" ? "other" : state.id,
       subject: state.title,
-      dueTime: control.mode === "wrong-due" ? 0 : state.due,
+      dueTime: control.mode === "wrong-due" ? 0 : control.mode === "unexpected-due" ? 1925000000000 : state.due,
       executorIds: ["PRIVATE_CANARY"],
     });
   } else process.exit(2);

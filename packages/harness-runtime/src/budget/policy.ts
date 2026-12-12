@@ -63,9 +63,7 @@ export interface BudgetState extends Omit<RunBudgetSnapshot, "axes"> {
 /** 只从落盘授权恢复，不能拿新部署的启动参数给旧 Run 增加额度。 */
 export function readBudgetState(spec: RunSpec, entries: TranscriptEntry[] = []): BudgetState {
   const state: BudgetState = {
-    policy: spec.budgetPolicy === undefined
-      ? { mode: "STANDARD", onExhausted: "STOP", defaultExtraTurns: 10, guardFailures: true }
-      : validateBudgetPolicy(spec.budgetPolicy),
+    policy: validateBudgetPolicy(spec.budgetPolicy),
     budgets: { ...spec.budgets },
     revision: 0,
     decisions: [],

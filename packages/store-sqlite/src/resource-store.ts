@@ -54,7 +54,7 @@ export class SqliteResourceStore implements ResourceStorePort {
     }
     /**
      * 【定】模型可见图像在**入库时**就验明正身（ADR-0013）：媒体类型在白名单里、
-     * 字节真的是那种图、尺寸读得出来。
+     * 签名与尺寸元数据符合声明。完整解码仍由图像消费端负责。
      *
      * 理由是去向：这份字节之后会被原样装进模型请求。一个声称是 PNG、实际是任意
      * 字节的 image Resource，会在编译上下文时变成一个端点拒收（或静默丢弃）的
@@ -66,7 +66,7 @@ export class SqliteResourceStore implements ResourceStorePort {
           `RESOURCE_IMAGE_MEDIA_TYPE: ${input.mediaType} 不是模型可见图像支持的类型（image/png、image/jpeg）`,
         );
       }
-      if (!imageDimensions(input.content as Uint8Array)) {
+      if (!imageDimensions(input.content as Uint8Array, input.mediaType)) {
         throw new Error("RESOURCE_IMAGE_UNREADABLE: 字节不是可识别的 PNG / JPEG");
       }
     }

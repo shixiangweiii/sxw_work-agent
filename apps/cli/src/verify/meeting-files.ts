@@ -38,8 +38,8 @@ export async function verifyMeetingFiles(): Promise<void> {
     const input: Record<string, string> = write ? { path: name, content } : { path: name };
     return {
       id: asId("a"), batchId: asId("b"), runId, batchIndex: 0, toolCallId: "f",
-      toolName: write ? "write_file" : "read_file", stage: "PREPARED",
-      rawInput: input, normalizedInput: input, createdAt: 0, preparedAt: 0, inputDigest: "",
+      toolName: write ? "write_file" : "read_file",
+      normalizedInput: input, inputDigest: "",
       resolvedEffect: {
         effectType: write ? "WRITE" : "READ", operation: "file", scope: { kind: "FILE", value: name },
         reversibility: "REVERSIBLE", riskFacts: [], digest: "",
@@ -124,7 +124,8 @@ export async function verifyMeetingFiles(): Promise<void> {
     );
 
     const spec = c.makeRunSpec("断点恢复");
-    await c.ports.runs.createRun({ runId, spec, status: "RUNNING", now: Date.now() });
+    const segment = await c.ports.runs.createRun({ runId, spec, status: "RUNNING", now: Date.now() });
+    await segment.release(Date.now());
     await c.ports.transcript.append({
       runId, kind: "MESSAGE", createdAt: Date.now(), message: {
         role: "assistant", origin: "MODEL", turn: 1, content: [

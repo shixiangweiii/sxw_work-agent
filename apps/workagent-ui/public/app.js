@@ -1,23 +1,14 @@
-/*
- * Layer 1（V05 §5）。原生 JS，没有构建步骤，没有依赖（阶段 4 决 2）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】两条硬约束，改这个文件前先读：
- *
- * 1. **一行 import 都不许有**（边界 grep 第 8 条）。界面只能拿到 HTTP 给它的
- *    东西 —— §5.5 保留的那条约束（UI 通过 RunEvent 流驱动、不直接读 Runtime
- *    内部状态）靠这条物理成立。
- *
- * 2. **不许用 innerHTML**（边界 grep 第 10 条）。这个界面上几乎所有文本都来自
- *    模型：工具入参、命令原文、总结、接管说明。审批面板是 EXECUTE 唯一的
- *    人工边界，而一条命令完全可以在自己的 description 里塞一段 HTML 把上面
- *    几行盖掉 —— 用户看到的是 `ls -la`，真正批准的是别的东西。
- *    CLI 那边同一件事的形态是剥 ANSI 与零宽字符（main.ts 的 forTerminal）。
- *    **一个可以被展示内容伪造的边界不再是边界。**
- * ══════════════════════════════════════════════════════════════════════
- */
+import { el, clear, truncate } from "./inspector-dom.js";
+import { renderTimeline } from "./timeline.js";
+import { createAuditLifecycle } from "./model-audit-view.js";
+import { AXIS_LABEL, coreBudgetPresentation, fmt, outcomePresentation, unfmt } from "./summary-presentation.js";
+import {
+  TRACE_FILTERS, buildTracePresentation, traceBoundarySummary, traceClip, traceDuration, traceEventMatches,
+  traceGroupMatches, traceJson, traceRefreshInPlaceAllowed, traceResponseCanCommit, traceScrollAfterRefresh,
+  traceStatsEquation, traceTurnMatches, traceUnknownLineMatches,
+} from "./trace-presentation.js";
 
-"use strict";
+// 原生 ES 模块直接由本地服务提供，运行数据只来自 HTTP 与 SSE，模型内容用文本节点展示。
 
 // ═══════════════════════════════════════════════════════════ 会话 Token
 
@@ -63,6 +54,8 @@ const S = {
   /** 模型审计正文只放内存；换 Run/workspace 时连同在途请求一起清掉。 */
   modelAuditUi: createModelAuditUi(""),
 };
+
+const { bindModelAuditView, loadModelInvocationAudit } = createAuditLifecycle(S, api, renderModelAuditPanel);
 
 function createModelAuditUi(runId) {
   return { runId, revision: 0, expanded: new Set(), entries: new Map() };
@@ -112,42 +105,6 @@ function disposeTraceInspector() {
 }
 
 // ═══════════════════════════════════════════════════════════════ DOM
-
-function el(tag, props, children) {
-  const n = document.createElement(tag);
-  if (props) {
-    for (const k of Object.keys(props)) {
-      const v = props[k];
-      if (v === undefined || v === null || v === false) continue;
-      if (k === "class") n.className = v;
-      else if (k === "text") n.textContent = String(v); // 【定】只走 textContent
-      /**
-       * 【定】样式走 **CSSOM**，不走 `style="..."` 属性。
-       *
-       * 我们自己的 CSP 是 `style-src 'self'`（不含 `unsafe-inline`），
-       * 而它同时管着**内联 style 属性**。实测：属性字符串老老实实进了 DOM
-       * （`getAttribute("style") === "width:95%"`），但 `el.style.length === 0`
-       * —— 声明被丢掉了。八条预算轴因此**全部渲染成满格**（`<i>` 是
-       * display:block，没有宽度约束就占满父元素），一个说假话的白盒。
-       *
-       * CSSOM 赋值不受 CSP 约束（实测 `el.style.width = "42%"` 后 length 变 1）。
-       * 边界 grep 第 11 条钉住这件事：`public/` 里不得再出现 style 属性写法。
-       */
-      else if (k === "css") Object.assign(n.style, v);
-      else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
-      else n.setAttribute(k, v === true ? "" : String(v));
-    }
-  }
-  for (const c of children || []) {
-    if (c === null || c === undefined || c === false) continue;
-    n.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
-  }
-  return n;
-}
-
-function clear(node) {
-  while (node.firstChild) node.removeChild(node.firstChild);
-}
 
 function toast(msg, bad) {
   const t = document.getElementById("toast");
@@ -243,7 +200,7 @@ function renderService() {
    */
   box.appendChild(
     item(
-      "审批",
+      "项目审批",
       s.approvalModeId === "AUTO"
         ? "AUTO（逐次人工确认仍生效）"
         : s.approvalModeId === "CONFIRM"
@@ -265,6 +222,18 @@ function renderService() {
    * 「此刻这台机器上没有闸门」，那不是一次性通知。
    */
   if (s.fullAccessWarning) box.appendChild(item("⚠️", s.fullAccessWarning, "warn"));
+  if (s.elevatedRunId) {
+    const scope = commandScope();
+    box.appendChild(item("本次临时自动批准一般操作，逐次人工确认仍生效", s.elevatedRunId, "warn"));
+    box.appendChild(el("button", { text: "撤销临时授权", onclick: async () => {
+      try {
+        await api("/api/runs/" + encodeURIComponent(s.elevatedRunId) + "/revoke-elevation", { method: "POST", body: scope });
+      } catch (error) {
+        toast(error.message, true);
+      }
+      await refresh();
+    } }));
+  }
   /**
    * ── notice 的两层：`text` 常驻，`detail` 折叠 ──────────────────────────
    *
@@ -590,114 +559,13 @@ function renderRunbar() {
    * 服务侧驱动这个 Run 时抛出的错误（多半来自 `resume()` 的闸门：端点不一致、
    * 终态 Run、缺恢复决策）。
    *
-   * 【定】它必须显示出来。那些错误发生在 HTTP 响应**之后**（Run 在后台跑），
+   * 除了 HTTP 请求本身的失败，后台执行段还可能在 HTTP 应答后抛错。
    * 所以点 resume 的那次 POST 是 200 —— 不显示的话，用户看到的是
    * 「点了没反应」，而错误只存在于服务端一个没人读的字段里。
    */
   if (d.serviceError) {
     bar.appendChild(el("div", { class: "err-banner", text: "服务侧错误：" + d.serviceError }));
   }
-}
-
-/**
- * 顶部摘要只解释已有事实，不重新结算 Outcome。
- *
- * 【定】原始枚举必须保留：中文是给人读的，枚举是白盒追溯 Runtime 判定的锚点。
- * `COMPLETED_WITH_LIMITS` 也不能笼统翻译成「预算受限」—— 它最常见的来源是
- * recoveryItems / 未完成验证，而真正的预算终止有独立的 `BUDGET_EXHAUSTED`。
- */
-function outcomePresentation(outcome) {
-  if (!outcome) return undefined;
-  const present = (value) => ({ ...value, code: outcome.kind });
-  const recovery = outcome.recoveryItems || [];
-  const incomplete = outcome.incompleteItems || [];
-  const firstRecovery = recovery[0];
-  const firstIncomplete = incomplete[0];
-
-  switch (outcome.kind) {
-    case "SUCCESS":
-      return present({
-        title: "任务已完成",
-        tone: "ok",
-        detail: "Runtime 已按现有交付与验证事实完成结算。",
-      });
-    case "COMPLETED_WITH_LIMITS":
-      if (firstRecovery) {
-        return present({
-          title: "任务已完成，但有待确认项",
-          tone: "warn",
-          detail:
-            "有 " + recovery.length + " 个操作的副作用状态待确认：" +
-            firstRecovery.what + "（" + firstRecovery.sideEffectState + "）" +
-            (recovery.length > 1 ? "，另有 " + (recovery.length - 1) + " 项" : ""),
-          note: "此结果不表示达到轮次或模型调用上限。",
-        });
-      }
-      return present({
-        title: "任务已完成，但仍有未达成项",
-        tone: "warn",
-        detail: firstIncomplete
-          ? "仍有 " + incomplete.length + " 项未完全达成或验证：" +
-            firstIncomplete.what + "（" + firstIncomplete.why + "）"
-          : "Runtime 完成了任务，但没有将本次结算判定为完全成功。",
-        note: "此结果不表示达到轮次或模型调用上限。",
-      });
-    case "USER_REJECTED":
-      return present({
-        title: "部分操作被用户拒绝",
-        tone: "warn",
-        detail: firstIncomplete ? firstIncomplete.what + "（" + firstIncomplete.why + "）" : "任务未完全执行。",
-      });
-    case "BUDGET_EXHAUSTED":
-      return present({
-        title: "执行因预算或资源保护停止",
-        tone: "warn",
-        detail: "请结合下方冻结预算和时间线中的终止事件确认具体原因。",
-      });
-    case "CONTEXT_EXHAUSTED":
-      return present({ title: "模型上下文容量已用尽", tone: "warn", detail: "任务未能继续执行。" });
-    case "QUOTA_EXHAUSTED":
-      return present({ title: "模型调用配额已用尽", tone: "warn", detail: "任务未能继续执行。" });
-    case "CANCELLED":
-      return present({ title: "任务已取消", tone: "neutral", detail: "本 Run 已停止，不会继续执行。" });
-    case "FAILED":
-      return present({
-        title: "任务执行失败",
-        tone: "bad",
-        detail: firstIncomplete ? firstIncomplete.what + "（" + firstIncomplete.why + "）" : "请查看时间线与 Trace 定位原因。",
-      });
-    default:
-      return present({ title: "任务已结算", tone: "neutral", detail: "请结合原始 Outcome 枚举查看结果。" });
-  }
-}
-
-/**
- * 核心预算卡的纯展示模型。
- *
- * 【定】只读 detail.budgetAxes，不从 turn 表、timeline 或模型消息重新求和。
- * `budgetAxes` 的 used 来自 inspect，limit 来自这个 Run 冻结的 RunSpec；重新算一份
- * 会把白盒界面变成第二个预算事实源。
- */
-function coreBudgetPresentation(budgetAxes, softLimitRatio = 0.8) {
-  const core = ["turns", "modelCalls", "toolCalls", "activeWallClockMs"];
-  const byAxis = new Map((budgetAxes || []).map((a) => [a.axis, a]));
-  return core.map((axis) => {
-    const a = byAxis.get(axis);
-    if (!a) return { axis, label: AXIS_LABEL[axis] || axis, missing: true };
-    const limited = a.limit !== undefined;
-    const ratio = limited && a.limit > 0 ? a.used / a.limit : undefined;
-    return {
-      axis,
-      label: AXIS_LABEL[axis] || axis,
-      used: a.used,
-      limit: a.limit,
-      unit: a.unit,
-      value: fmt(a.used, a.unit) + " / " + (limited ? fmt(a.limit, a.unit) : "未设上限"),
-      percent: ratio === undefined ? "未设上限" : Math.round(ratio * 100) + "%",
-      ratio: ratio === undefined ? 0 : Math.min(1, ratio),
-      tone: ratio === undefined ? "unset" : ratio >= 1 ? "hard" : ratio >= softLimitRatio ? "soft" : "normal",
-    };
-  });
 }
 
 function renderRunSummary(d) {
@@ -789,226 +657,12 @@ function renderView() {
   clear(view);
   const d = S.detail;
   if (!d) return;
-  if (S.tab === "timeline") renderTimeline(view, d);
+  if (S.tab === "timeline") renderTimeline(view, d, S);
   else if (S.tab === "turns") renderTurns(view, d);
   else if (S.tab === "budget") renderBudget(view, d);
   else if (S.tab === "artifacts") renderArtifacts(view, d);
   else if (S.tab === "trace") renderTrace(view, d);
   else if (S.tab === "recovery") renderRecovery(view, d);
-}
-
-// ── 时间线
-
-function renderTimeline(view, d) {
-  if (S.stream) {
-    view.appendChild(el("div", { class: "entry ASSISTANT_MESSAGE" }, [
-      el("div", { class: "head" }, [el("span", { class: "tag", text: "正在输出" })]),
-      el("div", { class: "body stream", text: S.stream }),
-    ]));
-  }
-  for (const e of d.timeline) {
-    view.appendChild(renderEntry(e));
-  }
-  if (d.timeline.length === 0) {
-    view.appendChild(el("p", { class: "muted", text: "（还没有可投影的内容）" }));
-  }
-}
-
-function renderEntry(e) {
-  const head = el("div", { class: "head" }, [
-    // 【定】序号必须露出来。它是两条轨道的共同游标（D-2），
-    // 也是任何一条界面内容「从哪来的」的唯一凭据。
-    el("span", { class: "seq", text: "#" + e.source.sequence }),
-    el("span", { class: "tag", text: e.source.track === "TRANSCRIPT" ? "transcript" : "event" }),
-    e.turn !== undefined ? el("span", { class: "tag", text: "T" + e.turn }) : null,
-  ]);
-  const box = el("div", { class: "entry " + e.kind + (e.severity ? " " + e.severity : "") }, [head]);
-
-  if (e.kind === "USER_MESSAGE") {
-    head.appendChild(
-      el("span", {
-        class: "tag",
-        text: e.origin === "TASK" ? "任务" : e.origin === "INTERJECTION" ? "插话" : "系统提示",
-      }),
-    );
-    box.appendChild(el("div", { class: "body", text: e.text }));
-  } else if (e.kind === "ASSISTANT_MESSAGE") {
-    head.appendChild(el("span", { class: "tag", text: "模型" }));
-    if (e.reasoningChars > 0) {
-      // D-3：推理块被回传、被计费，却不出现在 count_tokens 里。
-      // 不显示原文（那是草稿），但长度必须可见 —— 否则那笔账继续隐形。
-      head.appendChild(el("span", { class: "chip", text: "推理 " + e.reasoningChars + " 字" }));
-    }
-    box.appendChild(el("div", { class: "body", text: e.text }));
-  } else if (e.kind === "TOOL_ACTIVITY") {
-    renderToolActivity(box, head, e);
-  } else if (e.kind === "APPROVAL") {
-    head.appendChild(el("span", { class: "tag", text: "审批" }));
-    head.appendChild(el("span", { class: "mono muted", text: e.actionId }));
-    head.appendChild(
-      e.approved === undefined
-        ? el("span", { class: "chip warn", text: "等待中" })
-        : el("span", { class: "chip " + (e.approved ? "ok" : "bad"), text: e.approved ? "已批准" : "已拒绝" }),
-    );
-    /**
-     * 【定】**谁**做的这个决定（ADR-0012）。
-     *
-     * 少了它，一条 AUTO 档跑完的 Run 与一条被你逐步审视过的 Run 在这条
-     * 时间线上完全一样 —— 而白盒界面的全部意义就是不让这种事发生。
-     *
-     * 【定】`UNDECLARED` 要如实显示成「未声明」，不许美化成「已批准」。
-     * 那是 decider 没说，不是有人说过。
-     */
-    if (e.decidedBy !== undefined) {
-      head.appendChild(
-        el("span", {
-          class: "chip " + (e.decidedBy === "HUMAN" ? "ok" : "warn"),
-          text:
-            e.decidedBy === "HUMAN"
-              ? "你本人"
-              : e.decidedBy === "AUTO"
-                ? "自动（AUTO 档 / 不再问）"
-                : e.decidedBy === "AUTO_GRANT"
-                  ? "自动（默认档位放行）"
-                  : "来源未声明",
-        }),
-      );
-    }
-    box.appendChild(el("div", { class: "body", text: e.effect + "｜" + e.reason }));
-    if (e.decisionReason) box.appendChild(el("div", { class: "kv", text: e.decisionReason }));
-  } else if (e.kind === "INTERACTION") {
-    head.appendChild(el("span", { class: "tag", text: "人工接管" }));
-    head.appendChild(el("span", { class: "toolname", text: e.toolName }));
-    head.appendChild(el("span", { class: "mono muted", text: e.actionId }));
-    if (e.answered !== undefined) {
-      // 【定】措辞跟着 §20.3 走：`answered` 说的是「人应答了没有」，
-      // **不是**「任务成功了没有」。写成「已完成」会把这条纪律教反。
-      head.appendChild(
-        el("span", {
-          class: "chip " + (e.answered ? "ok" : "bad"),
-          text: e.answered ? "人已应答（系统仍会重新核实）" : "没有人应答",
-        }),
-      );
-    }
-    box.appendChild(el("div", { class: "body", text: e.detail }));
-  } else if (e.kind === "ARTIFACT") {
-    head.appendChild(el("span", { class: "tag", text: "产物" }));
-    head.appendChild(el("span", { class: "toolname", text: e.logicalId + " v" + e.version }));
-    head.appendChild(el("span", { class: "chip", text: e.role }));
-    head.appendChild(el("span", { class: "chip", text: e.artifactKind }));
-    if (e.verified) {
-      head.appendChild(
-        el("span", {
-          class: "chip " + (e.verified.ok ? "ok" : "bad"),
-          // 【定】`checksRun` 为空 ≠ 通过。这里必须说出来，
-          // 否则「我们验过了」会被一个空集合背书。
-          text: e.verified.checksRun.length === 0
-            ? "没有适用的检查器"
-            : (e.verified.ok ? "通过" : "未通过") + "：" + e.verified.checksRun.join(", "),
-        }),
-      );
-      box.appendChild(el("div", { class: "kv", text: e.verified.detail }));
-    } else {
-      head.appendChild(el("span", { class: "chip", text: "还没验过" }));
-    }
-    if (e.sourceResourceRef) {
-      box.appendChild(el("div", { class: "kv mono", text: "source " + e.sourceResourceRef }));
-    }
-  } else if (e.kind === "SYSTEM_NOTICE") {
-    head.appendChild(el("span", { class: "tag", text: e.eventType }));
-    box.appendChild(el("div", { class: "body", text: e.text }));
-  }
-  return box;
-}
-
-function renderToolActivity(box, head, e) {
-  head.appendChild(el("span", { class: "toolname", text: e.toolName }));
-  head.appendChild(el("span", { class: "mono muted", text: e.toolCallId }));
-  if (e.effect) head.appendChild(el("span", { class: "chip", text: e.effect }));
-  if (e.status) {
-    head.appendChild(
-      el("span", { class: "chip " + (e.status === "SUCCEEDED" ? "ok" : "bad"), text: e.status }),
-    );
-  }
-  if (e.sideEffectState) head.appendChild(el("span", { class: "chip", text: "副作用 " + e.sideEffectState }));
-  if (e.durationMs !== undefined) head.appendChild(el("span", { class: "chip", text: e.durationMs + "ms" }));
-  if (e.approval) {
-    head.appendChild(
-      el("span", {
-        class: "chip " + (e.approval.approved ? "ok" : e.approval.approved === false ? "bad" : "warn"),
-        text: e.approval.approved === undefined ? "等审批" : e.approval.approved ? "已批准" : "被拒绝",
-      }),
-    );
-  }
-  if (e.externalized) {
-    // 【定】外置必须显式说出来。transcript 上它长得像「工具只返回了这么点」，
-    // 而实际有几百 KB 躺在 blob 里 —— 两者在界面上不能长一样。
-    head.appendChild(
-      el("span", {
-        class: "chip warn",
-        text: "已外置 " + e.externalized.ref + "（" + e.externalized.sizeBytes + " 字节 ≈ " +
-          e.externalized.approxTokens + " token）",
-      }),
-    );
-  }
-  if (e.resumeBranch) {
-    head.appendChild(
-      el("span", {
-        class: "chip warn",
-        text: "恢复分支 " + e.resumeBranch.branch +
-          (e.resumeBranch.hasPreFingerprint ? "（有执行前指纹）" : "（无执行前指纹）"),
-      }),
-    );
-  }
-  /**
-   * 护栏 3：这次调用带了哪些风险事实、把数据发去了哪里。
-   *
-   * 【定】它必须显示。`policy.ts` 把「让外发在 Trace 上可审计」列为
-   * 「越界读放行」的三条护栏之一，而在此之前 riskFacts / dataMovement
-   * 从来没有离开过 Resolver 的返回值 —— 一条撑着已生效决定的依据，
-   * 在盘上和界面上都查不到。
-   */
-  if (e.riskFacts && e.riskFacts.length) {
-    box.appendChild(el("div", { class: "kv", text: "风险事实：" + e.riskFacts.join("、") }));
-  }
-  if (e.dataMovement) {
-    box.appendChild(
-      el("div", { class: "kv warn", text:
-        "数据外发 → " + e.dataMovement.destination + "（" + e.dataMovement.scope + "）" }),
-    );
-  }
-  if (e.rejected) {
-    box.appendChild(el("div", { class: "body", text: "被拒绝（" + e.rejected.stage + "）：" + e.rejected.reason }));
-  }
-  if (e.verification) {
-    box.appendChild(
-      el("div", { class: "kv" }, [
-        el("b", {
-          text: "验证 " + e.verification.status + (e.verification.required ? "（必需）" : "（可选）"),
-        }),
-        " " + e.verification.detail,
-      ]),
-    );
-  }
-  for (const p of e.progress) box.appendChild(el("div", { class: "kv", text: "进展：" + p }));
-
-  const open = S.expanded.has(e.id);
-  const details = el("details", open ? { open: true } : {}, [
-    el("summary", { text: "入参与结果" }),
-  ]);
-  details.addEventListener("toggle", () => {
-    if (details.open) S.expanded.add(e.id);
-    else S.expanded.delete(e.id);
-  });
-  details.appendChild(
-    el("pre", { text: e.input === undefined ? "（事件流里没有入参 —— 这条 Run 缺 transcript？）" : JSON.stringify(e.input, null, 2) }),
-  );
-  if (e.result !== undefined) {
-    details.appendChild(
-      el("pre", { class: e.resultIsError ? "bad" : "", text: truncate(e.result, 8000) }),
-    );
-  }
-  box.appendChild(details);
 }
 
 // ── 逐轮解剖
@@ -1151,66 +805,6 @@ function renderModelCallRow(turn, call) {
   if (open && entry.status === "idle") void loadModelInvocationAudit(entry, false);
   cell.appendChild(details);
   return el("tr", { class: "model-call-row", "data-turn": turn.turn }, [el("td", {}), cell]);
-}
-
-function bindModelAuditView(entry, call, panel) {
-  entry.view = { call, panel };
-  // 构造行时 panel 还没有接进 document，初次内容必须在这里直接画。
-  renderModelAuditPanel(panel, call, entry);
-}
-
-function renderCurrentModelAuditEntry(entry) {
-  const view = entry.view;
-  if (!view || !view.panel.isConnected) return false;
-  renderModelAuditPanel(view.panel, view.call, entry);
-  return true;
-}
-
-function modelAuditResponseCanCommit(owner, entry, requestRevision) {
-  return S.modelAuditUi === owner &&
-    S.runId === entry.runId &&
-    owner.entries.get(entry.key) === entry &&
-    entry.revision === requestRevision;
-}
-
-async function loadModelInvocationAudit(entry, force) {
-  if (!force && entry.status === "loaded") {
-    renderCurrentModelAuditEntry(entry);
-    return;
-  }
-  if (entry.controller) entry.controller.abort();
-  const controller = new AbortController();
-  const owner = S.modelAuditUi;
-  const requestRevision = entry.revision + 1;
-  entry.revision = requestRevision;
-  entry.controller = controller;
-  entry.status = "loading";
-  entry.error = "";
-  renderCurrentModelAuditEntry(entry);
-  let committed = false;
-  try {
-    const data = await api(
-      "/api/runs/" + encodeURIComponent(entry.runId) +
-        "/model-invocations/" + encodeURIComponent(entry.invocationId),
-      { cache: "no-store", signal: controller.signal },
-    );
-    if (!modelAuditResponseCanCommit(owner, entry, requestRevision)) return;
-    entry.status = "loaded";
-    entry.data = data;
-    committed = true;
-  } catch (error) {
-    if (controller.signal.aborted) return;
-    if (!modelAuditResponseCanCommit(owner, entry, requestRevision)) return;
-    entry.status = "error";
-    entry.error = error instanceof Error ? error.message : String(error);
-    committed = true;
-  } finally {
-    if (entry.revision === requestRevision && entry.controller === controller) {
-      entry.controller = null;
-    }
-  }
-  // Run 刷新可能已经替换 DOM；只画 entry 当前登记的挂载点，不碰请求开始时的旧节点。
-  if (committed) renderCurrentModelAuditEntry(entry);
 }
 
 function renderModelAuditPanel(panel, call, entry) {
@@ -1426,17 +1020,6 @@ function renderProviderAudit(data) {
 
 // ── 预算
 
-const AXIS_LABEL = {
-  turns: "轮次",
-  activeWallClockMs: "活跃墙钟",
-  totalWallClockMs: "总墙钟（含停机）",
-  modelCalls: "模型调用",
-  toolCalls: "工具调用",
-  billedInputTokens: "输入 token（含缓存）",
-  outputTokens: "输出 token",
-  consecutiveFailures: "连续失败",
-};
-
 function renderBudget(view, d) {
   const { policy, checkpoint, decisions, revision } = d.budget;
   if (d.status === "BUDGET_REQUIRED" && checkpoint) {
@@ -1566,34 +1149,6 @@ function renderBudget(view, d) {
   );
 }
 
-function fmt(n, unit) {
-  if (unit === "ms") return n / 1000 + "s";
-  return String(n);
-}
-
-/**
- * `fmt` 的逆 —— 把用户在「新任务」栏里填的数换回 `RunBudgets` 的原始单位。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】它必须紧挨着 `fmt`，两个函数一起改。
- *
- * 「预算」那一页用 `fmt` 把 ms 渲染成秒（600000 → "600s"）。表单如果收原始 ms，
- * 同一条轴在两块屏幕上就差 1000 倍 —— 而**两边都不会报错**：用户照着页面上的
- * "600s" 在表单里填 600，得到一个 600 毫秒的墙钟预算，然后看着 Run 立刻撞墙，
- * 完全不知道发生了什么。
- *
- * 这是本仓反复记的那类失败：一个没有任何征兆的单位错配。
- * `verify:ui` 有一条判据把「填 600 → spec.budgets 里是 600000」钉住。
- * ══════════════════════════════════════════════════════════════════════
- */
-function unfmt(n, unit) {
-  const converted = unit === "ms" ? Math.round(n * 1000) : n;
-  if (!Number.isSafeInteger(converted) || converted <= 0 || (unit === "ms" && converted / 1000 !== n)) {
-    throw new Error("预算必须为正整数，时间请精确到毫秒。");
-  }
-  return converted;
-}
-
 // ── 产物
 
 function renderArtifacts(view, d) {
@@ -1682,579 +1237,6 @@ function renderArtifacts(view, d) {
 }
 
 // ── Trace
-
-/**
- * Trace 页的展示词典。
- *
- * 【定】这里只定义「怎么读」，不定义「发生了什么」。事件枚举、payload 与顺序
- * 原样来自 JSONL；遇到未来新增的事件时回退到中性卡片并保留原文，绝不丢行。
- */
-const TRACE_EVENT_META = {
-  RunStarted: { label: "Run 开始", category: "lifecycle", tone: "neutral", important: true },
-  TurnStarted: { label: "轮次开始", category: "lifecycle", tone: "neutral" },
-  LoopContinued: { label: "进入下一轮", category: "lifecycle", tone: "flow", important: true },
-  LoopTerminated: { label: "循环终止", category: "lifecycle", tone: "flow", important: true },
-  ResumeStarted: { label: "恢复执行", category: "lifecycle", tone: "flow", important: true },
-  ContextFrameCompiled: { label: "上下文帧已编译", category: "model", tone: "model" },
-  ContextCompacted: { label: "上下文已压缩", category: "model", tone: "warn", important: true },
-  ModelStreamDelta: { label: "模型流式增量", category: "model", tone: "muted" },
-  ModelInvocationCompleted: { label: "模型调用完成", category: "model", tone: "model" },
-  ActionBatchPlanned: { label: "操作批次已规划", category: "tool", tone: "tool" },
-  ActionProposed: { label: "操作已提议", category: "tool", tone: "tool" },
-  ActionRejected: { label: "操作被拒绝", category: "tool", tone: "bad", important: true },
-  ApprovalRequested: { label: "请求审批", category: "human", tone: "warn" },
-  ApprovalDecided: { label: "审批已决定", category: "human", tone: "warn" },
-  AttemptStarted: { label: "工具执行开始", category: "tool", tone: "tool" },
-  ToolProgress: { label: "工具执行进度", category: "tool", tone: "tool" },
-  AttemptCompleted: { label: "工具执行完成", category: "tool", tone: "ok" },
-  InteractionRequested: { label: "请求人工接管", category: "human", tone: "warn", important: true },
-  InteractionCompleted: { label: "人工接管结束", category: "human", tone: "warn", important: true },
-  InterjectionAccepted: { label: "插话已接收", category: "human", tone: "warn", important: true },
-  ToolResultExternalized: { label: "工具结果已外置", category: "tool", tone: "tool", important: true },
-  ToolResourceRefsExternalized: { label: "ResourceRefs 已索引", category: "tool", tone: "tool", important: true },
-  ResourceStored: { label: "Resource 已保存", category: "tool", tone: "tool", important: true },
-  ResourcePersistenceFailed: { label: "Resource 保存失败", category: "diagnostic", tone: "bad", important: true },
-  VerificationCompleted: { label: "操作验证完成", category: "verify", tone: "ok" },
-  ArtifactRegistered: { label: "产物已登记", category: "verify", tone: "ok", important: true },
-  ArtifactVerified: { label: "产物验证完成", category: "verify", tone: "ok", important: true },
-  ActionBatchSettled: { label: "操作批次已结算", category: "tool", tone: "tool" },
-  BudgetSoftLimitReached: { label: "预算接近上限", category: "diagnostic", tone: "warn", important: true },
-  BudgetHardLimitReached: { label: "预算达到上限", category: "diagnostic", tone: "warn", important: true },
-  BudgetCheckpointSaved: { label: "已保存预算检查点", category: "diagnostic", tone: "flow", important: true },
-  BudgetExtensionRequested: { label: "等待追加预算", category: "diagnostic", tone: "warn", important: true },
-  BudgetExtensionGranted: { label: "已追加预算", category: "diagnostic", tone: "ok", important: true },
-  BudgetExtensionDeclined: { label: "用户结束本次执行", category: "diagnostic", tone: "flow", important: true },
-  BudgetModeChanged: { label: "已转为长任务", category: "diagnostic", tone: "warn", important: true },
-  BudgetExecutionResumed: { label: "已从预算检查点继续", category: "diagnostic", tone: "flow", important: true },
-  RecoveryRequired: { label: "需要恢复确认", category: "diagnostic", tone: "warn", important: true },
-  RecoveryResolved: { label: "恢复项已决定", category: "diagnostic", tone: "flow", important: true },
-  ProgressWarning: { label: "已提示模型换策略", category: "diagnostic", tone: "warn", important: true },
-  NoProgressDetected: { label: "检测到无进展", category: "diagnostic", tone: "warn", important: true },
-  RuntimeErrorOccurred: { label: "Runtime 错误", category: "diagnostic", tone: "bad", important: true },
-  ModelInvocationAuditFailed: { label: "模型调用审计失败", category: "diagnostic", tone: "bad", important: true },
-  EndpointBehaviorDrift: { label: "端点行为漂移", category: "diagnostic", tone: "bad", important: true },
-  InteractionResumed: { label: "人工接管已恢复", category: "diagnostic", tone: "flow", important: true },
-  ResumeUnpairedToolUse: { label: "恢复时发现未配对工具调用", category: "diagnostic", tone: "warn", important: true },
-  ResumeExternalToolsUnverifiable: { label: "外部工具状态无法核对", category: "diagnostic", tone: "warn", important: true },
-};
-
-const TRACE_FILTERS = [
-  ["all", "全部"],
-  ["important", "重点"],
-  ["abnormal", "异常"],
-  ["model", "模型"],
-  ["tool", "工具"],
-  ["human", "审批/交互"],
-  ["verify", "验证/产物"],
-  ["diagnostic", "预算/恢复"],
-];
-
-function traceJson(value, pretty) {
-  try {
-    return JSON.stringify(value, null, pretty ? 2 : 0);
-  } catch {
-    return String(value);
-  }
-}
-
-function traceClip(value, max) {
-  const text = value === undefined || value === null ? "" : String(value);
-  return text.length > max ? text.slice(0, max) + "…" : text;
-}
-
-function traceDuration(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "—";
-  if (ms < 1000) return Math.round(ms) + "ms";
-  if (ms < 60_000) return (ms / 1000).toFixed(ms < 10_000 ? 1 : 0) + "s";
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return minutes + "m " + seconds + "s";
-}
-
-function traceEventPresentation(line) {
-  const type = line && typeof line.type === "string" ? line.type : "UnknownEvent";
-  const payload = line && line.payload && typeof line.payload === "object" ? line.payload : {};
-  const base = TRACE_EVENT_META[type] || {
-    label: "未识别事件",
-    category: "other",
-    tone: "neutral",
-  };
-  let tone = base.tone;
-  let abnormal = false;
-  let important = base.important === true;
-  let diagnostic = base.category === "diagnostic";
-  let summary = "查看原始 payload";
-
-  switch (type) {
-    case "RunStarted":
-      summary = [payload.endpointId, payload.modelId, payload.executionPrivilege].filter(Boolean).join(" · ");
-      break;
-    case "TurnStarted":
-      summary = "第 " + (payload.turn ?? "?") + " 轮开始";
-      break;
-    case "LoopContinued":
-      summary = "迁移：" + (payload.transition && payload.transition.reason || "UNKNOWN");
-      break;
-    case "LoopTerminated": {
-      const reason = payload.terminal && payload.terminal.reason || "UNKNOWN";
-      const outcome = payload.outcome && payload.outcome.kind;
-      summary = "终止：" + reason + (outcome ? " · " + outcome : "");
-      if (reason !== "COMPLETED" || (outcome && outcome !== "SUCCESS")) {
-        tone = reason === "MODEL_ERROR" ? "bad" : "warn";
-        abnormal = true;
-        diagnostic = true;
-      } else tone = "ok";
-      break;
-    }
-    case "ResumeStarted":
-      summary = "从 #" + (payload.fromSequence ?? "?") + " 恢复 · 重建 " +
-        (payload.rebuiltMessages ?? "?") + " 条消息";
-      break;
-    case "ContextFrameCompiled":
-      summary = (payload.items ?? "?") + " 项 · " + (payload.totalTokens ?? "?") + " token" +
-        (payload.compacted ? " · 已压缩" : "") +
-        (payload.trust && payload.trust.hasExternalUntrusted
-          ? " · 外部不可信项 " + payload.trust.untrustedItems
-          : "");
-      break;
-    case "ContextCompacted":
-      summary = "释放 " + (payload.freedTokens ?? "?") + " token · 移出 " +
-        (payload.removedMessageCount ?? "?") + " 条消息 / " +
-        (payload.removedToolResultCount ?? "?") + " 条工具结果" +
-        (payload.recoveryIndexRef ? " · 索引 " + payload.recoveryIndexRef : "");
-      break;
-    case "ModelStreamDelta":
-      summary = "流式片段 · " + String(payload.text || "").length + " 字符";
-      break;
-    case "ModelInvocationCompleted": {
-      const usage = payload.usage && typeof payload.usage === "object" ? payload.usage : {};
-      summary = (payload.stopReason || "UNKNOWN") + " · tool call " + (payload.toolCallCount ?? "?") +
-        " · billed " + (usage.billedInputTokens ?? "?") + " / out " + (usage.outputTokens ?? "?") +
-        " · " + traceDuration(Number(payload.durationMs));
-      break;
-    }
-    case "ActionBatchPlanned":
-      summary = (payload.callCount ?? "?") + " 个调用 · " + (payload.mode || "UNKNOWN") +
-        " · " + (payload.batchId || "无 batchId");
-      break;
-    case "ActionBatchSettled":
-      summary = (payload.resultCount ?? "?") + " / " + (payload.callCount ?? "?") + " 个结果 · " +
-        (payload.batchId || "无 batchId");
-      break;
-    case "ActionProposed":
-      summary = (payload.toolName || "未知工具") + " · " + traceClip(payload.effect || "未声明 effect", 180) +
-        (Array.isArray(payload.riskFacts) && payload.riskFacts.length ? " · 风险事实 " + payload.riskFacts.length : "");
-      break;
-    case "ActionRejected":
-      summary = (payload.stage || "UNKNOWN") + " · " + traceClip(payload.reason || "未给出原因", 180);
-      abnormal = true;
-      diagnostic = true;
-      break;
-    case "ApprovalRequested":
-      summary = traceClip(payload.effect || "未声明 effect", 150) + " · " + (payload.reason || "未给出原因");
-      break;
-    case "ApprovalDecided":
-      summary = (payload.approved ? "已批准" : "已拒绝") + " · " + (payload.decidedBy || "UNDECLARED") +
-        (payload.reason ? " · " + payload.reason : "");
-      if (!payload.approved) {
-        abnormal = true;
-        important = true;
-      }
-      break;
-    case "AttemptStarted":
-      summary = payload.toolName || "未知工具";
-      break;
-    case "ToolProgress":
-      summary = traceClip(payload.note || "（没有进度说明）", 200);
-      break;
-    case "AttemptCompleted":
-      summary = (payload.status || "UNKNOWN") + " · " + (payload.sideEffectState || "UNKNOWN") +
-        " · " + traceDuration(Number(payload.durationMs));
-      if (payload.status !== "SUCCEEDED") {
-        tone = "bad";
-        abnormal = true;
-        important = true;
-        diagnostic = true;
-      }
-      if (String(payload.sideEffectState || "").startsWith("UNKNOWN")) diagnostic = true;
-      break;
-    case "InteractionRequested":
-      summary = (payload.toolName || "未知工具") + " · " + traceClip(payload.detail || "", 180);
-      break;
-    case "InteractionCompleted":
-      summary = (payload.toolName || "未知工具") + " · " + (payload.answered ? "已应答" : "未应答");
-      if (!payload.answered) abnormal = true;
-      break;
-    case "InterjectionAccepted":
-      summary = traceClip(payload.content || "", 180);
-      break;
-    case "ToolResultExternalized":
-      summary = (payload.toolName || "未知工具") + " · " + (payload.sizeBytes ?? "?") + " 字节 ≈ " +
-        (payload.approxTokens ?? "?") + " token · " + (payload.ref || "无引用");
-      break;
-    case "ToolResourceRefsExternalized":
-      summary = (payload.toolName || "未知工具") + " · " +
-        (payload.resourceCount ?? "?") + " refs · 外置前 ≈" +
-        (payload.approxTokensBefore ?? "?") + " token · " +
-        (payload.indexRef || "无索引引用");
-      break;
-    case "ResourceStored":
-      summary = (payload.ref || "无引用") + " · " + (payload.kind || "UNKNOWN") + " · " +
-        (payload.mediaType || "unknown") + " · " + (payload.sizeBytes ?? "?") + " 字节 · " +
-        (payload.redactionDisposition || "UNKNOWN");
-      break;
-    case "ResourcePersistenceFailed":
-      summary = (payload.toolName || "未知工具") + " / " + (payload.label || "未命名") + " · " +
-        traceClip(payload.reason || "未给出原因", 180);
-      abnormal = true;
-      diagnostic = true;
-      break;
-    case "VerificationCompleted":
-      summary = (payload.required ? "必需验证" : "可选验证") + " · " + (payload.status || "UNKNOWN") +
-        " · " + traceClip(payload.detail || "", 180);
-      tone = payload.status === "PASSED" ? "ok" : "warn";
-      if (payload.required && payload.status !== "PASSED") {
-        abnormal = true;
-        important = true;
-        diagnostic = true;
-      }
-      break;
-    case "ArtifactRegistered":
-      summary = (payload.logicalId || payload.artifactId || "未知产物") + " · v" + (payload.version ?? "?") +
-        " · " + (payload.role || "UNKNOWN") + " · " + (payload.kind || "UNKNOWN") +
-        (payload.sourceResourceRef ? " · 来源 " + payload.sourceResourceRef : "");
-      break;
-    case "ArtifactVerified":
-      summary = (payload.ok ? "通过" : "未通过") + " · " + (payload.role || "UNKNOWN") + " · " +
-        traceClip(payload.detail || "", 180);
-      if (!payload.ok) {
-        tone = "bad";
-        abnormal = true;
-        diagnostic = true;
-      }
-      break;
-    case "BudgetSoftLimitReached":
-      summary = (payload.axis || "未知预算轴") + " · " + (payload.used ?? "?") + " / " +
-        (payload.limit ?? "?") + " · " + Math.round(Number(payload.ratio || 0) * 100) + "%";
-      abnormal = true;
-      break;
-    case "BudgetHardLimitReached":
-      summary = (payload.axis || "未知预算轴") + " · " + (payload.used ?? "?") + " / " + (payload.limit ?? "?");
-      abnormal = true;
-      break;
-    case "BudgetCheckpointSaved":
-    case "BudgetExtensionRequested":
-      summary = (payload.checkpointId || "") + " · 触顶项 " + (Array.isArray(payload.blocked) ? payload.blocked.join("、") : "未知");
-      break;
-    case "BudgetExtensionGranted":
-    case "BudgetExtensionDeclined":
-    case "BudgetModeChanged":
-    case "BudgetExecutionResumed":
-      summary = (payload.checkpointId || "") + " · 修订 " + (payload.revision ?? "?") +
-        (payload.decision ? " · " + payload.decision : "") +
-        (payload.increments ? " · " + traceJson(payload.increments) : "");
-      break;
-    case "RecoveryRequired":
-      summary = "待确认项 " + (payload.items ?? "?") + " 个";
-      abnormal = true;
-      break;
-    case "RecoveryResolved":
-      summary = (payload.decision || "UNKNOWN") + " · " + (payload.items ?? "?") + " 项" +
-        (payload.note ? " · " + payload.note : "");
-      break;
-    case "ProgressWarning":
-    case "NoProgressDetected":
-      summary = (payload.cycleLength ?? 1) + " 批一轮 · 重复 " + (payload.repeats ?? "?") + " 次 · 末批 " + (payload.toolName || "未知工具");
-      abnormal = true;
-      break;
-    case "RuntimeErrorOccurred": {
-      const error = payload.error && typeof payload.error === "object" ? payload.error : {};
-      summary = traceClip(error.message || error.code || traceJson(error, false), 220);
-      abnormal = true;
-      break;
-    }
-    case "ModelInvocationAuditFailed":
-      summary = (payload.stage || "UNKNOWN") + " · " +
-        traceClip(payload.message || "未给出原因", 220) + " · " +
-        (payload.invocationId || "无 invocationId");
-      abnormal = true;
-      important = true;
-      diagnostic = true;
-      break;
-    case "EndpointBehaviorDrift":
-      summary = (payload.field || "未知字段") + " · 声明 " + (payload.declared || "?") +
-        " → 实际 " + (payload.observed || "?") + " · " + (payload.disposition || "UNKNOWN");
-      abnormal = true;
-      break;
-    case "InteractionResumed":
-      summary = "待接续工具 " + (Array.isArray(payload.pendingToolUses) ? payload.pendingToolUses.length : "?") + " 个";
-      break;
-    case "ResumeUnpairedToolUse":
-      summary = (payload.toolName || "未知工具") + " · " + (payload.branch || "UNKNOWN") +
-        " · pre-fingerprint " + Boolean(payload.hasPreFingerprint);
-      abnormal = true;
-      break;
-    case "ResumeExternalToolsUnverifiable":
-      summary = "外部工具 " + (Array.isArray(payload.toolNames) ? payload.toolNames.length : "?") +
-        " 个 · 漂移 " + (Array.isArray(payload.drifted) ? payload.drifted.length : "?") + " 个";
-      abnormal = true;
-      break;
-  }
-
-  const sequence = Number(line && line.sequence);
-  const searchText = [
-    type,
-    base.label,
-    Number.isFinite(sequence) ? "#" + sequence : "",
-    summary,
-    traceJson(payload, false),
-  ].join(" ").toLowerCase();
-  return {
-    line,
-    type,
-    payload,
-    sequence: Number.isFinite(sequence) ? sequence : undefined,
-    occurredAt: Number(line && line.occurredAt),
-    label: base.label,
-    category: base.category,
-    tone,
-    summary: summary || "查看原始 payload",
-    important,
-    abnormal,
-    diagnostic,
-    searchText,
-  };
-}
-
-function traceGroupBy(events, key) {
-  const groups = [];
-  const byId = new Map();
-  for (const event of events) {
-    const id = event.payload && event.payload[key];
-    if (id === undefined || id === null || id === "") continue;
-    const sid = String(id);
-    let group = byId.get(sid);
-    if (!group) {
-      group = { id: sid, events: [] };
-      byId.set(sid, group);
-      groups.push(group);
-    }
-    group.events.push(event);
-  }
-  return groups;
-}
-
-function finalizeTraceTurn(turn) {
-  const events = turn.events;
-  const sequences = events.map((e) => e.sequence).filter(Number.isFinite);
-  const times = events.map((e) => e.occurredAt).filter(Number.isFinite);
-  const models = events.filter((e) => e.type === "ModelInvocationCompleted");
-  turn.firstSequence = sequences.length ? Math.min(...sequences) : undefined;
-  turn.lastSequence = sequences.length ? Math.max(...sequences) : undefined;
-  turn.spanMs = times.length > 1 ? Math.max(...times) - Math.min(...times) : 0;
-  turn.modelCalls = models.length;
-  turn.modelDurationMs = models.reduce((n, e) => n + (Number(e.payload.durationMs) || 0), 0);
-  turn.streamCount = events.filter((e) => e.type === "ModelStreamDelta").length;
-  turn.streamChars = events
-    .filter((e) => e.type === "ModelStreamDelta")
-    .reduce((n, e) => n + String(e.payload.text || "").length, 0);
-  turn.actions = traceGroupBy(events, "actionId");
-  turn.batches = traceGroupBy(events, "batchId");
-  turn.artifacts = traceGroupBy(events, "artifactId");
-  const grouped = new Set([
-    ...turn.actions.flatMap((g) => g.events),
-    ...turn.batches.flatMap((g) => g.events),
-    ...turn.artifacts.flatMap((g) => g.events),
-  ]);
-  turn.ungrouped = events.filter((e) => !grouped.has(e));
-  turn.toolNames = [...new Set(turn.actions.flatMap((g) =>
-    g.events.map((e) => e.payload.toolName).filter(Boolean)))];
-  turn.abnormal = events.some((e) => e.abnormal);
-  turn.completed = events.some((e) => e.type === "LoopContinued" || e.type === "LoopTerminated");
-  const transition = [...events].reverse().find((e) => e.type === "LoopContinued" || e.type === "LoopTerminated");
-  turn.transition = transition
-    ? transition.type === "LoopContinued"
-      ? transition.payload.transition && transition.payload.transition.reason
-      : transition.payload.terminal && transition.payload.terminal.reason
-    : undefined;
-  turn.searchText = events.map((e) => e.searchText).join(" ");
-  return turn;
-}
-
-function buildTracePresentation(rawLines) {
-  const lines = Array.isArray(rawLines) ? rawLines : [];
-  const segments = [];
-  const events = [];
-  let segment;
-  let turn;
-  let synthetic = 0;
-  const stats = {
-    rawLines: lines.length,
-    eventLines: 0,
-    businessEvents: 0,
-    streamEvents: 0,
-    streamChars: 0,
-    boundaryLines: 0,
-    unknownLines: 0,
-    segments: 0,
-    turns: 0,
-  };
-
-  const startSegment = (header) => {
-    const ordinal = segments.length;
-    const declared = header && Number(header.segmentIndex);
-    const index = Number.isFinite(declared) ? declared : ordinal;
-    const created = {
-      id: "trace-segment-" + index + "-" + ordinal,
-      index,
-      header,
-      footer: undefined,
-      rawLines: [],
-      events: [],
-      prelude: [],
-      turns: [],
-      unknownLines: [],
-      synthetic: !header,
-    };
-    segments.push(created);
-    return created;
-  };
-
-  for (const raw of lines) {
-    const line = raw && typeof raw === "object" ? raw : { kind: "unknown", value: raw };
-    if (line.kind === "header") {
-      segment = startSegment(line);
-      segment.rawLines.push(line);
-      stats.boundaryLines += 1;
-      turn = undefined;
-      continue;
-    }
-    if (!segment) segment = startSegment(undefined);
-    segment.rawLines.push(line);
-    if (line.kind === "footer") {
-      segment.footer = line;
-      stats.boundaryLines += 1;
-      turn = undefined;
-      continue;
-    }
-    if (line.kind !== "event") {
-      segment.unknownLines.push(line);
-      stats.unknownLines += 1;
-      continue;
-    }
-
-    const event = traceEventPresentation(line);
-    events.push(event);
-    segment.events.push(event);
-    stats.eventLines += 1;
-    if (event.type === "ModelStreamDelta") {
-      stats.streamEvents += 1;
-      stats.streamChars += String(event.payload.text || "").length;
-    } else stats.businessEvents += 1;
-
-    if (event.type === "TurnStarted") {
-      const number = Number(event.payload.turn);
-      turn = {
-        id: "trace-turn-" + segment.index + "-" + (Number.isFinite(number) ? number : "unknown") + "-" +
-          (event.sequence ?? "synthetic-" + synthetic++),
-        number: Number.isFinite(number) ? number : undefined,
-        segmentId: segment.id,
-        events: [],
-      };
-      segment.turns.push(turn);
-    }
-    if (turn) turn.events.push(event);
-    else segment.prelude.push(event);
-  }
-
-  const turns = segments.flatMap((s) => s.turns.map(finalizeTraceTurn));
-  if (turns.length) {
-    turns[turns.length - 1].isLast = true;
-    const completed = turns.filter((t) => t.completed);
-    if (completed.length) {
-      completed.reduce((a, b) => b.spanMs > a.spanMs ? b : a).isLongest = true;
-    }
-    for (const item of turns) item.important = item.abnormal || item.isLast === true || item.isLongest === true;
-  }
-  stats.segments = segments.length;
-  stats.turns = turns.length;
-  return { lines, segments, turns, events, stats };
-}
-
-function traceEventMatches(event, options) {
-  if (!event) return false;
-  const filter = options && options.filter || "all";
-  const query = String(options && options.query || "").trim().toLowerCase();
-  if (event.type === "ModelStreamDelta" && !(options && options.showStream)) return false;
-  if (query && !event.searchText.includes(query)) return false;
-  if (filter === "all") return true;
-  if (filter === "important") return event.important;
-  if (filter === "abnormal") return event.abnormal;
-  if (filter === "diagnostic") return event.diagnostic;
-  return event.category === filter;
-}
-
-function traceTurnMatches(turn, options) {
-  const filter = options && options.filter || "all";
-  const query = String(options && options.query || "").trim().toLowerCase();
-  if (filter === "important") {
-    if (!turn.important) return false;
-    if (!query) return true;
-    return turn.events.some((e) => traceEventMatches(e, { ...options, filter: "all" }));
-  }
-  if (filter === "abnormal" && !turn.abnormal) return false;
-  return turn.events.some((e) => traceEventMatches(e, options));
-}
-
-/** 未知 kind 不冒充业务事件，只在「全部」里按完整原始 JSON 参与搜索。 */
-function traceUnknownLineMatches(line, options) {
-  const filter = options && options.filter || "all";
-  if (filter !== "all") return false;
-  const query = String(options && options.query || "").trim().toLowerCase();
-  return !query || traceJson(line, false).toLowerCase().includes(query);
-}
-
-function traceStatsEquation(stats) {
-  return "原始行 " + stats.rawLines + " = 业务事件 " + stats.businessEvents +
-    " + 流式增量 " + stats.streamEvents + " + 段边界 " + stats.boundaryLines +
-    " + 未知行 " + stats.unknownLines;
-}
-
-/** 这个纯判断被 refresh() 与验收共同使用，避免“看似局部、实际重建”的回归。 */
-function traceRefreshInPlaceAllowed(tab, selectedRunId, traceRunId, rootConnected) {
-  return tab === "trace" && Boolean(selectedRunId) && selectedRunId === traceRunId && rootConnected === true;
-}
-
-function traceResponseCanCommit(requestRevision, currentRevision, requestedRunId, selectedRunId, tab, rootConnected) {
-  return requestRevision === currentRevision &&
-    traceRefreshInPlaceAllowed(tab, selectedRunId, requestedRunId, rootConnected);
-}
-
-/**
- * 后台刷新前在底部附近就继续跟随；查看历史时保持原位置并裁到新的合法范围。
- * 返回值只用于实时数据更新，搜索、筛选等主动操作不调用它。
- */
-function traceScrollAfterRefresh(scrollTop, clientHeight, previousScrollHeight, nextScrollHeight) {
-  const previousMax = Math.max(0, Number(previousScrollHeight) - Number(clientHeight));
-  const nextMax = Math.max(0, Number(nextScrollHeight) - Number(clientHeight));
-  const previousTop = Math.max(0, Math.min(Number(scrollTop) || 0, previousMax));
-  return previousMax - previousTop <= 48 ? nextMax : Math.min(previousTop, nextMax);
-}
-
-function traceGroupMatches(group, turn, options) {
-  if (options.filter === "important" && turn.important && !options.query) return true;
-  return group.events.some((e) => traceEventMatches(e, options));
-}
-
-function traceBoundarySummary(line, prefix) {
-  const parts = [prefix];
-  if (line.entry) parts.push(String(line.entry));
-  if (line.modelId) parts.push(String(line.modelId));
-  if (line.executionPrivilege) parts.push(String(line.executionPrivilege));
-  if (line.terminal && line.terminal.reason) parts.push(String(line.terminal.reason));
-  if (line.outcome && line.outcome.kind) parts.push(String(line.outcome.kind));
-  return parts.join(" · ");
-}
 
 async function copyTraceJson(value) {
   const text = traceJson(value, true);
@@ -3230,15 +2212,15 @@ async function cmd(runId, suffix, body, scope = commandScope()) {
 // 审批模式的改变不产生 RunEvent。只在续跑环境变化时重取详情，避免轮询打断正在编辑的输入。
 async function checkResumeEnvironment() {
   const detail = S.detail;
-  if (document.hidden || !detail || detail.liveInThisProcess ||
-      (detail.status !== "BUDGET_REQUIRED" && !RESUMABLE.includes(detail.status))) return;
+  if (document.hidden || !S.service) return;
   const state = await api("/api/state");
   if (S.detail !== detail) return;
-  const item = state.runs.find((r) => r.runId === detail.runId);
+  const item = detail && state.runs.find((r) => r.runId === detail.runId);
   if (state.activeWorkspaceId !== S.activeWorkspaceId ||
       state.service.approvalModeId !== S.service.approvalModeId ||
+      state.service.elevatedRunId !== S.service.elevatedRunId ||
       state.service.executionPrivilege !== S.service.executionPrivilege ||
-      (item && (item.liveInThisProcess || item.status !== detail.status))) {
+      (item && (item.liveInThisProcess !== detail.liveInThisProcess || item.status !== detail.status))) {
     await refresh();
   }
 }
@@ -3367,6 +2349,7 @@ function connectSSE(runId) {
     try {
       S.pending = JSON.parse(m.data).filter((p) => p.runId === runId);
       renderPending();
+      checkEnvironment();
     } catch {
       /* 忽略 */
     }
@@ -3385,10 +2368,6 @@ function connectSSE(runId) {
       toast("事件流已断开（服务可能重启过 —— 用终端新打印的 URL 重开）", true);
     }
   };
-}
-
-function truncate(s, n) {
-  return s.length > n ? s.slice(0, n) + "\n…（预览截断，共 " + s.length + " 字符）" : s;
 }
 
 // ═══════════════════════════════════════════════════════════════ 启动

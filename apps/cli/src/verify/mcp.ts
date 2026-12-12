@@ -39,7 +39,8 @@ import {
   type McpConfig,
   type McpRuntime,
 } from "@workagent/tools-mcp";
-import { DEFAULT_TOOLS, REPO_ROOT, compose } from "../compose.js";
+import { DEFAULT_TOOLS, compose } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import { BOUNDARIES, grepBoundary } from "./boundaries.js";
 import {
   ScriptedModelPort,
@@ -444,7 +445,37 @@ async function main(): Promise<void> {
       : `${openCases.length - openOk}/${openCases.length} 种开放 schema 的参数在半路被裁掉了`,
   );
 
-  // 【定】反向的一半：显式 additionalProperties:false 时**必须**照旧丢弃。
+  // 同一个已声明的必需字段必须在模型输入、审批视图和外部实际收到的参数里一致。
+  const pattern = tiered.snapshots.find((s) => s.definition.name.endsWith("open_pattern"))!.definition;
+  const input = { opt_a: "A", opt_b: "B" };
+  const model = new ScriptedModelPort([
+    { toolCalls: [{ name: pattern.name, input, toolCallId: "pattern" }] },
+    { text: "结束", toolCalls: [] },
+  ]);
+  let approved: unknown;
+  const c = compose({
+    workspaceRoot: ws.root, dbPath: ":memory:", mcp: tiered, trace: { emit() {} }, modelPortOverride: model,
+    approvalDecider: async (action) => {
+      approved = action.normalizedInput;
+      return { approved: true, decidedBy: "HUMAN" };
+    },
+  });
+  try {
+    let id: RunId | undefined;
+    for await (const event of c.runtime.start(c.makeRunSpec("核对动态参数"))) id = event.runId;
+    const messages = await c.ports.transcript.rebuildMessages(id!);
+    const reply = messages.flatMap((m) => m.content).find((i) => i.type === "tool_result");
+    const received = reply?.type === "tool_result" ? JSON.parse(reply.content).received : undefined;
+    const missing = validateAndNormalize({ opt_b: "B" }, pattern.inputSchema, pattern.name);
+    fact("动态参数输入 / 审批 / MCP 回显", JSON.stringify([input, approved, received]));
+    // 注入 T02：删除 validateAndNormalize 动态 schema 的 !enumerable 分支。
+    verdict(!missing.ok && JSON.stringify(input) === JSON.stringify(approved) &&
+      JSON.stringify(input) === JSON.stringify(received), "T02 动态必需键不能在审批或投递前消失");
+  } finally {
+    c.db.close();
+  }
+
+  // 反向对照，封闭且可枚举的本地 schema 仍裁剪无关字段。
   // 少了它，一个「什么都保留」的实现同样能让上面那条绿 —— 而那会让
   // Atlas 自家工具的 inputDigest 被模型幻觉污染。
   const strictSchema = {
@@ -743,7 +774,7 @@ async function main(): Promise<void> {
       }
 
       const events: string[] = [];
-      let payload: { toolNames?: string[]; drifted?: string[] } | undefined;
+      let payload: { toolNames: string[] } | undefined;
       const rgen = composed.runtime.resume(runId as RunId, {});
       let rs = await rgen.next();
       while (!rs.done) {
@@ -760,7 +791,6 @@ async function main(): Promise<void> {
       fact("冻结快照里的 MCP 工具数", frozenMcp.length);
       fact("工具 version 形态（含身份 digest？）", frozenMcp[0]?.version ?? "（无）");
       fact("resume 事件里有没有那条", payload ? `有，列了 ${payload.toolNames?.length} 个` : "没有");
-      fact("其中判定为漂移的", JSON.stringify(payload?.drifted ?? []));
 
       const versionHasIdentity = /^mcp-resource-v1-.+-[0-9a-f]{12}$/.test(
         frozenMcp[0]?.version ?? "",
@@ -772,12 +802,8 @@ async function main(): Promise<void> {
           : "resume 对外部工具默不作声 —— 与「验过并通过」事后不可区分",
       );
       verdict(
-        versionHasIdentity && (payload?.drifted?.length ?? 1) === 0,
-        versionHasIdentity
-          ? (payload?.drifted?.length ?? 1) === 0
-            ? "工具 version 带上了身份 digest（schema/description/档位），且同一份实现下判定为「没有漂移」"
-            : `同一份实现却被判成漂移了：${JSON.stringify(payload?.drifted)}`
-          : `version 里没有身份 digest（${frozenMcp[0]?.version}）—— schema 变了而版本不变时会静默错配`,
+        versionHasIdentity && events.includes("ModelInvocationCompleted"),
+        "工具 version 带身份摘要，同一份实现允许恢复并完成模型调用",
       );
     } finally {
       rws.cleanup();

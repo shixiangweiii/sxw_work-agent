@@ -105,7 +105,7 @@ export interface AgentSpecSnapshot {
  * 循环自身的重试上限。
  *
  * 【定】**不含 `maxTurns` / `maxConsecutiveFailures`** —— 那两条是**预算轴**，
- * 权威副本在 `RunBudgets` 里，执行期读的也是那边（`checkBudgets`）。
+ * 权威副本在 `RunBudgets` 里，执行期读的也是那边（`budgetVerdicts`）。
  * 这里此前抄了一份同名字段、零读取点，于是「改哪个才生效」有两个答案，
  * 而只改错的那个不会有任何征兆。
  */
@@ -172,6 +172,8 @@ export interface BudgetUsage {
  * 否则「反复 crash + resume」就能把预算清零，硬墙形同虚设。
  */
 export interface ResumableRunFacts {
+  /** 仅在末条回复与 COMPLETED 同事务提交时写入，进程中断不依赖 Trace 尾行。 */
+  finalOutcome?: RunOutcome;
   turnCount: number;
   consecutiveFailures: number;
   budgetUsage: BudgetUsage;
@@ -322,7 +324,7 @@ export interface RunSpec {
    */
   workspace: WorkspaceExecutionSnapshot;
   budgets: RunBudgets;
-  budgetPolicy?: RunBudgetPolicy;
+  budgetPolicy: RunBudgetPolicy;
   createdAt: Timestamp;
 }
 

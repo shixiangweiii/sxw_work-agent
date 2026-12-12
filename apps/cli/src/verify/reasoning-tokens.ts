@@ -49,12 +49,9 @@ import {
   type ModelRequest,
 } from "@workagent/harness-runtime";
 import { createAnthropicModelPort } from "@workagent/shape-anthropic-messages";
-import {
-  DEFAULT_SYSTEM_PROMPT,
-  DEFAULT_TOOLS,
-  loadEnv,
-  readEndpointConfig,
-} from "../compose.js";
+import { DEFAULT_SYSTEM_PROMPT } from "../system-prompts.js";
+import { DEFAULT_TOOLS } from "../compose.js";
+import { loadEnv, readEndpointConfig } from "../endpoints.js";
 import { banner, fact, section, verdict } from "./harness.js";
 
 /**

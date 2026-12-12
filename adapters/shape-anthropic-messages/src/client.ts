@@ -61,6 +61,24 @@ class AnthropicModelPort implements ModelPort {
     let stopReason = "";
     let usage: ModelUsage = emptyUsage();
     let interrupted = false;
+    let started = false;
+    let stopped = false;
+    let malformed = false;
+    let invalidUsage = false;
+    const recordUsage = (raw: Record<string, unknown> | undefined) => {
+      const patch = readUsagePartial(raw, this.profile);
+      // 不能让负数抵扣预算，也不能把 NaN 经 JSON 持久化为 null。保留其他已确认字段。
+      for (const key of Object.keys(patch) as Array<keyof ModelUsage>) {
+        const value = patch[key]!;
+        if (!Number.isSafeInteger(value) || value < 0) {
+          invalidUsage = true;
+          delete patch[key];
+        }
+      }
+      const next = mergeUsage(usage, patch, this.profile);
+      if (Number.isSafeInteger(next.billedInputTokens)) usage = next;
+      else invalidUsage = true;
+    };
 
     try {
       const response = await this.client.messages.create(
@@ -77,14 +95,34 @@ class AnthropicModelPort implements ModelPort {
         // SDK 解码后的 Provider 事件必须先离开适配器，之后才能按端点声明归一化。
         // ping 被 SDK 丢弃；流内 SSE error 由 catch 记录为独立 provider_error。
         observer.providerEvent(ev);
+        // 事件存在还不够。不能将两条消息、结束后的内容或同一 index 的两个块拼成一次调用。
+        if (stopped || (!started && ev.type !== "message_start")) {
+          // 已送到审计的越界事件不能改写封口前的正文与累计用量。
+          malformed = true;
+          continue;
+        }
         switch (ev["type"]) {
+          case "message_stop":
+            stopped = true;
+            break;
           case "message_start": {
-            usage = mergeUsage(usage, readUsagePartial(ev["message"]?.usage, this.profile), this.profile);
+            if (started) {
+              malformed = true;
+              break;
+            }
+            started = true;
+            recordUsage(ev.message?.usage);
             break;
           }
           case "content_block_start": {
-            const idx = Number(ev["index"]);
-            const b = ev["content_block"] ?? {};
+            const idx = ev.index;
+            const b = ev.content_block ?? {};
+            if (!Number.isSafeInteger(idx) || idx < 0 || blocks.has(idx) || stopReason) {
+              malformed = true;
+              break;
+            }
+            if (b.type === "tool_use" && (typeof b.id !== "string" || !b.id.trim() ||
+                typeof b.name !== "string" || !b.name.trim())) malformed = true;
             blocks.set(idx, {
               type: String(b["type"] ?? "text"),
               text: "",
@@ -105,9 +143,11 @@ class AnthropicModelPort implements ModelPort {
             break;
           }
           case "content_block_delta": {
-            const idx = Number(ev["index"]);
-            const block = blocks.get(idx);
-            if (!block) break;
+            const block = blocks.get(ev.index);
+            if (!block || block.closed || stopReason) {
+              malformed = true;
+              break;
+            }
             const d = ev["delta"] ?? {};
             if (d["type"] === "text_delta") {
               const t = String(d["text"] ?? "");
@@ -129,18 +169,20 @@ class AnthropicModelPort implements ModelPort {
             // 【定】闭合**必须**记进块里 —— `assemble()` 的
             // 「未闭合的 Tool Call 不得转为 ProposedAction」（§8.4）读的就是它。
             // 不再 yield `block_stop`：那个事件零消费者，见上面 block_start 那段。
-            const block = blocks.get(Number(ev["index"]));
-            if (block) block.closed = true;
+            const block = blocks.get(ev.index);
+            if (!block || block.closed || stopReason) malformed = true;
+            else block.closed = true;
             break;
           }
           case "message_delta": {
+            if (stopReason && ev.delta?.stop_reason != null) malformed = true;
             stopReason = String(ev["delta"]?.stop_reason ?? stopReason);
             const u = ev["usage"];
             // 【定】只覆盖这条消息里**实际出现**的字段。
             // message_delta 通常只带累计 output_tokens；整体 spread 一个补 0 的
             // 完整对象，会把 message_start 拿到的 input / cache 两项抹成 0，
             // 进而让 §19.3 的计费公式与 maxInputTokens 预算同时归零。
-            if (u) usage = mergeUsage(usage, readUsagePartial(u, this.profile), this.profile);
+            if (u) recordUsage(u);
             break;
           }
         }
@@ -164,7 +206,29 @@ class AnthropicModelPort implements ModelPort {
      */
     if (signal.aborted) interrupted = true;
 
-    return assemble(blocks, stopReason, usage, interrupted, this.profile);
+    // SDK 的迭代器可以正常结束于半条 SSE。区分主动取消和传输中断，保留原始前缀供审计。
+    // 单独截断的工具块仍交给原有输出预算恢复分支，不在这里改写为用户取消。
+    const openText = this.profile.context.hasExplicitBlockCloseEvent &&
+      [...blocks.values()].some((block) => block.type !== "tool_use" && !block.closed);
+    const incomplete = !interrupted && (malformed || !started || !stopped || !stopReason || openText);
+    const result = assemble(blocks, stopReason, usage, interrupted || incomplete, this.profile);
+    if (incomplete) {
+      result.replyIssue = "MODEL_STREAM_INCOMPLETE";
+    } else if (!interrupted && invalidUsage) {
+      result.replyIssue = "MODEL_INVALID_USAGE";
+    } else if (!interrupted) {
+      // 消息完整只代表收齐了事件。暂停、拒答和无法辨认的停止原因都不能授权工具。
+      // max_tokens 及残缺的工具参数由循环按剩余输出预算处理。
+      if (!["end_turn", "stop_sequence", "tool_use", "max_tokens"].includes(stopReason) ||
+          (result.toolCalls.length && stopReason !== "tool_use")) {
+        result.replyIssue = "MODEL_UNEXPECTED_STOP";
+      } else if ((stopReason === "end_turn" || stopReason === "stop_sequence") &&
+          !result.toolCalls.length && !result.droppedToolCalls &&
+          !result.content.some((part) => part.type === "text" && part.text.trim())) {
+        result.replyIssue = "MODEL_EMPTY_REPLY";
+      }
+    }
+    return result;
   }
 
   async countTokens(request: ModelRequest): Promise<number | undefined> {
@@ -241,8 +305,9 @@ function assemble(
         droppedToolCalls += 1;
         continue; // 参数 JSON 不完整，同样不得转为 Action
       }
-      const id = b.toolCallId ?? `toolu_missing_${idx}`;
-      const name = b.toolName ?? "unknown";
+      if (!b.toolCallId || !b.toolName) continue;
+      const id = b.toolCallId;
+      const name = b.toolName;
       content.push({ type: "tool_call", toolCallId: id, name, input });
       toolCalls.push({ toolCallId: id, name, input });
     }
@@ -274,7 +339,8 @@ export function readUsagePartial(
   const pick = (k: UsageFieldKey, fallback: string): number | undefined => {
     const field = map[k] ?? fallback;
     const raw = u[field] ?? u[fallback];
-    return raw === undefined || raw === null ? undefined : Number(raw);
+    if (raw === undefined || raw === null) return undefined;
+    return typeof raw === "number" ? raw : NaN;
   };
 
   const out: Partial<ModelUsage> = {};

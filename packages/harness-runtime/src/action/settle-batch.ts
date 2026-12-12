@@ -22,33 +22,31 @@
 
 import type {
   UnmetCause,
-  ApprovalDecision,
   ActionBatch,
   ApprovalDecider,
-  BatchSettlementPolicy,
   ExecutionAttempt,
   PreparedAction,
-  ProposedAction,
   ToolDefinition,
   VerificationResult,
 } from "../types/tool.js";
-import { DEFAULT_SETTLEMENT } from "../types/tool.js";
 import type { ModelContent } from "../types/context.js";
-import type { ProducedResource, ResourceReference } from "../types/resource.js";
-import { MAX_RESOURCE_BYTES, renderToolResultForModel } from "../types/resource.js";
+import type { ResourceReference } from "../types/resource.js";
+import {
+  materializeToolResult, modelVisibleTokens, packResourceReferences, persistProducedResources,
+  type MaterializationDeps,
+} from "./tool-results.js";
 import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, RecoveryItem } from "../types/run.js";
 import type { RunEvent } from "../types/event.js";
 import { makeError, type RuntimeErrorRecord } from "../types/error.js";
-import { asId, digest, type ActionBatchId, type ActionId, type AttemptId, type RunId } from "../types/ids.js";
-import { isAbsolute } from "node:path";
+import { asId, digest, type ActionBatchId, type ActionId, type RunId } from "../types/ids.js";
+import { isAbsolute, relative, resolve } from "node:path";
 import { isPathInsideWorkspace } from "../workspace/index.js";
 import type {
+  ProducedArtifact,
   ArtifactCheckerPort,
   ArtifactStorePort,
-  ResourceStorePort,
   EffectResolverPort,
   IdGeneratorPort,
-  RedactionPort,
   ToolExecutionContext,
   ToolExecutionOutcome,
   ToolHandlerPort,
@@ -56,16 +54,16 @@ import type {
 } from "../ports/index.js";
 import type { ActionReceipt } from "../transcript/index.js";
 import { ToolRegistry, validateAndNormalize, effectiveRedaction } from "../tool-runtime/index.js";
+import { requestApproval } from "./approval.js";
 import { evaluatePolicy } from "./policy.js";
 import type { ApprovalPolicySnapshot } from "../types/run.js";
 
-export interface BatchDeps {
+export interface BatchDeps extends MaterializationDeps {
   runId: RunId;
   invocationId: string;
   registry: ToolRegistry;
   tools: ToolHandlerPort;
   effects: EffectResolverPort;
-  redaction: RedactionPort;
   verification: VerificationPort;
   approvalDecider: ApprovalDecider;
   /** 随 AgentSpec 冻结的时区，透传给工具（见 ToolExecutionContext.timezone）。 */
@@ -81,7 +79,7 @@ export interface BatchDeps {
    *
    * 为什么是回调而不是直接给 TranscriptStorePort：批执行不该认识
    * 「事实存在哪」这件事。它只负责说「这是一条事实」，落在哪由上层决定 ——
-   * facade 的恢复路径与主循环用的是同一个回调、不同的取号器。
+   * 主循环和恢复重放共用 executeRunBatch，保持回执及指纹写入时序一致。
    */
   recordReceipt?: (receipt: ActionReceipt) => Promise<void>;
   recordActionFact?: (fact: { toolCallId: string; toolName: string; fingerprint: unknown; at: number }) => Promise<void>;
@@ -90,27 +88,8 @@ export interface BatchDeps {
   now: () => number;
   signal: AbortSignal;
   workspaceRoot: string;
-  settlement?: BatchSettlementPolicy;
-  /**
-   * 大结果外置（阶段 3 S6，§11.4）。
-   *
-   * 不传时结果只能 inline；生产组合器始终注入 ResourceStorePort，允许不传是为了
-   * 让只验证批结算本身的独立调用不必同时搭建持久化设施。
-   */
-  resources?: ResourceStorePort;
-  /** Artifact 登记与第二层 Verification（阶段 3 S8，§17 / §10.4）。 */
   artifacts?: ArtifactStorePort;
   artifactChecks?: ArtifactCheckerPort;
-  /**
-   * 超过多少 token 就外置。来自 `ContextBudgetPolicy.inlineToolResultLimitTokens`。
-   *
-   * 【定】它**由上下文预算决定，不存在协议硬上限**。
-   * 【端点·百炼】200KB 的单个 tool_result 被接受、计 34576 token ——
-   * 也就是说端点不会替你把关，超限的代价是撞上下文墙，而不是一个 400。
-   */
-  inlineResultLimitTokens?: number;
-  /** 同批结果的累计 inline 上限；按模型调用给出的 call 顺序结算。 */
-  inlineResultsPerBatchLimitTokens?: number;
 }
 
 export interface ToolCallRequest {
@@ -125,6 +104,8 @@ export interface BatchOutcome {
   results: ModelContent[];
   verifications: VerificationResult[];
   attempts: ExecutionAttempt[];
+  /** 入参拒绝也参与进展比较，不保留模型的原始参数。 */
+  rejectedInputs: Array<{ batchIndex: number; name: string; input: string; code: string }>;
   recoveryItems: RecoveryItem[];
   /** 第二层 Verification 的事实（§10.4）。与 verifications 分开，见类型注释。 */
   artifactChecks: ArtifactCheckFact[];
@@ -138,12 +119,12 @@ export async function* executeBatch(
   calls: ToolCallRequest[],
   deps: BatchDeps,
 ): AsyncGenerator<RunEvent, BatchOutcome> {
-  const settlement = deps.settlement ?? DEFAULT_SETTLEMENT;
   const batchId = asId<ActionBatchId>(deps.ids.next("batch"));
 
   const prepared: PreparedAction[] = [];
   const verifications: VerificationResult[] = [];
   const attempts: ExecutionAttempt[] = [];
+  const rejectedInputs: BatchOutcome["rejectedInputs"] = [];
   const recoveryItems: RecoveryItem[] = [];
   const artifactChecks: ArtifactCheckFact[] = [];
   const completionSignals: CompletionSignalFact[] = [];
@@ -226,25 +207,14 @@ export async function* executeBatch(
 
       const actionId = asId<ActionId>(deps.ids.next("act"));
       actionIdByCall.set(call.toolCallId, actionId);
-      /**
-       * 【定】`stage` 从这里起只在**进了 `prepared[]` 的那份**上有意义。
-       *
-       * 三条 REJECTED_SCHEMA 路径此前会给这个局部对象写一次 stage 再 `continue`，
-       * 而它**不会进任何集合**（只有下面那个 `action` 才 push）—— 写完就被丢弃。
-       * 拒绝这件事由 `ActionRejected` 事件承载，那才是有读者的那条轨道。
-       */
-      const proposed: ProposedAction = {
-        id: actionId,
-        runId: deps.runId,
-        batchId,
-        batchIndex: i,
-        toolCallId: call.toolCallId,
-        toolName: call.name,
-        rawInput: call.input,
-        stage: "PROPOSED",
-        createdAt: deps.now(),
+      const rejectInput = (error: RuntimeErrorRecord): void => {
+        const input = digest(JSON.stringify(call.input, (_key, value: unknown) => {
+          if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+          return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+        }) ?? "undefined");
+        rejectedInputs.push({ batchIndex: i, name: call.name, input, code: error.code });
+        settle(call.toolCallId, renderError(error), true);
       };
-
       // ── ① schema 校验。四端点全部放行不合 schema 的入参，这里是唯一一道。
       const snapshot = deps.registry.get(call.name);
       if (!snapshot) {
@@ -256,7 +226,7 @@ export async function* executeBatch(
           sideEffectState: "NOT_STARTED",
           safeMessage: `没有名为 "${call.name}" 的工具。可用：${deps.registry.all().map((t) => t.definition.name).join(", ")}`,
         });
-        settle(call.toolCallId, renderError(e), true);
+        rejectInput(e);
         yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_SCHEMA", reason: e.safeMessage });
         continue;
       }
@@ -265,7 +235,7 @@ export async function* executeBatch(
       const validation = validateAndNormalize(call.input, def.inputSchema, def.name);
       if (!validation.ok || validation.normalized === undefined) {
         const e = validation.error!;
-        settle(call.toolCallId, renderError(e), true);
+        rejectInput(e);
         yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_SCHEMA", reason: e.safeMessage });
         haltIfDeclared(def);
         continue;
@@ -283,7 +253,7 @@ export async function* executeBatch(
         },
       );
       if (!resolveGuarded.ok) {
-        settle(call.toolCallId, renderError(resolveGuarded.error), true);
+        rejectInput(resolveGuarded.error);
         yield ev(deps, "ActionRejected", {
           actionId,
           stage: "REJECTED_SCHEMA",
@@ -295,28 +265,19 @@ export async function* executeBatch(
       const resolvedEffect = resolveGuarded.value;
 
       const action: PreparedAction = {
-        ...proposed,
-        stage: "PREPARED",
+        id: actionId,
+        runId: deps.runId,
+        batchId,
+        batchIndex: i,
+        toolCallId: call.toolCallId,
+        toolName: call.name,
         normalizedInput: validation.normalized,
         inputDigest: digest(JSON.stringify(validation.normalized)),
         resolvedEffect,
-        preparedAt: deps.now(),
       };
       prepared.push(action);
 
-      /**
-       * ══════════════════════════════════════════════════════════════════
-       * 【定】`riskFacts` 与 `dataMovement` 必须进事件（本批决 3）。
-       *
-       * `policy.ts` 把「URL scope 产出 riskFact ＋ dataMovement，**让外发在
-       * Trace 上可审计**」列为「越界读放行」这个决定的三条护栏之一 ——
-       * 而在此之前事件里只有一个拼接字符串 `effect`，那两样**从未离开过
-       * Resolver 的返回值**。既有判据也没测到这一层：它直接调 Resolver 取值，
-       * 绕过了它声称在测的那条链路（「判据测的不是它声称在测的东西」的又一例）。
-       *
-       * 于是那条护栏是一句**不成立的依据**，而放开越界读正是靠它撑着的。
-       * ══════════════════════════════════════════════════════════════════
-       */
+      // 外发和越界事实必须随提案离开解析器，才能在审批前后追溯。
       yield ev(deps, "ActionProposed", {
         actionId,
         toolCallId: call.toolCallId,
@@ -334,7 +295,6 @@ export async function* executeBatch(
       });
 
       if (verdict.decision === "DENY") {
-        action.stage = "REJECTED_POLICY";
         causeByCall.set(call.toolCallId, "POLICY_DENIED");
         settle(call.toolCallId, renderError(verdict.error), true);
         yield ev(deps, "ActionRejected", {
@@ -342,7 +302,6 @@ export async function* executeBatch(
           stage: "REJECTED_POLICY",
           reason: verdict.error.safeMessage,
         });
-        if (settlement.onActionFailure === "SKIP_REMAINING") skipRemaining = true;
         haltIfDeclared(def);
         continue;
       }
@@ -355,40 +314,11 @@ export async function* executeBatch(
           effect: `${resolvedEffect.effectType} ${resolvedEffect.scope.value}`,
           reason: verdict.reason,
         });
-        /**
-         * U-2：审批也要能超时。
-         *
-         * 在此之前审批是一个没有上限的 await —— R-2 的记录里这是三条叠加
-         * 效应之一：审批不超时 ＋ cancel 打不断 ＋ 批准后立刻撞墙。
-         * 前两条现在都堵上了（这里 ＋ CLI 的 rl.question 接 signal）。
-         */
-        const decisionGuarded = await guard(() => withApprovalTimeout(deps, action), {
-          code: "PORT_APPROVAL_DECIDER_THREW",
-          source: "RUNTIME",
-          // 审批环节抛异常 = 没拿到批准。没批准就没执行。
-          sideEffectState: "NOT_STARTED",
-          what: "ApprovalDecider",
-        });
-        if (!decisionGuarded.ok) {
-          action.stage = "REJECTED_APPROVAL";
-          settle(call.toolCallId, renderError(decisionGuarded.error), true);
-          yield ev(deps, "ActionRejected", {
-            actionId,
-            stage: "REJECTED_APPROVAL",
-            reason: decisionGuarded.error.safeMessage,
-          });
-          haltIfDeclared(def);
-          continue;
-        }
-        const answer = decisionGuarded.value;
-        const invalidGrant = answer.approved && resolvedEffect.humanApproval &&
-          (answer.decidedBy !== "HUMAN" || digest(JSON.stringify(action.normalizedInput)) !== action.inputDigest);
-        if (!invalidGrant && answer.approved && answer.decidedBy === "HUMAN") {
+        // 失败、超时和取消也必须闭合等待事件，否则预算事务会读到 WAITING_FOR_APPROVAL。
+        const { decision, failure } = await requestApproval(action, deps);
+        if (decision.approved && decision.decidedBy === "HUMAN") {
           humanApproval = { actionId, inputDigest: action.inputDigest };
         }
-        const decision = invalidGrant
-          ? { approved: false, decidedBy: "UNDECLARED" as const, reason: "此动作需要对当前参数逐次人工批准" }
-          : answer;
         yield ev(deps, "ApprovalDecided", {
           actionId,
           approved: decision.approved,
@@ -399,20 +329,13 @@ export async function* executeBatch(
         });
 
         if (!decision.approved) {
-          action.stage = "REJECTED_APPROVAL";
-          /**
-           * ── 【定】归责按 `decidedBy` 分流（ADR-0012 二次评审 P1-6）──────────
-           *
-           * 决 2 说「用户明确按了否 —— 这是一个有明确事实来源的成因」，
-           * 而这里此前对**任何** `approved:false` 都写 `USER_REJECTED`：
-           * 非交互环境无人应答、等待被 Ctrl+C 打断、审批超时，全都算成
-           * 「用户拒绝」。那正是 `UnmetCause` 自己的【定】禁止的事
-           * （「必须来自事实（谁拒的），不得由结算逻辑推断」），
-           * 也正是 E-3 那句「结算 USER_REJECTED，而全程没有任何人拒绝过
-           * 任何东西」的形状。
-           *
-           * `decidedBy` 是 ADR-0012 刚加的那条事实，这里是它的第二个消费者。
-           */
+          if (failure) {
+            causeByCall.set(call.toolCallId, failure.category === "CANCELLED" ? "CANCELLED" : "NO_APPROVAL");
+            settle(call.toolCallId, renderError(failure), true);
+            yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_APPROVAL", reason: failure.safeMessage });
+            haltIfDeclared(def);
+            continue;
+          }
           const byHuman = decision.decidedBy === "HUMAN";
           causeByCall.set(call.toolCallId, byHuman ? "USER_REJECTED" : "NO_APPROVAL");
           const e = makeError({
@@ -432,30 +355,13 @@ export async function* executeBatch(
           settle(call.toolCallId, renderError(e), true);
           // 【D-21】默认 CONTINUE_REMAINING —— 与 query.ts 的 runTools() 一致：
           // 遍历全部 tool block，不 break、不短路。
-          if (settlement.onApprovalRejected === "SKIP_REMAINING") skipRemaining = true;
           // 人拒了「点这里」，依赖它的「接着输入」不该照常执行（ADR-0013）。
           haltIfDeclared(def);
           continue;
         }
       }
 
-      /**
-       * ── 决 6：执行**前**拍一张外部世界的指纹 ────────────────────────
-       *
-       * 每个当前工具都声明 `recoveryObservation`；有 `observePre` 能力时尝试拍。
-       * 拍到了就落一条 `ACTION_FACT`，恢复时据此判断「那次执行到底发生没发生」——
-       * §18.2 窗口 A/B 的「不可区分」只有靠这个才变得可区分。
-       *
-       * 【定】拍不到不是错误。拍不到就意味着这个 Action 崩溃后不可观察，
-       * 也就是第三条分支 —— 那是一个**如实记录的事实**，不是失败。
-       * 所以这里不 guard、不合成 result、不影响执行，只是没有那条 ACTION_FACT。
-       *
-       * 【定】必须在 `AttemptStarted` **之前**拍。
-       * 第一版放在它之后，于是 `verify:crash` 打出了一个自相矛盾的结果：
-       * 崩在窗口 A（AttemptStarted 处）时**永远拍不到指纹** —— 而窗口 A
-       * 恰恰是最需要它的场景（工具没跑，只有靠前置状态才判得出「没发生」）。
-       * 指纹描述的是「attempt 开始之前的世界」，位置错了语义就错了。
-       */
+      // 必须在 AttemptStarted 前拿到指纹。观察失败时恢复按未知状态处理。
       if (deps.verification.observePre) {
         try {
           const pre = await deps.verification.observePre(action, {
@@ -479,38 +385,11 @@ export async function* executeBatch(
       }
 
       // ── ⑤ 执行
-      const attemptId = asId<AttemptId>(deps.ids.next("att"));
       const startedAt = deps.now();
-      action.stage = "EXECUTING";
       yield ev(deps, "AttemptStarted", { actionId, toolName: call.name });
 
-      /**
-       * ── U-3：`ToolProgress` 事件的**第一个生产点** ──────────────────────
-       *
-       * 在此之前 `ctx.onProgress` 只是把字符串塞进一个数组，
-       * 而那个数组从头到尾没有任何消费者 —— `ToolProgress` 事件类型有定义、
-       * **零发出点**，Progress Guard 因此没有任何输入可消费。
-       * 这是「未接线比不写更糟」的又一例：读代码的人会以为进展是被监控的。
-       *
-       * ⚠️ 修它的那一版**只加了 `progressQueue`，把原来那个只写不读的
-       * `progressNotes` 原样留在了原地** —— 一个仓库把某种缺陷写成文件头的
-       * 教训，然后在同一个函数体里留下了它的实例。2026-08-31 才删掉。
-       *
-       * 【定】进展直接 yield，**不进 LoopState**（循环纪律第 4 条）。
-       * 它是可观测信号，不是状态。
-       */
+      // 进度在 execute 完成后排空，事件时间不能用于判断工具是否仍在运行。
       const progressQueue: string[] = [];
-      /**
-       * U-2：每一步都有自己的超时，但共享 Run 级取消。
-       *
-       * 在此之前 `ToolDefinition.timeoutPolicy` 有声明、无执行路径，
-       * `RunInterrupts.stepSignal()` 有实现、零调用点 —— 也就是说
-       * **一个挂住的工具会永远挂住**：Run 级 signal 只在用户 Ctrl+C 时才动，
-       * 而无人值守的场景（Eval、定时任务）根本没有那个用户。
-       *
-       * 用 `AbortSignal.any([runSignal, timeout])`：取消与超时哪个先到都算数，
-       * 且工具侧只看见一个 signal，不需要理解两者的区别。
-       */
       const stepMs = snapshot.definition.timeoutPolicy.timeoutMs;
       const stepSignal =
         stepMs > 0 ? AbortSignal.any([deps.signal, AbortSignal.timeout(stepMs)]) : deps.signal;
@@ -573,21 +452,8 @@ export async function* executeBatch(
             answered: outcome.ok && !declaresNoAnswer(outcome.output),
           });
         }
-        /**
-         * 【定】执行完之后**排空**进展队列。
-         *
-         * 理想形态是执行期间实时 yield，但 `tools.execute()` 是一个
-         * `await` —— generator 在它期间是挂起的，中途 yield 不出去。
-         * 真正的实时回报需要把工具执行改成 generator（波及每一个工具），
-         * 代价与收益不成比例：Guard 判「还活着」看的是**有没有回报过**，
-         * 而不是「回报得有多及时」。
-         *
-         * 所以这里如实排空，并在事件时间戳上用 `deps.now()` ——
-         * 时间戳因此是「批结算时刻」而不是「进展发生时刻」。
-         * 这个偏差要写下来，不要让下一个人以为它是实时的。
-         */
         for (const note of progressQueue.splice(0)) {
-          yield ev(deps, "ToolProgress", { actionId, note });
+          yield ev(deps, "ToolProgress", { actionId, note: safeDetail(deps, def, note) });
         }
         /**
          * 工具「正常返回」但 signal 已经因超时而 abort 的情况要单独认出来。
@@ -598,23 +464,7 @@ export async function* executeBatch(
          */
         if (stepSignal.aborted && !deps.signal.aborted && outcome.ok) {
           outcome = {
-            /**
-             * 【定】**保留 `artifact`**，不要在这里重建一个只有四个字段的对象。
-             *
-             * 原写法是 `{ ok, output, sideEffectState, error }` —— 四个字段
-             * 逐个抄过来，于是 `artifact` 被**静默丢掉**。而下面第 ⑦.5 步的
-             * 登记块对成功与失败都跑（`if (outcome.artifact && deps.artifacts)`），
-             * 所以丢掉它的后果不是「失败所以不登记」，是：
-             *
-             *   命令跑完了、产物真的写在盘上、只是恰好越过步级超时
-             *     → 产物不登记
-             *     → `artifactChecks` 里**连一条失败事实都没有**
-             *     → 结算时「没验过」表现成「没问题」
-             *
-             * 这与同一个函数里 catch 那段的【定】（「登记失败也必须留下一条
-             * **失败的**检查事实」）是同一条纪律，这里此前没兑现。
-             * 用展开而不是逐字段抄，将来给 outcome 加字段时也不会再漏一次。
-             */
+            // 超时不能抹去工具已落盘的产物、回执和完成信号。
             ...outcome,
             ok: false,
             // 工具确实跑完了，副作用是发生了的 —— 如实写 APPLIED，
@@ -629,10 +479,10 @@ export async function* executeBatch(
             }),
           };
         }
-      } catch (err) {
+      } catch {
         // 抛异常之前回报过的进展同样要发出去 —— 它恰恰是排查「卡在哪」的线索。
         for (const note of progressQueue.splice(0)) {
-          yield ev(deps, "ToolProgress", { actionId, note });
+          yield ev(deps, "ToolProgress", { actionId, note: safeDetail(deps, def, note) });
         }
         /**
          * 【定】等待段必须**闭合**，哪怕它是以异常收尾的。
@@ -660,21 +510,25 @@ export async function* executeBatch(
             category: "INTERNAL",
             retryability: "AFTER_USER_ACTION",
             sideEffectState: "UNKNOWN",
-            safeMessage: `工具抛出异常，副作用状态未知：${String((err as Error)?.message ?? err).slice(0, 160)}`,
+            safeMessage: "工具抛出异常，副作用状态未知。",
           }),
         };
       }
 
+      if (outcome.error) {
+        // 外部实现即使把原文误放到 safeMessage，也不能通过错误、核验、恢复项旁路输出脱敏。
+        outcome = { ...outcome, error: {
+          ...outcome.error, safeMessage: safeDetail(deps, def, outcome.error.safeMessage),
+        } };
+      }
       if (!outcome.ok) causeByCall.set(call.toolCallId, "TOOL_FAILED");
 
       const attempt: ExecutionAttempt = {
-        id: attemptId,
         actionId,
         startedAt,
         finishedAt: deps.now(),
         status: outcome.ok ? "SUCCEEDED" : "FAILED",
         sideEffectState: outcome.sideEffectState,
-        output: outcome.output,
         error: outcome.error,
       };
       attempts.push(attempt);
@@ -697,34 +551,10 @@ export async function* executeBatch(
         });
       }
 
-      // ── ⑥ 边界脱敏。【定】不得绕过；脱敏失败 = Tool 失败，不得原样保存。
-      // 抛异常与返回 ok:false 是同一件事的两种表达，收敛到同一条处置路径上。
-      const redGuarded = await guard(
-        () => deps.redaction.redact(outcome.output, effectiveRedaction(def)),
-        {
-          code: "PORT_REDACTION_THREW",
-          source: "TOOL_HANDLER",
-          // 工具已经跑完了，副作用状态是它给的那个 —— 不能因为脱敏挂了就改写它。
-          sideEffectState: outcome.sideEffectState,
-          what: "RedactionPort.redact()",
-        },
-      );
-      const red = redGuarded.ok
-        ? redGuarded.value
-        : { ok: false as const, text: "", report: { fieldsRedacted: [], bytesRedacted: 0 }, error: redGuarded.error };
+      // 正常和失败的结果都经过同一脱敏出口。无法脱敏时不再传输或持久化原文。
+      const red = redactOutput(deps, def, outcome);
       if (!red.ok) {
-        const e =
-          red.error ??
-          makeError({
-            code: "REDACTION_FAILED",
-            source: "TOOL_HANDLER",
-            category: "REDACTION",
-            retryability: "NEVER",
-            sideEffectState: outcome.sideEffectState,
-            safeMessage: "脱敏失败，拒绝把原始输出写入任何持久化位置",
-          });
-        settle(call.toolCallId, renderError(e), true);
-        action.stage = "SETTLED";
+        settle(call.toolCallId, renderError(red.error), true);
         haltIfDeclared(def);
         continue;
       }
@@ -778,43 +608,18 @@ export async function* executeBatch(
          * 的工具自动补一条 FAILED —— 「验证抛了异常」和「验证没得出通过结论」
          * 在结算层是同一件事，不该有第二套判据。这条链已经自洽，不用额外处理。
         */
-        action.stage = "SETTLED";
         settle(
           call.toolCallId,
           renderError(vrGuarded.error) + resourceNote,
           true,
           persistedResources.references,
         );
-        if (settlement.onActionFailure === "SKIP_REMAINING") skipRemaining = true;
         haltIfDeclared(def);
         continue;
       }
-      const vr = vrGuarded.value;
+      const vr = { ...vrGuarded.value, detail: safeDetail(deps, def, vrGuarded.value.detail) };
       verifiedCallIds.add(call.toolCallId);
-      /**
-       * ══════════════════════════════════════════════════════════════════
-       * 【定】**已经记下的成因要附到这条验证事实上**，否则它到不了任何地方。
-       *
-       * 这是补给一个真洞的：上方记录 `TOOL_FAILED` 成因的分支
-       * 看起来是接好的，实际**在正常路径上从来没有消费者** ——
-       * `causeByCall` 唯一的读者是 `recordUnmetRequired()`，而它只处理
-       * **不在** `verifiedCallIds` 里的 call。一个工具失败了却仍然走到
-       * Verification（那是常态：`verify()` 就在下面一行），就会被加进
-       * `verifiedCallIds`，于是刚记下的 `TOOL_FAILED` 当场作废。
-       *
-       * 后果在 `unmetCauseCounts` 上直接可见：一次工具失败导致的未达成项
-       * 记成 `UNSPECIFIED`（`tallyUnmetCauses` 的缺省），而 ADR-0001 说
-       * 「是谁没做成」只能从事实表里聚合 —— 那个聚合于是答不出最常见的一种。
-       *
-       * 形态与 `riskFacts` / `dataMovement` / `replacedBytes` 三次一模一样：
-       * **一条撑着结论的依据从未离开产生它的那个函数。**
-       * 这次是写判据时被 `verify:pairing` 那条新用例当场打出来的
-       * （期望 `{CANCELLED:1}`，实际 `{UNSPECIFIED:1, CANCELLED:1}`）。
-       *
-       * 【定】只在「必需 ＋ 没通过 ＋ Verifier 自己没给成因」时附 ——
-       * Verifier 若已经说了，以它的为准（它比这里更接近事实）。
-       * ══════════════════════════════════════════════════════════════════
-       */
+      // 只补全已知的未达成原因，验证器明确给出的原因优先。
       const recordedCause = causeByCall.get(call.toolCallId);
       verifications.push(
         vr.required && vr.status !== "PASSED" && vr.unmetCause === undefined && recordedCause
@@ -828,55 +633,8 @@ export async function* executeBatch(
         detail: vr.detail,
       });
 
-      /**
-       * ── ⑦.5 Artifact 登记 ＋ 第二层 Verification（阶段 3 S8）────────────
-       *
-       * 【定】它排在 Action 级 Verification **之后**、结算之前。
-       *
-       * 顺序不是随意的：两层问的不是同一个问题，而第二层的触发点是
-       * `ArtifactRegistered`（§10.4）—— 产物得先存在、先登记，才谈得上
-       * 「这个产物本身完不完整合法」。
-       *
-       * 【定】工具**没声明** artifact 时这里一步都不做。
-       * 不扫 workspace、不从 output 里猜 —— 见 ProducedArtifact 的说明。
-       */
-      /**
-       * 【定】拒绝登记时给模型的一句话。它必须进 **tool_result**，不能只留在
-       * 事实表里 —— 模型是唯一能把产物挪回 workspace 内的人，而它看不到事实表。
-       * 与 `run_shell` 的 `artifactNote` 是同一条理由（那边在工具内部拼）。
-       */
+      // 写入已经发生。拒绝登记时仍要留下检查失败的事实，不能让模型误以为该重写。
       let artifactNote = "";
-      /**
-       * ── 【定】交付物 containment 闸门（ADR-0012 二次评审 P1-1）─────────────
-       *
-       * 它守的是一条 Runtime 不变量：**`deliveredArtifactIds` 里不许出现
-       * Atlas 无法证明其归属的东西**（§17）。
-       *
-       * 为什么必须在 Runtime 这一层，而不是「让每个工具自己拒」：
-       * `run_shell` 一直拒着（`声明的交付物 … 不在 workspace 内，未登记`），
-       * 而 ADR-0012 放开写边界之后 `write_file` **没跟着拒** —— 于是
-       * 一个 `$HOME` 下的文件被登记、通过 hash 检查（检查器算的是
-       * `resolve(workspaceRoot, record.path)`，而绝对路径会原样返回自己）、
-       * 进 `deliveredArtifactIds`，被冒认成本 Run 的交付物。
-       * 那条代价我自己写在 ADR 里（「UNRESTRICTED 下交付物登记仍限 workspace
-       * 内」），而实现没有兑现它。**逐工具拒 = 下一个加产物的工具再犯一次。**
-       *
-       * 【定】拒绝的形态是「**不登记 ＋ 留一条失败的检查事实**」，
-       * 不是把工具调用报成失败 —— 文件确实写出去了，副作用已经发生，
-       * 报失败会让模型去重写一份已经存在的东西（与下面 catch 那段同一条理由）。
-       * 留失败事实之后，既有的 role 分流规则接手：DELIVERABLE → FAILED、
-       * INTERMEDIATE → COMPLETED_WITH_LIMITS。这里**不发明新的结算语义**。
-       *
-       * 【定】`logicalId` 也要看。它是版本链的身份，一个绝对路径的
-       * logicalId 会把两个 Run 在 `/etc/foo` 上的写并进同一条 lineage。
-       * 只在它**看起来是绝对路径**时才判 —— MCP 之类的工具可以用非路径 id。
-       */
-      /**
-       * 完成信号（ADR-0019 B）。【定】在工具返回的那一刻记下，与 `causeByCall`
-       * 「在事情发生的那一刻写下来，不要事后从文案里猜」同一条纪律 ——
-       * 结算时再从 output 文本里反推，就是在读模型 / 工具的自然语言。
-       * 超时改写用的是展开（见上），所以这个字段不会在那里被丢掉。
-       */
       if (outcome.completionSignal) {
         completionSignals.push({
           ...outcome.completionSignal,
@@ -885,108 +643,10 @@ export async function* executeBatch(
           at: deps.now(),
         });
       }
-      if (outcome.artifact && deps.artifacts) {
-        const a = outcome.artifact;
-        const outsideClaim =
-          a.path !== undefined && !isPathInsideWorkspace(deps.workspaceRoot, a.path)
-            ? a.path
-            : isAbsolute(a.logicalId) && !isPathInsideWorkspace(deps.workspaceRoot, a.logicalId)
-              ? a.logicalId
-              : undefined;
-        if (outsideClaim !== undefined) {
-          artifactChecks.push({
-            artifactId: `art_outside_workspace_${call.toolCallId}`,
-            logicalId: a.logicalId,
-            role: a.role,
-            ok: false,
-            checksRun: [],
-            detail:
-              `声明的交付物 "${outsideClaim}" 落在 workspace 之外，**未登记**。` +
-              `执行特权档位放开的是「命令能写到哪」，不是「什么算本次交付物」——` +
-              `Atlas 只为 workspace 内的产物背书（它之外的东西无法证明是这个 Run 产出的）。` +
-              `要交付就写到 workspace 内再声明一次。`,
-            at: deps.now(),
-          });
-          artifactNote =
-            `\n\n[交付物未登记] "${outsideClaim}" 在 workspace 之外。文件已经写出去了，` +
-            `但它不会计入本次任务的交付物 —— 要交付请写到 workspace 内。`;
-        } else
-        try {
-          const record = await deps.artifacts.register({
-            runId: deps.runId,
-            logicalId: a.logicalId,
-            role: a.role,
-            kind: a.kind,
-            ...(a.path === undefined ? {} : { path: a.path }),
-            content: a.content,
-            ...(a.sourceResourceRef === undefined
-              ? {}
-              : { sourceResourceRef: a.sourceResourceRef }),
-          });
-          yield ev(deps, "ArtifactRegistered", {
-            artifactId: record.artifactId,
-            logicalId: record.logicalId,
-            version: record.version,
-            role: record.role,
-            kind: record.kind,
-            // 事件描述的是**这一次登记动作**的来源；record 上的是内容版本
-            // 首次创建时的来源，两者在复用既有版本时可以不同。
-            ...(a.sourceResourceRef === undefined
-              ? {}
-              : { sourceResourceRef: a.sourceResourceRef }),
-            /**
-             * 【定】这个产物是不是在一个已存在的文件上改出来的 —— 见
-             * `ProducedArtifact.replacedBytes`。不带这个字段 = 它是新建的。
-             *
-             * 它只上事件、不进 outcome：覆盖一个已存在文件完全合法
-             * （重新打包就是），所以它是审计事实而不是结算依据。
-             */
-            ...(a.replacedBytes === undefined ? {} : { replacedBytes: a.replacedBytes }),
-          });
-
-          if (deps.artifactChecks) {
-            const checked = await deps.artifactChecks.check(record, a.content);
-            await deps.artifacts.markVerified(record.artifactId, checked.ok, checked.detail);
-            artifactChecks.push({
-              artifactId: record.artifactId,
-              logicalId: record.logicalId,
-              role: record.role,
-              ok: checked.ok,
-              checksRun: checked.checksRun,
-              detail: checked.detail,
-              at: deps.now(),
-            });
-            yield ev(deps, "ArtifactVerified", {
-              artifactId: record.artifactId,
-              role: record.role,
-              ok: checked.ok,
-              checksRun: checked.checksRun,
-              detail: checked.detail,
-            });
-          }
-        } catch (err) {
-          /**
-           * 【定】登记失败**不改写**工具的执行结果。
-           *
-           * 文件已经写到盘上了，副作用已经发生。因为「登记这一步挂了」
-           * 就把整次调用报成失败，会让模型去重写一份已经存在的产物。
-           * 但它必须留下一条**失败的**检查事实 —— 否则「产物没被验过」
-           * 会在结算时表现成「产物没问题」。
-           */
-          artifactChecks.push({
-            artifactId: `art_unregistered_${call.toolCallId}`,
-            logicalId: a.logicalId,
-            role: a.role,
-            ok: false,
-            checksRun: [],
-            detail: `Artifact 登记或检查失败：${String((err as Error)?.message ?? err).slice(0, 160)}`,
-            at: deps.now(),
-          });
-        }
+      if (outcome.artifact) {
+        artifactNote = yield* registerArtifact(deps, call.toolCallId, outcome.artifact, artifactChecks);
       }
 
-      // ── ⑧ 结算
-      action.stage = "SETTLED";
       if (outcome.ok) {
         const note =
           (vr.status === "FAILED" ? `\n\n[验证未通过] ${vr.detail}` : "") +
@@ -994,41 +654,20 @@ export async function* executeBatch(
           resourceNote;
         settle(
           call.toolCallId,
-          red.text + note,
+          red.value + note,
           vr.status === "FAILED",
           persistedResources.references,
         );
       } else {
-        /**
-         * ── 【定】失败分支也要带上**脱敏后的** output ────────────────────────
-         *
-         * 在此之前这里只发 `renderError(...)`，而 `renderError` 只读
-         * `error.safeMessage` —— 于是一个工具想把「失败的细节」交给模型，
-         * 唯一的通道就是 `safeMessage`。而那个字段的契约写着
-         * 「**已脱敏**，可以展示给用户」（types/error.ts），脱敏管道
-         * （上面第 ⑥ 步）却只处理 `outcome.output`。
-         *
-         * 两件事凑在一起的后果是一条**绕过不变量 13 的通用洞**：任何把外部
-         * 内容放进 `safeMessage` 的工具，那段原文都会未经脱敏落进 transcript
-         * 与下一轮上下文。MCP 工具是第一个真正踩上去的（服务器的 isError
-         * 文本是任意外部内容），但洞不是 MCP 开的。
-         *
-         * 【定】所以处置在这里而不是在某个工具里：工具的正确写法是
-         * 「原文放 output（走脱敏），safeMessage 只写自己生成的话」，
-         * 而那个写法只有在这一行把 red.text 交出去之后才**成立**。
-         *
-         * 对既有工具是 no-op：它们 `ok:false` 时 `output` 本来就是空串。
-         */
-        const detail = red.text.trim() ? `\n${red.text}` : "";
+        // 失败时也只发送脱敏正文。诊断不能代替工具原始输出。
+        const detail = red.value.trim() ? `\n${red.value}` : "";
         settle(
           call.toolCallId,
           renderError(errorOf(outcome, call.name)) + detail + resourceNote,
           true,
           persistedResources.references,
         );
-        if (settlement.onActionFailure === "SKIP_REMAINING") skipRemaining = true;
         haltIfDeclared(def);
-        if (settlement.onActionFailure === "ABORT_BATCH") break;
       }
     }
   } finally {
@@ -1148,6 +787,7 @@ export async function* executeBatch(
     results,
     verifications,
     attempts,
+    rejectedInputs,
     recoveryItems,
     artifactChecks,
     completionSignals,
@@ -1155,372 +795,50 @@ export async function* executeBatch(
   };
 }
 
-/**
- * ToolResult Materialization（§11.4）：小结果 inline，大结果外置 ＋ stub。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】外置必须保留**协议合法的结构化 stub**（§11.5 不变量 5）。
- *
- * 不是把 result 删掉，也不是塞一句「结果太大」—— 前者违反不变量 8
- * （配对断了），后者让模型手里什么都没有。stub 必须同时说明三件事：
- *   · 这次调用**成功了**（否则模型会以为工具挂了并重试）；
- *   · 结果有多大、开头长什么样（preview 让它判断值不值得取回）；
- *   · **怎么取回**（ref ＋ 明确的工具名）。
- *
- * ── 【定】没有取回通路就不要外置 ────────────────────────────────────────
- *
- * 只做 stub 不给 `read_resource`，是**比静默截断更糟的信息阻断**：
- * 静默截断至少给了错误的完整感，阻断是明知有东西而拿不到。
- * 所以 `deps.resources` 不存在时这里原样返回 —— 宁可撞上下文墙，
- * 也不给一个取不回来的 ref。当前装配提供 ResourceStore 与 `read_resource`；
- * 这个分支保留给显式不装配资源能力的嵌入方。
- *
- * ── 阈值为什么不是协议上限 ──────────────────────────────────────────────
- *
- * 【端点·百炼】200KB 的单个 tool_result 被接受、计 34576 token。
- * 端点不会替你把关 —— 超限的代价是撞上下文墙，不是一个 400。
- * 所以阈值来自 `ContextBudgetPolicy.inlineToolResultLimitTokens`，
- * 是**上下文预算决定**的，换端点不改这个数。
- * ══════════════════════════════════════════════════════════════════════
- */
-async function materializeToolResult(
-  text: string,
-  resourceRefs: ResourceReference[] | undefined,
-  deps: BatchDeps,
-  inlineTokensInBatch: number,
-): Promise<{
-  text: string;
-  externalized: boolean;
-  reference?: ResourceReference;
-  failureReason?: string;
-  sizeBytes: number;
-  approxTokens: number;
-}> {
-  const sizeBytes = Buffer.byteLength(text, "utf8");
-  // 本地估算，与 Context 层的 `estimatedTokens` 同一个系数。精确值要发一次
-  // count_tokens，而这里每个 tool_result 都要判一次 —— 不值得。
-  const approxTokens = modelVisibleTokens(text, resourceRefs);
-  const singleLimit = deps.inlineResultLimitTokens ?? 0;
-  const batchLimit = deps.inlineResultsPerBatchLimitTokens ?? 0;
-  const exceedsSingle = singleLimit > 0 && approxTokens > singleLimit;
-  const exceedsBatch = batchLimit > 0 && inlineTokensInBatch + approxTokens > batchLimit;
-
-  if ((exceedsSingle || exceedsBatch) && sizeBytes > MAX_RESOURCE_BYTES) {
-    const failureReason =
-      `工具结果 ${sizeBytes} 字节超过单个 Resource 的 ${MAX_RESOURCE_BYTES} 字节上限；` +
-      `只保留元数据与 preview，没有产生不可用引用。`;
-    return {
-      text: JSON.stringify({
-        status: "RESOURCE_TOO_LARGE",
-        sizeBytes,
-        approxTokens,
-        resourceLimitBytes: MAX_RESOURCE_BYTES,
-        resultRef: null,
-        preview: text.slice(0, 1_200),
-        note: failureReason,
-      }),
-      externalized: false,
-      failureReason,
-      sizeBytes,
-      approxTokens,
-    };
-  }
-
-  if (!deps.resources || (!exceedsSingle && !exceedsBatch)) {
-    return { text, externalized: false, sizeBytes, approxTokens };
-  }
-
-  try {
-    const reference = await deps.resources.put({
-      kind: "text",
-      mediaType: "application/vnd.workagent.tool-result+text; charset=utf-8",
-      label: "完整工具结果",
-      content: text,
-      redactionDisposition: "TEXT_REDACTED",
+/** 写入权限与交付归属分别判定。登记失败时保留真实写入结果，同时给结算留下缺口。 */
+async function* registerArtifact(
+  deps: BatchDeps, callId: string, produced: ProducedArtifact, checks: ArtifactCheckFact[],
+): AsyncGenerator<RunEvent, string> {
+  if (!deps.artifacts) return "";
+  const { workspaceRoot, artifacts } = deps;
+  const { role, kind, content, sourceResourceRef, replacedBytes } = produced;
+  const outside = [produced.path, isAbsolute(produced.logicalId) ? produced.logicalId : undefined]
+    .find((path) => path !== undefined && !isPathInsideWorkspace(workspaceRoot, path));
+  if (outside !== undefined) {
+    const detail = `声明的交付物 "${outside}" 在 workspace 之外，写权限不改变交付范围，未登记。`;
+    checks.push({
+      artifactId: `art_outside_workspace_${callId}`, logicalId: produced.logicalId, role, ok: false,
+      checksRun: [], detail, at: deps.now(),
     });
-    const lines = text.split("\n");
-    const stub = {
-      status: "EXTERNALIZED",
-      reason:
-        `结果约 ${approxTokens} tokens，` +
-        (exceedsSingle
-          ? `超过单条 inline 上限 ${singleLimit}`
-          : `使本批 inline 累计超过 ${batchLimit}`) +
-        `，` +
-        `已外置存放，没有丢失任何内容。`,
-      resultRef: reference.ref,
-      // `ref` 保留为分页工具的直接入参；`resultRef` 明确它不是附属资源。
-      ref: reference.ref,
-      sizeBytes,
-      approxTokens,
-      totalLines: lines.length,
-      // preview 让模型判断值不值得取回，而不是盲取。
-      preview: lines.slice(0, 20).join("\n").slice(0, 1_200),
-      /**
-       * 【定】这条提示必须说清楚**这一份**该怎么翻，不能只讲按行分页。
-       *
-       * 它此前固定写「按行取回，分页语义与 read_file 一致」，而同一个 stub
-       * 报的是 `totalLines: 1` —— 被外置的东西几乎都是一整行 JSON，
-       * 「按行翻」在它上面只有一页。照这条提示做的模型会翻一次就以为到头了，
-       * 或者反复用 start_line 试探。2026-08-28 办公任务实跑的轨迹里两种都出现过。
-       *
-       * 它与 `CommonToolHandler` 的 `line_offset` 透传是同一个 bug 的两半：
-       * 只修透传不修提示，模型仍然不知道该传什么；只修提示不修透传，
-       * 模型传了也没用。**两处必须一起改。**
-       */
-      retrieval:
-        lines.length === 1
-          ? `这份结果是**一整行**。用 read_resource({ ref: "${reference.ref}", line_offset }) ` +
-            `按字符续页：把返回里的 nextLineOffset 原样传回来，直到 truncated 为 false。`
-          : `调用 read_resource({ ref: "${reference.ref}", start_line, limit }) 按行取回；` +
-            `返回里带 nextStartLine / nextLineOffset 时把这两个值原样传回来接着取。`,
-    };
-    return {
-      text: JSON.stringify(stub),
-      externalized: true,
-      reference,
-      sizeBytes,
-      approxTokens,
-    };
-  } catch (err) {
-    /**
-     * 【定】外置失败就 inline，不要把这次调用变成失败。
-     *
-     * 工具已经成功执行了，副作用也已经发生。因为「存不下大结果」而把它
-     * 报成失败，会让模型去重做一件已经做完的事 —— 对非幂等工具就是双写。
-     * 撞上下文墙是可见的、可恢复的；双写不是。
-     */
-    return {
-      text,
-      externalized: false,
-      failureReason:
-        `工具结果外置失败，已回退 inline：` +
-        String((err as Error)?.message ?? err).slice(0, 200),
-      sizeBytes,
-      approxTokens,
-    };
-  }
-}
-
-function modelVisibleTokens(
-  content: string,
-  resourceRefs: ResourceReference[] | undefined,
-): number {
-  return Math.ceil(renderToolResultForModel(content, resourceRefs).length / 2.5);
-}
-
-async function packResourceReferences(
-  text: string,
-  resourceRefs: ResourceReference[],
-  deps: BatchDeps,
-  inlineTokensInBatch: number,
-): Promise<{
-  text: string;
-  resourceRefs: ResourceReference[];
-  indexReference?: ResourceReference;
-  resourceCount: number;
-  approxTokensBefore: number;
-  failureReason?: string;
-}> {
-  const approxTokensBefore = modelVisibleTokens(text, resourceRefs);
-  const exceedsSingle =
-    (deps.inlineResultLimitTokens ?? 0) > 0 &&
-    approxTokensBefore > (deps.inlineResultLimitTokens ?? 0);
-  const exceedsBatch =
-    (deps.inlineResultsPerBatchLimitTokens ?? 0) > 0 &&
-    inlineTokensInBatch + approxTokensBefore >
-      (deps.inlineResultsPerBatchLimitTokens ?? 0);
-  if (!deps.resources || resourceRefs.length <= 1 || (!exceedsSingle && !exceedsBatch)) {
-    return {
-      text,
-      resourceRefs,
-      resourceCount: resourceRefs.length,
-      approxTokensBefore,
-    };
+    return `\n\n[交付物未登记] ${detail}要交付请写到 workspace 内再声明一次。`;
   }
 
+  // 相对和绝对写法共享版本链。非文件产物保留工具定义的键。
+  const path = produced.path === undefined ? undefined : relative(workspaceRoot, resolve(workspaceRoot, produced.path));
+  const logicalId = path ?? produced.logicalId;
   try {
-    /**
-     * 【定】索引按行写（第一行是头，之后每行一条 ref），不写成一整个 JSON 对象。
-     *
-     * 会走到这里的索引按定义就超过了单条 inline 上限，而 `read_resource` 一页最多
-     * 12000 字符。写成一行的话，第一页恰好切在某条 ref 的字符串中间：模型拿到的
-     * 是一段解析不了的半截 JSON，要靠 `line_offset` 跨页把字符串拼回去才能用 ——
-     * 「完整列表可以分页恢复」在字节上成立，对唯一的读者不成立。
-     * 按行写之后分页落在行边界上，**每一页都由完整的条目组成**，读一页用一页。
-     * `verify:resource` F 段走真实的 read_resource 一页页读回，两条性质分开判。
-     */
-    const indexReference = await deps.resources.put({
-      kind: "text",
-      mediaType: "application/vnd.workagent.resource-index+jsonl; charset=utf-8",
-      label: "工具附属 ResourceRefs 索引",
-      suggestedFilename: "resource-reference-index.jsonl",
-      content: [
-        JSON.stringify({
-          type: "RESOURCE_REFERENCE_INDEX",
-          version: 2,
-          resourceCount: resourceRefs.length,
-          layout: "第一行是本行；之后每行一条 ResourceRef（JSON Lines）",
-        }),
-        ...resourceRefs.map((reference) => JSON.stringify(reference)),
-      ].join("\n"),
-      redactionDisposition: "TEXT_REDACTED",
+    const record = await artifacts.register({ runId: deps.runId, logicalId, role, kind, path, content, sourceResourceRef });
+    const { artifactId, version } = record;
+    yield ev(deps, "ArtifactRegistered", {
+      artifactId, logicalId, version, role, kind,
+      // 事件记录本次登记的来源，复用版本不会改写首次创建的来源。
+      ...(sourceResourceRef === undefined ? {} : { sourceResourceRef }),
+      ...(replacedBytes === undefined ? {} : { replacedBytes }),
     });
-    const preview = resourceRefs.slice(0, 3).map((reference) => ({
-      ref: reference.ref,
-      kind: reference.kind,
-      ...(reference.suggestedFilename === undefined
-        ? {}
-        : { suggestedFilename: reference.suggestedFilename }),
-    }));
-    const notice = {
-      status: "EXTERNALIZED_INDEX",
-      resourceIndexRef: indexReference.ref,
-      resourceCount: resourceRefs.length,
-      preview,
-      retrieval:
-        `调用 read_resource({ ref: "${indexReference.ref}" }) 读取完整 ResourceRefs 索引` +
-        `（每行一条；有后续页时把 nextStartLine 原样传回），不要重新执行原工具。`,
-    };
-    return {
-      text: appendResourceIndexNotice(text, notice),
-      resourceRefs: [indexReference],
-      indexReference,
-      resourceCount: resourceRefs.length,
-      approxTokensBefore,
-    };
-  } catch (err) {
-    return {
-      text,
-      resourceRefs,
-      resourceCount: resourceRefs.length,
-      approxTokensBefore,
-      failureReason:
-        `ResourceRefs 索引外置失败，已保留原引用：` +
-        String((err as Error)?.message ?? err).slice(0, 200),
-    };
-  }
-}
-
-function appendResourceIndexNotice(
-  text: string,
-  notice: Record<string, unknown>,
-): string {
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      !("__atlasResourceIndex" in parsed)
-    ) {
-      return JSON.stringify({
-        ...(parsed as Record<string, unknown>),
-        __atlasResourceIndex: notice,
-      });
+    if (deps.artifactChecks) {
+      const { ok, checksRun, detail } = await deps.artifactChecks.check(record, content);
+      await artifacts.markVerified(artifactId, ok, detail);
+      checks.push({ artifactId, logicalId, role, ok, checksRun, detail, at: deps.now() });
+      yield ev(deps, "ArtifactVerified", { artifactId, role, ok, checksRun, detail });
     }
   } catch {
-    // 非 JSON 工具结果用文本附录，原文保持不变。
+    checks.push({
+      artifactId: `art_unregistered_${callId}`, logicalId, role, ok: false, checksRun: [],
+      detail: "Artifact 登记或检查失败，未通过核验。", at: deps.now(),
+    });
+    return "\n\n[交付物未核实] 登记或检查失败，请先查看文件现状。";
   }
-  return `${text}\n\n[Runtime ResourceRefs 已索引]\n${JSON.stringify(notice)}`;
-}
-
-async function persistProducedResources(
-  produced: ProducedResource[],
-  redaction: ToolDefinition["redaction"],
-  deps: BatchDeps,
-): Promise<{
-  references: ResourceReference[];
-  failures: Array<{ label: string; reason: string }>;
-}> {
-  const references: ResourceReference[] = [];
-  const failures: Array<{ label: string; reason: string }> = [];
-  if (produced.length === 0) return { references, failures };
-  if (!deps.resources) {
-    return {
-      references,
-      failures: produced.map((_resource, index) => ({
-        label: `resource #${index + 1}`,
-        reason: "ResourceStorePort 未装配",
-      })),
-    };
-  }
-
-  for (const [resourceIndex, resource] of produced.entries()) {
-    try {
-      // ResourceReference 会进入模型可见轨道，因此文字元数据同样不能绕过脱敏。
-      const redLabel = deps.redaction.redact(resource.label, redaction);
-      const redMediaType = deps.redaction.redact(resource.mediaType, redaction);
-      const redFilename =
-        resource.suggestedFilename === undefined
-          ? undefined
-          : deps.redaction.redact(resource.suggestedFilename, redaction);
-      if (
-        !redLabel.ok ||
-        !redMediaType.ok ||
-        (redFilename !== undefined && !redFilename.ok)
-      ) {
-        throw new Error("Resource 元数据脱敏失败");
-      }
-      const metadata = {
-        mediaType: redMediaType.text.slice(0, 256),
-        label: redLabel.text.slice(0, 500),
-        ...(redFilename === undefined
-          ? {}
-          : { suggestedFilename: redFilename.text.slice(0, 240) }),
-      };
-      if (resource.kind === "text") {
-        if (typeof resource.content !== "string") {
-          throw new Error("text Resource 的 content 不是 string");
-        }
-        const red = deps.redaction.redact(resource.content, redaction);
-        if (!red.ok) throw new Error(red.error?.safeMessage ?? "Resource 文本脱敏失败");
-        references.push(
-          await deps.resources.put({
-            kind: "text",
-            ...metadata,
-            content: red.text,
-            redactionDisposition: "TEXT_REDACTED",
-          }),
-        );
-      } else if (resource.kind === "image") {
-        /**
-         * 模型可见图像（ADR-0013）。字节**不过文本脱敏**（像素脱敏不了），
-         * 处置标记如实写「未脱敏、会发往模型端点」；类型与尺寸由 Store 入库时核验。
-         */
-        if (typeof resource.content === "string") {
-          throw new Error("image Resource 的 content 不是 Uint8Array");
-        }
-        references.push(
-          await deps.resources.put({
-            kind: "image",
-            ...metadata,
-            content: resource.content,
-            redactionDisposition: "IMAGE_NOT_REDACTED_SENT_TO_MODEL",
-          }),
-        );
-      } else {
-        if (typeof resource.content === "string") {
-          throw new Error("binary Resource 的 content 不是 Uint8Array");
-        }
-        references.push(
-          await deps.resources.put({
-            kind: "binary",
-            ...metadata,
-            content: resource.content,
-            redactionDisposition: "OPAQUE_BINARY_NOT_TEXT_SCANNED",
-          }),
-        );
-      }
-    } catch (err) {
-      failures.push({
-        // 原始 label 也来自工具，不能在脱敏失败分支里反过来绕过脱敏。
-        label: `resource #${resourceIndex + 1}`,
-        reason: String((err as Error)?.message ?? err).slice(0, 240),
-      });
-    }
-  }
-  return { references, failures };
+  return "";
 }
 
 /**
@@ -1607,26 +925,7 @@ function recordUnmetRequired(
   }
 }
 
-/**
- * Port 调用的异常收敛。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 在此之前只有 `tools.execute()` 有 try/catch。`effects.resolve()`、
- * `approvalDecider()`、`redaction.redact()`、`verification.verify()`
- * 抛出的异常会**直接穿透 generator**：
- *
- *   · finally 里的 finalize() 照样补齐了 ledger，但那份 ledger 随栈丢弃；
- *   · runLoop() 拿不到 BatchOutcome，合成 result 一条都进不了 transcript；
- *   · Facade 的 status 永久停在 RUNNING。
- *
- * 也就是说：不变量 8 的兜底代码跑了，兜底的结果却没人收 —— 最坏的一种形态，
- * 因为它看起来是有保护的。
- *
- * 这段保护最初是在替换阶段 1 的简单 Port 实现前补上的：早期实现大多会在内部
- * 吞掉异常，因而缺口尚不活跃；可替换实现接入后，异常来源不再受 Runtime 控制。
- * 当前所有 Port 调用仍统一走这里，避免以后换实现时重新出现同一种悬空状态。
- * ══════════════════════════════════════════════════════════════════════
- */
+/** 将端口异常转成可配对的错误。外部异常原文不得进入模型或诊断事件。 */
 type Guarded<T> = { ok: true; value: T } | { ok: false; error: RuntimeErrorRecord };
 
 async function guard<T>(
@@ -1639,7 +938,7 @@ async function guard<T>(
      *
      * UNKNOWN 的语义是「副作用发没发生我们不知道」，它会触发 RecoveryItem、
      * 阻断自动重试、在 resume 时把 Run 停在 RECOVERY_REQUIRED。
-     * 对「工具压根还没执行」的那两个调用点（effects / approval）写 UNKNOWN，
+     * 对工具尚未执行的解析阶段写 UNKNOWN，
      * 等于凭空造出一个需要人工确认的未知状态 —— 谎报的方向恰好是最贵的那边。
      */
     sideEffectState: RuntimeErrorRecord["sideEffectState"];
@@ -1648,7 +947,7 @@ async function guard<T>(
 ): Promise<Guarded<T>> {
   try {
     return { ok: true, value: await fn() };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       error: makeError({
@@ -1658,8 +957,7 @@ async function guard<T>(
         // Port 实现自己抛异常属于配置或代码问题，重试同样的输入不会变好。
         retryability: "AFTER_USER_ACTION",
         sideEffectState: template.sideEffectState,
-        safeMessage:
-          `${template.what}抛出异常：${String((err as Error)?.message ?? err).slice(0, 160)}`,
+        safeMessage: `${template.what}抛出异常，未采用外部错误原文。`,
       }),
     };
   }
@@ -1746,6 +1044,30 @@ function renderError(e: RuntimeErrorRecord): string {
   });
 }
 
+function redactOutput(deps: BatchDeps, def: ToolDefinition, outcome: ToolExecutionOutcome): Guarded<string> {
+  try {
+    const red = deps.redaction.redact(outcome.output, effectiveRedaction(def));
+    if (red.ok) return { ok: true, value: red.text };
+  } catch {
+    // 原始异常可能包含工具正文，统一返回最小诊断。
+  }
+  return { ok: false, error: makeError({
+    code: "REDACTION_FAILED", source: "TOOL_HANDLER", category: "REDACTION", retryability: "NEVER",
+    sideEffectState: outcome.sideEffectState, safeMessage: "脱敏失败，拒绝把原始输出写入任何持久化位置",
+  }) };
+}
+
+function safeDetail(deps: BatchDeps, def: ToolDefinition, detail: string): string {
+  const profile = effectiveRedaction(def);
+  try {
+    const red = deps.redaction.redact(detail, profile.profile === "NONE" ? { profile: "STANDARD" } : profile);
+    if (red.ok) return red.text;
+  } catch {
+    // 脱敏器自己的异常也不能作为诊断原文返回。
+  }
+  return "诊断信息脱敏失败，已省略。";
+}
+
 function ev<T extends RunEvent["type"]>(
   deps: BatchDeps,
   type: T,
@@ -1758,35 +1080,4 @@ function ev<T extends RunEvent["type"]>(
     type,
     payload,
   } as RunEvent;
-}
-
-/**
- * 给审批等待加超时。超时按**拒绝**处置（见 ApprovalPolicySnapshot 的说明）。
- *
- * 不用 AbortSignal：`ApprovalDecider` 是一个 `(action) => Promise` 的窄接口，
- * 给它加 signal 参数会波及所有实现（含验收脚本里的 scripted decider）。
- * 而这里真正要的只是「等不到就当拒绝」，Promise.race 足够表达，
- * 代价是被丢弃的那个 Promise 仍会在后台完成 —— 单进程 CLI 里无害。
- */
-async function withApprovalTimeout(
-  deps: BatchDeps,
-  action: PreparedAction,
-): Promise<ApprovalDecision> {
-  const ms = deps.approvalPolicy.approvalTimeoutMs;
-  if (!ms || ms <= 0) return deps.approvalDecider(action);
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      deps.approvalDecider(action),
-      new Promise<ApprovalDecision>((resolve) => {
-        timer = setTimeout(
-          () => resolve({ approved: false, reason: `审批等待超过 ${ms}ms，按拒绝处置` }),
-          ms,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 }

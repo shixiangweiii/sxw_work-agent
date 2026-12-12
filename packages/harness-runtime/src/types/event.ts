@@ -17,7 +17,7 @@ import type {
   Timestamp,
 } from "./ids.js";
 import type { Continue, Terminal } from "./loop.js";
-import type { ContextFrame } from "./context.js";
+import type { ContextFrame, TokenCount } from "./context.js";
 import type { AppliedBudgetDecision, BudgetCheckpoint } from "../budget/policy.js";
 import type { ExecutionPrivilege, ModelUsage, RunOutcome } from "./run.js";
 import type { RuntimeErrorRecord } from "./error.js";
@@ -197,7 +197,10 @@ export type RunEvent =
   | Ev<"InterjectionAccepted", { content: string }>
   // ratio 一并带上：读 trace 的人不该再去翻 RunSpec 才知道 0.8 这个阈值从哪来。
   | Ev<"BudgetSoftLimitReached", { axis: string; used: number; limit: number; ratio: number }>
-  | Ev<"BudgetHardLimitReached", { axis: string; used: number; limit: number }>
+  | Ev<"BudgetHardLimitReached", {
+      axis: string; used: number; limit: number;
+      context?: Pick<TokenCount, "source" | "accuracy" | "baseTokens"> & { reservedOutputTokens: number; irreducibleTokens?: number };
+    }>
   | Ev<"RecoveryRequired", { items: number }>
   | Ev<"ProgressWarning", ProgressSignal>
   | Ev<"NoProgressDetected", ProgressSignal>
@@ -227,30 +230,8 @@ export type RunEvent =
   | Ev<"InteractionResumed", { pendingToolUses: string[] }>
   | Ev<"ResumeUnpairedToolUse",
       { toolCallId: string; toolName: string; branch: string ; hasPreFingerprint: boolean }>
-  /**
-   * 这个 Run 用过**作用于 transcript 之外状态**的工具（声明 `stateOutsideTranscript`：
-   * 外部 MCP、computer use），而那些外部状态 Atlas 核对不了。
-   *
-   * ══════════════════════════════════════════════════════════════════════
-   * 【定】它必须发：
-   * **一条放行了却没验过的闸门如果不说话，与「验过并通过」事后不可区分。**
-   *
-   * V05 §18.3 要求 resume 检查 Browser Session 是否仍然有效。Atlas 做不到 ——
-   * 登录态活在 MCP 子进程里，是 transcript 之外的隐藏状态（ADR-0011 代价③），
-   * 而协议不提供任何会话身份。跨进程 resume 之后，那可能已经是另一个窗口、
-   * 另一个账号，甚至根本没登录。
-   *
-   * 【定】不硬拒。硬拒会让一个只用过一次 `browser_snapshot` 的长任务
-   * 整个恢复不了，而那次调用可能无关紧要。处置是**如实说「我无法核对」**，
-   * 把判断交给看 Trace 的人。
-   *
-   * `toolNames` 列出冻结快照里的外部工具；`drifted` 是那些在**当前装配**里
-   * 找不到、或身份（schema / description / 档位）已经变了的 ——
-   * 后者在 `npx …@latest` 这种写法下是常规路径，不是边角。
-   * ══════════════════════════════════════════════════════════════════════
-   */
-  | Ev<"ResumeExternalToolsUnverifiable",
-      { toolNames: string[]; drifted: string[] }>;
+  /** 工具契约已核对，但重启前的窗口、登录状态等外部事实无法从 transcript 证明。 */
+  | Ev<"ResumeExternalToolsUnverifiable", { toolNames: string[] }>;
 
 interface EvBase {
   runId: RunId;

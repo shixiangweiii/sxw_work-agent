@@ -5,7 +5,6 @@
 import type {
   ActionBatchId,
   ActionId,
-  AttemptId,
   JsonValue,
   RunId,
   Timestamp,
@@ -166,7 +165,7 @@ export interface VerificationDescriptor {
  *   Atlas 自家工具 —— 只用扁平标量子集（string / number / boolean）。
  *                     由 `verify:tools` B4 段的机械判据钉住，写宽了就翻红。
  *   外部工具（MCP）—— 原样携带服务器给的**完整** JSON Schema，
- *                     Atlas 一个字都不解析，只透传给模型。
+ *                     Atlas 只做能确定的浅层检查，动态键交给声明端校验。
  *
  * ── 为什么是"放开索引签名"而不是"枚举支持哪些构造" ──────────────────────
  *
@@ -202,8 +201,7 @@ export interface JsonSchema {
    * 外部 schema 的其余顶层关键字（`additionalProperties` / `$defs` / `oneOf` / …）
    * 原样保留、原样发给模型。
    *
-   * 其中 `additionalProperties` 是**唯一一个 Atlas 真的会读**的：它按 JSON Schema
-   * 的标准语义决定「`properties` 之外的键要不要丢」。见 `validateAndNormalize`。
+   * 仅扁平封闭对象按 properties 裁剪额外字段，动态组合原样透传。
    */
   [keyword: string]: unknown;
 }
@@ -320,17 +318,7 @@ export interface ToolDefinition {
    * 点击被拒之后照常执行输入，字会打进错误的窗口。Anthropic 的 computer use
    * 规范明确要求「按序执行、遇第一个失败就停、其余回 Not executed」。
    *
-   * ── 【定】它是**逐工具声明**，不是批级开关 ───────────────────────────────
-   *
-   * `BatchSettlementPolicy` 的 `SKIP_REMAINING` 分支早就写在 settle-batch 里，
-   * 而**全仓没有任何生产者**传入非默认值（Spike 1 期间核实）—— 默认
-   * `CONTINUE_REMAINING` 对读文件、搜索这类互不依赖的调用是对的（D-21）。
-   * 批级开关只能在「全停」与「全继续」之间二选一；真正的语义是
-   * 「**这一个**操作失败了，依赖它的后续不该跑」，那是工具的属性。
-   *
-   * 【定】与 `waitsForHumanInteraction` 同一条边界：Runtime 认的是声明，
-   * 不是工具名。
-   * ══════════════════════════════════════════════════════════════════════
+   * 普通读写仍按原顺序尝试，只有声明了依赖关系的操作失败才停止投递后项。
    */
   haltsBatchOnFailure?: boolean;
   /** 外部非幂等操作的结果无法核实时，在模型下一轮之前持久暂停。 */
@@ -382,16 +370,7 @@ export interface ToolSnapshot {
 
 // ────────────────────────────────────────────────────────── Action
 
-export type ActionStage =
-  | "PROPOSED"
-  | "REJECTED_SCHEMA"
-  | "REJECTED_POLICY"
-  | "REJECTED_APPROVAL"
-  | "PREPARED"
-  | "EXECUTING"
-  | "SETTLED";
-
-export interface ProposedAction {
+export interface PreparedAction {
   id: ActionId;
   runId: RunId;
   batchId: ActionBatchId;
@@ -402,49 +381,23 @@ export interface ProposedAction {
    */
   toolCallId: string;
   toolName: string;
-  rawInput: unknown;
-  stage: ActionStage;
-  createdAt: Timestamp;
-}
-
-export interface PreparedAction extends ProposedAction {
   normalizedInput: JsonValue;
   /** Progress Guard 的打转判据之一（另一个是 `resolvedEffect.digest`）。 */
   inputDigest: string;
   resolvedEffect: ResolvedEffect;
-  preparedAt: Timestamp;
 }
 
 export interface ExecutionAttempt {
-  id: AttemptId;
   actionId: ActionId;
   startedAt: Timestamp;
   finishedAt?: Timestamp;
   /** 【定】只有这两个有写入点。执行要么跑完了要么没跑成，没有第三种记录。 */
   status: "SUCCEEDED" | "FAILED";
   sideEffectState: SideEffectState;
-  output?: string;
   error?: RuntimeErrorRecord;
 }
 
 // ─────────────────────────────────────────────────────── ActionBatch
-
-export interface BatchSettlementPolicy {
-  onActionFailure: "CONTINUE_REMAINING" | "SKIP_REMAINING" | "ABORT_BATCH";
-  onApprovalRejected: "SKIP_REMAINING" | "CONTINUE_REMAINING";
-}
-
-/**
- * D-21：默认值依据 query.ts 的实际行为（已核对源码）。
- * runTools() 遍历全部 tool block，不 break、不短路；失败与拒绝在内部变成 tool_result。
- *
- * 任何取值都不影响不变量 8 —— 它只决定后续 Action 的 result 是真实结果还是 SKIPPED，
- * 不决定有没有 result。
- */
-export const DEFAULT_SETTLEMENT: BatchSettlementPolicy = {
-  onActionFailure: "CONTINUE_REMAINING",
-  onApprovalRejected: "CONTINUE_REMAINING",
-};
 
 export interface ActionBatch {
   id: ActionBatchId;
@@ -564,6 +517,8 @@ export type UnmetCause =
    * `COMPLETED_WITH_LIMITS`，那正是诚实的结果。
    */
   | "NO_APPROVAL"
+  /** 恢复时前项待核实，后续必需操作不再投递。 */
+  | "BLOCKED"
   /** Policy 判定越界。 */
   | "POLICY_DENIED"
   /** 工具执行失败或抛异常。 */

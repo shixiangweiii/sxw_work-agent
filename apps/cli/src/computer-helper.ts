@@ -20,7 +20,7 @@ import {
   hardDeniedReason,
   parseComputerFlags,
 } from "@workagent/tools-computer";
-import { DEFAULT_STATE_DIR, REPO_ROOT } from "./compose.js";
+import { DEFAULT_STATE_DIR, REPO_ROOT } from "./paths.js";
 
 const argv = process.argv.slice(2);
 const mode = argv[0];

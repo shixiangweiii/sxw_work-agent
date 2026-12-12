@@ -14,11 +14,12 @@ import type {
   ContextItem,
   ContextTrust,
   TrustSummary,
+  TokenCount,
 } from "../types/context.js";
 import type { ContextMessage } from "../types/transcript.js";
 import type { ExecutionPrivilege, RunHistoryEntry } from "../types/run.js";
 import type { IdGeneratorPort, ModelProtocolPort, ResourceStorePort } from "../ports/index.js";
-import { asId, digest, type ContextFrameId, type ModelInvocationId, type RunId } from "../types/ids.js";
+import { asId, type ContextFrameId, type ModelInvocationId, type RunId } from "../types/ids.js";
 import { compactMessages } from "./compact.js";
 import { imageDimensions, isModelImageMediaType, renderToolResultForModel } from "../types/resource.js";
 import { estimateImageTokens } from "../model/capability/profile-loader.js";
@@ -28,6 +29,7 @@ export interface CompileDeps {
   ids: IdGeneratorPort;
   policy: ContextBudgetPolicy;
   systemPrompt: string;
+  toolSnapshots: ContextFrame["toolSnapshots"];
   history?: RunHistoryEntry[];
   historyOmitted?: number;
   summaryOnly?: boolean;
@@ -111,7 +113,6 @@ export async function compileFrame(
   let frame = buildFrame(working, deps);
   await attachLiveImages(frame, deps);
   let count = await deps.protocol.countTokens(frame);
-  frame.totalTokens = count.tokens;
 
   // ② soft limit 之下：Context Runtime 自治压缩
   if (count.tokens > deps.policy.softInputLimitTokens) {
@@ -175,9 +176,7 @@ export async function compileFrame(
         } catch (err) {
           return {
             status: "CONTEXT_MATERIALIZATION_FAILED",
-            totalTokens: count.tokens,
-            irreducibleTokens: 0,
-            fixedOverheadTokens: deps.fixedOverheadTokens,
+            count,
             compactionApplied: [],
             protocolError:
               `CONTEXT_MATERIALIZATION_FAILED：Compact 恢复索引持久化失败，` +
@@ -195,13 +194,11 @@ export async function compileFrame(
       } catch (err) {
         const cleanup = await discardPreparedCompaction(deps.resources, stagedCompactionRefs);
         return contextMaterializationFailure(
-          deps,
-          count.tokens,
+          count,
           `Compact 新帧计数失败：${String((err as Error)?.message ?? err).slice(0, 180)}` +
             (cleanup ? `；临时 Resource 清理也失败：${cleanup}` : ""),
         );
       }
-      frame.totalTokens = count.tokens;
       compactionApplied.push({
         ...record,
         // 含摘要与 ResourceRef 的真实新帧已经计数；不能拿“只算 kept”的估算冒充。
@@ -210,49 +207,19 @@ export async function compileFrame(
     }
   }
 
-  const irreducible = computeIrreducible(frame, deps, count.accuracy);
-  frame.irreducibleTokens = irreducible;
-
-  /**
-   * ③ hard limit（R-3）。
-   *
-   * ── 修之前这里有三个叠在一起的口径错误 ────────────────────────────
-   *
-   * 1. **可以超限发出。** 只有 `irreducible + fixedOverhead` 也超硬限时才返回
-   *    COMPACTION_INSUFFICIENT，否则**照常 READY 发出去**。而 Compact 永久
-   *    保留全部用户输入、`computeIrreducible()` 又不把它们计入 irreducible ——
-   *    于是「压缩完仍然超硬限」的帧会被当成正常帧发给 Provider。
-   *    超硬限就是超硬限，压不压得动是**下一个**问题。
-   *
-   * 2. **重复相加。** `computeIrreducible()` 起手就是 `sum = fixedOverheadTokens`，
-   *    这里又加了一次。同一笔开销在同一个比较里算了两遍。
-   *
-   * 3. **精确路径上根本不该加。** `fixedOverheadTokens` 是「工具数 × 180」的
-   *    本地估算，而端点的 `count_tokens` 返回值**已经包含**工具定义开销
-   *    （Spike p4 实测：无 tool 15 → 有 tool 374，差 359 就是工具）。
-   *    在精确路径上再扣一次，阈值基准本身就是错的。
-   *
-   * 修法是把三种口径显式分开，见 `computeIrreducible` 的判定表。
-   * 这里只做一件事：**超硬限一律不发**。
-   *
-   * 【定】不再回一个 `irreducibleExceedsHardLimit` 标志位。它带着一整段
-   * 「两种处置在 D-05 里是分开的」的说明，而主循环只读 `status`、
-   * 从来没有第二种处置 —— 一个自称存在的分支比一个缺失的分支更误导。
-   */
+  // 仅以实际计数触发硬限。另报估计受保护部分，避免把它误当成导致停止的输入量。
   if (count.tokens > deps.policy.hardInputLimitTokens) {
     const cleanup = await discardPreparedCompaction(deps.resources, stagedCompactionRefs);
     if (cleanup) {
       return contextMaterializationFailure(
-        deps,
-        count.tokens,
+        count,
         `Compact 后仍超过上下文硬限，且临时 Resource 清理失败：${cleanup}`,
       );
     }
     return {
       status: "COMPACTION_INSUFFICIENT",
-      totalTokens: count.tokens,
-      irreducibleTokens: irreducible,
-      fixedOverheadTokens: deps.fixedOverheadTokens,
+      count,
+      irreducibleTokens: computeIrreducible(frame, deps, count.accuracy),
       compactionApplied: [],
     };
   }
@@ -265,9 +232,7 @@ export async function compileFrame(
     if (stagedCompactionRefs.length === 0) {
       return {
         status: "PROTOCOL_INVALID",
-        totalTokens: count.tokens,
-        irreducibleTokens: irreducible,
-        fixedOverheadTokens: deps.fixedOverheadTokens,
+        count,
         compactionApplied: [],
         protocolError:
           `ModelProtocolPort.validateFrame() 抛出异常：` +
@@ -276,8 +241,7 @@ export async function compileFrame(
     }
     const cleanup = await discardPreparedCompaction(deps.resources, stagedCompactionRefs);
     return contextMaterializationFailure(
-      deps,
-      count.tokens,
+      count,
       `Context 协议校验抛出异常：${String((err as Error)?.message ?? err).slice(0, 180)}` +
         (cleanup ? `；临时 Resource 清理也失败：${cleanup}` : ""),
     );
@@ -286,27 +250,22 @@ export async function compileFrame(
     const cleanup = await discardPreparedCompaction(deps.resources, stagedCompactionRefs);
     if (cleanup) {
       return contextMaterializationFailure(
-        deps,
-        count.tokens,
+        count,
         `Compact 新帧协议非法，且临时 Resource 清理失败：${cleanup}`,
       );
     }
     return {
       status: "PROTOCOL_INVALID",
-      totalTokens: count.tokens,
-      irreducibleTokens: irreducible,
-      fixedOverheadTokens: deps.fixedOverheadTokens,
+      count,
       compactionApplied: [],
       protocolError: validation.violations.join("；"),
     };
   }
 
   return {
+    count,
     status: compactionApplied.length > 0 ? "COMPACTED_READY" : "READY",
     frame,
-    totalTokens: count.tokens,
-    irreducibleTokens: irreducible,
-    fixedOverheadTokens: deps.fixedOverheadTokens,
     compactionApplied,
     compactedMessages: compacted?.messages,
     compactSummary: compacted?.summary,
@@ -404,15 +363,12 @@ async function discardPreparedCompaction(
 }
 
 function contextMaterializationFailure(
-  deps: CompileDeps,
-  totalTokens: number,
+  count: TokenCount,
   detail: string,
 ): ContextFrameOutcome {
   return {
     status: "CONTEXT_MATERIALIZATION_FAILED",
-    totalTokens,
-    irreducibleTokens: 0,
-    fixedOverheadTokens: deps.fixedOverheadTokens,
+    count,
     compactionApplied: [],
     protocolError:
       `CONTEXT_MATERIALIZATION_FAILED：原上下文未替换、COMPACT_BOUNDARY 未提交。${detail}`,
@@ -433,7 +389,6 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
         protocolRole: "ORDINARY",
         content: { type: "text", text: deps.systemPrompt },
       },
-      deps,
     ),
   );
 
@@ -489,7 +444,6 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
           protocolRole: "ORDINARY",
           content: { type: "text", text: UNRESTRICTED_FACT },
         },
-        deps,
       ),
     );
   }
@@ -503,7 +457,6 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
         protocolRole: "ORDINARY",
         content: { type: "text", text: renderTimeFact(deps.timeFactAt, deps.timezone) },
       },
-      deps,
     ),
   );
 
@@ -527,7 +480,7 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
           + "truncated 为真表示摘录有删节，artifacts 仅为曾登记的产物引用。\n"
           + JSON.stringify({ omitted: history.omitted, history: deps.history }),
       },
-    }, deps));
+    }));
   }
 
   for (const m of messages) {
@@ -539,10 +492,8 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
         // 占位，下面立刻由端点声明覆盖
         protocolRole: "ORDINARY" as ContextItem["protocolRole"],
         content: c,
-        protocolGroupId:
-          c.type === "tool_call" || c.type === "tool_result" ? c.toolCallId : undefined,
       };
-      const item = finishItem(partial, deps);
+      const item = finishItem(partial);
       // 【定】档位由端点能力声明给出，不由本模块推断。
       item.protocolRole = deps.protocol.protocolRoleOf(item);
       items.push(item);
@@ -559,7 +510,7 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
         type: "text",
         text: "预算已用尽，用户只授权这一轮文字总结。请根据已有记录说明已完成、已验证、未完成和待确认的事项，不要调用工具或声称整个任务已完成。",
       },
-    }, deps));
+    }));
   }
 
   const frame: ContextFrame = {
@@ -569,8 +520,7 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
     invocationId: asId<ModelInvocationId>(deps.ids.next("inv")),
     endpointProfileVersion: `${deps.protocol.profile.id}@${deps.protocol.profile.observedAt}`,
     items,
-    totalTokens: 0,
-    irreducibleTokens: 0,
+    toolSnapshots: deps.toolSnapshots,
     fixedOverheadTokens: deps.fixedOverheadTokens,
     // 【定】必须同时覆盖推理与正文 —— 实测推理可以吃光整个输出预算，
     // 而接口返回成功、无错误码、内容为空。
@@ -580,10 +530,7 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
     ...(history ? { history } : {}),
     // 由 attachLiveImages() 填。构帧本身保持同步，取图字节是异步的那一步。
     liveImages: {},
-    contentHash: "",
-    createdAt: deps.now,
   };
-  frame.contentHash = hashFrame(frame);
   return frame;
 }
 
@@ -634,25 +581,8 @@ function renderTimeFact(now: number, timezone: string): string {
   );
 }
 
-/**
- * 【定】`Omit` 的键必须是 `ContextItem` 上**真的存在**的字段。
- *
- * 这里此前还 Omit 着一个 `redactionApplied`，而那个字段（恒 `true`、
- * 不变量 13 的名义载体）已经在 2026-08-31 那批删掉了。
- * `Omit<T, K>` 对不存在的 K **不报错**，于是它作为一句失效的声明留了下来 ——
- * 读的人会以为 `ContextItem` 上还有一个跟脱敏有关的字段。
- */
-type PartialItem = Omit<ContextItem, "id" | "contentHash" | "estimatedTokens" | "createdAt">;
-
-function finishItem(p: PartialItem, deps: CompileDeps): ContextItem {
-  const text = renderText(p.content);
-  return {
-    ...p,
-    id: asId(deps.ids.next("ci")),
-    contentHash: digest(text),
-    estimatedTokens: Math.ceil(text.length / 2.5),
-    createdAt: deps.now,
-  };
+function finishItem(item: Omit<ContextItem, "estimatedTokens">): ContextItem {
+  return { ...item, estimatedTokens: Math.ceil(renderText(item.content).length / 2.5) };
 }
 
 function renderText(c: ContextItem["content"]): string {
@@ -771,10 +701,6 @@ function computeIrreducible(
   return sum;
 }
 
-function hashFrame(f: ContextFrame): string {
-  return digest(f.items.map((i) => i.contentHash).join("|"));
-}
-
 // ══════════════════════════════════════════════════════════ 活跃图像（ADR-0013）
 
 /**
@@ -801,7 +727,7 @@ export function liveImageWindowStart(total: number, limit: number, step: number)
 }
 
 /**
- * 给帧装上活跃图像：决定哪些 image ref 还活着、取字节、估 token、改写 hash。
+ * 给帧装上活跃图像：决定哪些 image ref 还活着、取字节、估 token。
  *
  * 【定】端点没有声明 `vision` 时**一张都不装**。图像引用照样以文字出现在
  * tool_result 里（ResourceRefs），模型知道「有过一张截图」但看不到它 ——
@@ -832,7 +758,7 @@ async function attachLiveImages(frame: ContextFrame, deps: CompileDeps): Promise
   for (const { item, ref } of occurrences.slice(start)) {
     const loaded = await deps.resources.readImageForModel(ref);
     if (!loaded || !isModelImageMediaType(loaded.reference.mediaType)) continue;
-    const dims = imageDimensions(loaded.content);
+    const dims = imageDimensions(loaded.content, loaded.reference.mediaType);
     if (!dims) continue;
     const tokens = estimateImageTokens(vision, dims.width, dims.height);
     frame.liveImages[ref] = {
@@ -845,9 +771,5 @@ async function attachLiveImages(frame: ContextFrame, deps: CompileDeps): Promise
       estimatedTokens: tokens,
     };
     item.estimatedTokens += tokens;
-    // 「这张图这一帧是装进去了还是只剩文字」也是帧内容的一部分 —— 必须进 hash，
-    // 否则成批移出那一刻的帧与前一帧会被当成同一个东西。
-    item.contentHash = digest(`${item.contentHash}|img:${loaded.reference.contentHash}`);
   }
-  frame.contentHash = hashFrame(frame);
 }

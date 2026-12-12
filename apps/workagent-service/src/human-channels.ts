@@ -34,8 +34,8 @@ import type {
 import type { HandoffChannel, QuestionChannel } from "@workagent/tools-common";
 import type { ComputerApprovalView } from "@workagent/tools-computer";
 import { describeCloudShellForApproval } from "@workagent/tools-cloud-sandbox";
-import { stripUnsafeDisplayChars } from "../../cli/src/compose.js";
-import type { ApprovalMode } from "../../cli/src/compose.js";
+import { stripUnsafeDisplayChars } from "../../cli/src/execution-policy.js";
+import type { ApprovalMode } from "../../cli/src/execution-policy.js";
 import type { UiPending } from "../../web-api.js";
 
 export type PendingAnswer =
@@ -121,7 +121,8 @@ export class PendingHub {
     });
   }
 
-  private notify(): void {
+  /** 等待卡片或审批状态发生变化，通知已连接的客户端刷新。 */
+  notify(): void {
     for (const fn of this.listeners) fn();
   }
 

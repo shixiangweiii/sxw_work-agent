@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import "./style.css";
 import type { UiConversation, UiStateResponse, UiWorkspace } from "../../web-api.js";
-import { api, currentId, errorText, projectName } from "./api.js";
+import { api, currentId, errorText, projectName, runPath } from "./api.js";
 import { Menu, useMedia } from "./controls.js";
 import { Sidebar, type Dialog } from "./Sidebar.js";
 import { Composer } from "./Composer.js";
@@ -198,6 +198,13 @@ function Workbench({ session, warnings, setWarnings }: {
       {security.length > 0 && <div className="notice warnings" role="alert">
         <CircleAlert /><div>{security.map((text) => <p key={text}>{text}</p>)}</div>
         {warnings.length > 0 && <button className="icon" aria-label="已读项目提醒" onClick={() => setWarnings([])}><X /></button>}
+      </div>}
+      {service.elevatedRunId && <div className="notice warnings" role="alert" data-testid="elevated">
+        <ShieldAlert />
+        <span>本次执行已临时自动批准一般操作，逐次人工确认仍生效。{service.approvalModeId === "AUTO" && "项目当前也开启了自动批准。"}</span>
+        <button className="secondary" onClick={() => void act(
+          runPath(service.elevatedRunId!) + "/revoke-elevation", {},
+        ).catch(() => {})}>撤销临时授权</button>
       </div>}
       {remind && <button className="live-notice" onClick={() => choose(foreground)}>
         <span className="spinner" /><span className="ellipsis">{foreground.title}</span>

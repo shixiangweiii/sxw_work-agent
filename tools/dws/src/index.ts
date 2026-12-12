@@ -96,6 +96,14 @@ function instant(value: unknown): number | undefined {
     : undefined;
 }
 
+// DWS 的零值表示未设置。无效日期必须报错，不能被当作用户批准的“无”。
+function dueTime(value: unknown): number | null {
+  if (value == null) return null;
+  const ms = instant(value);
+  if (ms === undefined) throw new DwsError("待办截止时间无效");
+  return ms === 0 ? null : ms;
+}
+
 export const todoTitleKey = (s: string) => s.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 
 export function createDws(binding: DwsBinding) {
@@ -159,16 +167,10 @@ export function createDws(binding: DwsBinding) {
     if ((detail.taskId ?? detail.todoId ?? detail.id) !== id || detail.subject !== title) {
       throw new DwsError("回读的任务 ID 或标题与创建内容不一致", true);
     }
-    if (due && instant(detail.dueTime) !== Date.parse(due)) {
-      throw new DwsError(
-        "截止时间不一致：预期 " +
-          due +
-          "，实际 " +
-          (instant(detail.dueTime) === undefined
-            ? "缺失或无效"
-            : new Date(instant(detail.dueTime)!).toISOString()),
-        true,
-      );
+    const actual = dueTime(detail.dueTime);
+    if (actual !== (due === undefined ? null : Date.parse(due))) {
+      const received = actual === null ? "未设置" : new Date(actual).toISOString();
+      throw new DwsError(`截止时间不一致，预期 ${due ?? "未设置"}，实际 ${received}`, true);
     }
   };
   const openTasks = async (ctx: ToolExecutionContext) => {
@@ -178,13 +180,13 @@ export function createDws(binding: DwsBinding) {
     const ids = new Set<string>();
     return data.todos.map((item: unknown) => {
       if (!object(item) || !stableId(item.taskId) || ids.has(item.taskId) ||
-        typeof item.subject !== "string" || !item.subject.trim() ||
-        (item.dueTime != null && instant(item.dueTime) === undefined))
+        typeof item.subject !== "string" || !item.subject.trim())
         throw new DwsError("未完成待办字段无效或 ID 重复");
+      const due = dueTime(item.dueTime);
       ids.add(item.taskId);
       return {
         taskId: item.taskId, title: item.subject, status: "OPEN",
-        due_at: item.dueTime == null || instant(item.dueTime) === 0 ? null : new Date(instant(item.dueTime)!).toISOString(),
+        due_at: due === null ? null : new Date(due).toISOString(),
       };
     });
   };

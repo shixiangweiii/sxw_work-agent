@@ -21,21 +21,6 @@ export interface DriftObservation {
   note: string;
 }
 
-/**
- * ── 这里**故意没有** `observations()` ────────────────────────────────────
- *
- * 曾经有：一个 `private seen: DriftObservation[]`，每次 `record()` 往里 push，
- * 外加一个 `observations()` 读它。**两者全仓零消费者** —— 所有调用点
- * （`run-loop` 与 `verify:drift`）读的都是 `observeXxx()` 的返回值。
- *
- * 也就是说它是一个只写不读的累加器，与 `ProgressGuard` 里那个被删掉的
- * `lastProgressAt` 是同一形态：一个只写不读的字段会让下一个人以为
- * 「漂移历史是被留存的」，而事实上漂移的唯一去处是 `EndpointBehaviorDrift`
- * 事件（进 Trace，那条有读者）。
- *
- * 【定】真要「这个 Run 一共漂了几次」，去数 trace 里那个事件，
- * 不要在这里再攒一份内存副本 —— 第二份副本就是第二个可以与另一个矛盾的事实。
- */
 export class DriftDetector {
   constructor(private readonly profile: EndpointCapabilityProfile) {}
 
@@ -69,13 +54,13 @@ export class DriftDetector {
     // 没发出去的开关谈不上生效没生效 —— 这一条同时代替了原来那个入参。
     if (!this.profile.protocol.honorsDisableParallelToolCalls) return null;
     if (count <= 1) return null;
-    return this.record({
+    return {
       field: "protocol.honorsDisableParallelToolCalls",
       declared: "true",
       observed: `发了 disable_parallel_tool_use，仍收到 ${count} 个 tool call`,
       disposition: "RECORD",
       note: "声明可能过期。串行仍由 Runtime 自持保证（D-01），此处不改变行为。",
-    });
+    };
   }
 
   /**
@@ -101,13 +86,13 @@ export class DriftDetector {
     if (this.profile.protocol.validatesToolResultPairing) return null;
     if (error.source !== "MODEL_PROVIDER" || error.category !== "PROTOCOL") return null;
     if (!/tool_?result|tool_?use|tool_?call_?id|unpaired|pair/i.test(error.safeMessage)) return null;
-    return this.record({
+    return {
       field: "protocol.validatesToolResultPairing",
       declared: "false",
       observed: error.safeMessage.slice(0, 160),
       disposition: "FAIL_FAST",
       note: "端点开始校验配对了，声明已过期。继续运行会让后续配对疏漏变成难以定位的硬失败。",
-    });
+    };
   }
 
   /**
@@ -140,7 +125,7 @@ export class DriftDetector {
       const dev = actual === 0 ? 1 : Math.abs(predicted - actual) / actual;
       // 本地补估的量级由 D-4 的系数决定，20% 以内属预期。
       if (dev <= 0.2) return null;
-      return this.record({
+      return {
         field: "tokens.countTokensAccuracy",
         declared: "EXACT（含本地推理块补估）",
         observed: `预估 ${predicted} vs 实际 ${actual}，偏差 ${(dev * 100).toFixed(2)}%`,
@@ -148,11 +133,11 @@ export class DriftDetector {
         note:
           "偏差超出本地补估的预期量级。可能是 D-4 的系数在这个语种/长度上不成立，" +
           "也可能是端点改了推理块的计费方式 —— 需要重跑 probe:reasoning-tokens 才分得清。",
-      });
+      };
     }
     if (predicted === actual) return null;
     const deviation = actual === 0 ? 1 : Math.abs(predicted - actual) / actual;
-    return this.record({
+    return {
       field: "tokens.countTokensAccuracy",
       declared: "EXACT",
       observed: `预估 ${predicted} vs 实际 ${actual}，偏差 ${(deviation * 100).toFixed(2)}%`,
@@ -161,19 +146,10 @@ export class DriftDetector {
         deviation > 0.02
           ? "偏差超过 2%，D-05 的激进 Compact 失去可靠触发点。"
           : "小幅偏差，记录分布备查。",
-    });
+    };
   }
 
-  /**
-   * 观察结果的统一出口。
-   *
-   * 它现在只是把参数原样返回 —— 保留这一跳而不是让三条规则各自 `return {...}`，
-   * 是因为它是**加字段时唯一要改的地方**（比如将来给每条观察打时间戳）。
-   * 曾经它还往一个 `seen[]` 里 push，见类头那段说明。
-   */
-  private record(o: DriftObservation): DriftObservation {
-    return o;
-  }
+
 }
 
 /** fail fast 分支抛出的错误。调用方应终止 Run 而不是吞掉。 */

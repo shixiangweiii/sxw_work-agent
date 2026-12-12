@@ -44,6 +44,7 @@ export interface UiEntryBase {
 
 export interface UiUserMessage extends UiEntryBase {
   kind: "USER_MESSAGE";
+  interjectionId?: string;
   text: string;
   /** 三种来源在界面上要分得开：任务原文 / 运行期插话 / 系统提示（软限、恢复结果）。 */
   origin: "TASK" | "INTERJECTION" | "SYSTEM";
@@ -402,6 +403,8 @@ export interface UiServiceInfo {
    * 那句话为了读着顺改一个字，界面的开关就会静默停在错误的位置上。
    */
   approvalModeId: "CONFIRM" | "DEFAULT" | "AUTO";
+  /** 非空时此执行段对普通动作实际使用 AUTO，逐次人工确认仍生效。 */
+  elevatedRunId?: string;
   /** 同上，第二条轴。**界面上只读** —— 它随 Run 冻结，改它要重启服务。 */
   executionPrivilege: "SANDBOXED" | "UNRESTRICTED";
   /**
@@ -615,7 +618,7 @@ export interface UiRunDetail {
     };
   };
   earlierTurns?: number;
-  earlierInterjections?: Array<{ sequence: number; text: string }>;
+  earlierInterjectionIds?: string[];
   timeline: UiTranscriptEntry[];
   turns: UiTurn[];
   artifacts: UiArtifactRecord[];

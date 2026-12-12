@@ -228,7 +228,7 @@ export async function runSyntheticResourceArchiveCase(): Promise<GraderResult> {
 
   try {
     const generator = composed.runtime.start(
-      composed.makeRunSpec(RESOURCE_ARCHIVE_TASK, "EVAL"),
+      composed.makeRunSpec(RESOURCE_ARCHIVE_TASK, { entry: "EVAL" }),
     );
     let runId = "";
     let item = await generator.next();

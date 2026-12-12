@@ -47,7 +47,21 @@ class WorkspaceModel implements ModelPort {
       toolCalls.push({ name, input, toolCallId: "browser_" + ++this.sequence });
     };
     let text: string;
-    if (previous === "write_file") {
+    // 第一次写入后停在人工接手处，便于第二个视图观察并撤销临时授权。
+    if (blocks.some((b) => b.text?.includes("临时批准测试"))) {
+      if (!previous) {
+        text = "准备第一次写入。";
+        call("write_file", { path: "first.txt", content: "第一次" });
+      } else if (previous === "request_handoff") {
+        text = "准备第二次写入。";
+        call("write_file", { path: "second.txt", content: "第二次" });
+      } else if (blocks.filter((b) => b.type === "tool_use" && b.name === "write_file").length === 1) {
+        text = "请确认继续。";
+        call("request_handoff", { instructions: "请核对", expected_completion: "确认继续" });
+      } else {
+        text = "两次写入已处理。";
+      }
+    } else if (previous === "write_file") {
       text = last?.is_error ? "写入未完成，请检查操作记录。" :
         "整理了 **3 项行动**，首要任务是样品复核。\n\n" +
         "| 截止时间 | 行动项 |\n| --- | --- |\n| 周三 | 复核样品 |\n| 周四 | 确认包装物料 |\n| 周五 | 提交上线清单 |";

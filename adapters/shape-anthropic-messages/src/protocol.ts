@@ -25,18 +25,14 @@ import type {
   ModelRequest,
   RuntimeErrorRecord,
   TokenCount,
-  ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { makeError, renderToolResultForModel } from "@workagent/harness-runtime";
 import { readAnthropicErrorFacts, type AnthropicErrorFacts } from "./error-facts.js";
 
 export interface AnthropicProtocolDeps {
   profile: EndpointCapabilityProfile;
-  tools: ToolSnapshot[];
-  systemPrompt: string;
   /** 端点的 count_tokens 调用。没有该能力时传 undefined。 */
   countTokensFn?: (body: unknown) => Promise<number>;
-  maxOutputTokens: number;
 }
 
 export function createAnthropicProtocol(deps: AnthropicProtocolDeps): ModelProtocolPort {
@@ -58,42 +54,10 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
     const images = this.profile.vision ? frame.liveImages : {};
     const messages = toAnthropicMessages(frame.items, images);
 
-    /**
-     * ── U-9：主动前缀缓存 ────────────────────────────────────────────
-     *
-     * 在此之前全仓没有一处发 `cache_control`，profile 的 `cacheMatching`
-     * 与 `supportsExplicitCacheBreakpoints` 两个字段除类型定义外零消费 ——
-     * 评测报告记录的那 15% 命中率完全来自端点的**隐式**缓存，
-     * Harness 从来没有主动做过任何事。
-     *
-     * 断点一：`tools` ＋ `system` 这一段。它**完全稳定** ——
-     * 实测工具定义固定开销 540 token，加 system 约 640，一个 Run 内一字不变。
-     *
-     * 这也是为什么受信时间事实被刻意放成 messages[0] 而不是拼进 system
-     * （见 context/compile.ts）：拼进去的话这个断点前面的内容每轮都变，
-     * STRICT_PREFIX 下命中率直接归零。决 3 把它冻到执行段级之后，
-     * 连 messages[0] 也在段内稳定了。
-     *
-     * ── 断点二：messages 末尾。【定】这里原先什么都不打，理由是错的 ─────────
-     *
-     * 原注释写的是「会长大的是 messages，而 messages 每轮都在变，
-     * 打在那里没有意义」。**这条推理在 STRICT_PREFIX 下不成立**：
-     * transcript 是**只追加**的，第 N 轮的 messages 是第 N+1 轮的严格前缀。
-     * 「每轮都在变」把「尾部在增长」和「中间被改写」当成了同一件事，
-     * 而前缀缓存要的恰恰只是前者。
-     *
-     * 2026-08-28 办公任务实跑给了量化代价：`cacheReadInputTokens` 在**每个 run 的
-     * 每一次调用**上恒为 3405（就是 tools＋system 这一段），
-     * `cacheCreationInputTokens` 恒为 0，而 `inputTokens` 从 230 涨到 71,334 ——
-     * **对话部分一次都没进过缓存**。题 1 单次 run 累计 billed 420,784，
-     * 而最终上下文只有约 75k：同一份内容被全价重计了约 5.6 倍，
-     * 并直接拉长 prefill 时延，加剧墙钟撞墙。
-     *
-     * 【定】断点打在**最后一个 block** 上、每轮重建，不试图维持一个长命断点：
-     * Compact 会回改历史（剥离推理块），前缀随之改变、缓存失效。
-     * 这是固有代价 —— 也正是"每轮在末尾重新打一个"比"打一个就不动"更合适的原因：
-     * 失效之后下一轮自动重新建立，不需要任何人去管理断点的生命周期。
-     */
+    // 计数、实际请求和重启恢复必须使用同一个系统提示。它已在冻结快照编成的帧上。
+    const system = frame.items.find((item) => item.kind === "SYSTEM_INSTRUCTION")?.content;
+    if (system?.type !== "text") throw new Error("上下文帧缺少系统提示");
+    // 工具和系统提示构成稳定前缀。本次消息的末块是下一轮可复用的第二个断点。
     const wantsBreakpoint = this.profile.context.supportsExplicitCacheBreakpoints === true;
 
     if (wantsBreakpoint && messages.length > 0) {
@@ -106,24 +70,24 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
 
     const body: Record<string, unknown> = {
       model: this.profile.modelId,
-      max_tokens: frame.reservedOutputTokens || this.deps.maxOutputTokens,
+      max_tokens: frame.reservedOutputTokens,
       // 打了断点就得用 block 形式的 system —— 字符串形式挂不上 cache_control。
       system: wantsBreakpoint
         ? [
             {
               type: "text",
-              text: this.deps.systemPrompt,
+              text: system.text,
               cache_control: { type: "ephemeral" },
             },
           ]
-        : this.deps.systemPrompt,
+        : system.text,
       messages,
       stream: true,
     };
 
     // 仅总结的授权只覆盖一次文字答复。计数请求同样不能声明工具。
-    if (!frame.summaryOnly && this.deps.tools.length > 0) {
-      body["tools"] = this.deps.tools.map((t) => ({
+    if (!frame.summaryOnly && frame.toolSnapshots.length > 0) {
+      body["tools"] = frame.toolSnapshots.map((t) => ({
         name: t.definition.name,
         description: t.definition.description,
         input_schema: t.definition.inputSchema,
@@ -180,6 +144,8 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
 
         return {
           tokens: tokens + this.profile.tokens.perRequestBaseTokens + reasoning + images,
+          source: reasoning || images ? "REMOTE_WITH_ESTIMATES" : "REMOTE",
+          baseTokens: this.profile.tokens.perRequestBaseTokens,
           accuracy:
             this.profile.tokens.countTokensAccuracy === "EXACT" && reasoning === 0 && images === 0
               ? "EXACT"
@@ -189,7 +155,8 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
         // 端点侧失败时退回本地估算，而不是让整个帧编译失败。
       }
     }
-    return { tokens: estimateTokens(frame) + this.profile.tokens.perRequestBaseTokens, accuracy: "ESTIMATED" };
+    const baseTokens = this.profile.tokens.perRequestBaseTokens;
+    return { tokens: estimateTokens(frame) + baseTokens, accuracy: "ESTIMATED", source: "LOCAL", baseTokens };
   }
 
   // ──────────────────────────────────────────────────── validateFrame

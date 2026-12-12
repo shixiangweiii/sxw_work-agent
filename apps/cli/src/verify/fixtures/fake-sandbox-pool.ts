@@ -31,6 +31,8 @@ export interface FakePoolOptions {
   }>;
   /** command 调用返回这个 HTTP 状态。 */
   commandStatus?: number;
+  expired?: boolean;
+  cleanup?: "pending" | "lost";
   /** command 调用时让 fetch 自己抛（模拟「请求发出去了、响应没回来」）。 */
   commandUnreachable?: boolean;
 }
@@ -85,7 +87,7 @@ export function makeFakePool(opts: FakePoolOptions = {}): FakePool {
         eg === undefined
           ? { mode: "allowlist", allow_out: [], deny_out: [ALL], rules: {} }
           : eg.mode === "open"
-            ? { mode: "open", allow_out: [], deny_out: ["10.0.0.0/8"], rules: {} }
+            ? { mode: "open", allow_out: [], deny_out: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.100.100.200/32"], rules: {} }
             : { mode: "allowlist", allow_out: eg.allow_out ?? [], deny_out: [ALL], rules: {} };
       const id = `lease-${++seq}`;
       pool.openLeases.add(id);
@@ -94,9 +96,9 @@ export function makeFakePool(opts: FakePoolOptions = {}): FakePool {
         sandbox_id: `sbx-${seq}`,
         state: "ACTIVE",
         source: "ready",
-        created_at: 0,
-        expires_at: 1_000_000,
-        hard_deadline: 2_000_000,
+        created_at: Date.now() / 1000,
+        expires_at: Date.now() / 1000 + (opts.expired ? -1 : Number(req.lease_ttl_s)),
+        hard_deadline: Date.now() / 1000 + 3600,
         egress: desired,
         // 平台回显：默认与下发一致；判据可以用 echoOverride 让它说谎
         egress_platform: pool.opts.echoOverride ?? {
@@ -114,8 +116,9 @@ export function makeFakePool(opts: FakePoolOptions = {}): FakePool {
 
     // ── 归还 ──
     if (method === "DELETE" && rest === "") {
+      if (opts.cleanup === "lost") throw new Error("mock release lost");
       pool.openLeases.delete(leaseId);
-      return json(200, { lease_id: leaseId, state: "RELEASED" });
+      return json(200, { lease_id: leaseId, state: "RELEASED", destroyed: opts.cleanup !== "pending" });
     }
 
     // ── 文件 ──
@@ -141,7 +144,7 @@ export function makeFakePool(opts: FakePoolOptions = {}): FakePool {
       // 真实世界里这是读超时：请求已经送到，命令**可能正在跑**，而我们不知道结果
       if (pool.opts.commandUnreachable) throw new TypeError("fetch failed");
       if (pool.opts.commandStatus) {
-        return new Response(JSON.stringify({ detail: "injected" }), { status: pool.opts.commandStatus });
+        return new Response(JSON.stringify({ detail: "injected " + leaseId }), { status: pool.opts.commandStatus });
       }
       const cmd = String((body as Record<string, unknown>)?.cmd ?? "");
       const e = pool.opts.exec ?? {};

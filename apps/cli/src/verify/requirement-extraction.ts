@@ -54,7 +54,7 @@ import {
 } from "@workagent/harness-runtime";
 import { createAnthropicModelPort } from "@workagent/shape-anthropic-messages";
 import { ARCHIVE_TASK } from "../../../../eval/fixtures/archive-inventory.js";
-import { loadEnv, readEndpointConfig } from "../compose.js";
+import { loadEnv, readEndpointConfig } from "../endpoints.js";
 import { banner, fact, runVerify, section, verdict } from "./harness.js";
 
 /** 每段跑几次。分布比单次有意义 —— 失败率本来就是 1/5 这个量级。 */

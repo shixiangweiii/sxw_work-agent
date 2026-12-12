@@ -57,33 +57,11 @@ export interface ProjectionInput {
 
 // ═══════════════════════════════════════════════════════════ 时间线
 
-/**
- * 把两条轨道投影成一条全序时间线。
- *
- * 【定】**幂等**：同一份输入投影两次逐字一致；分两段投影再按 `id` 合并，
- * 与一次全量投影一致。判据在 `verify:ui` B 段。
- * 这条不是洁癖 —— §23.2 第 2 条要求投影「幂等、至少一次」，
- * 而客户端增量拉取时正是按 `id` 覆盖合并的。id 不稳，同一条会被插两遍。
- */
+/** 两条轨道按序号合并，重复投影及前缀投影中共有条目的 ID 必须稳定。 */
 export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
   const out = new Map<string, UiTranscriptEntry>();
   /** actionId → toolCallId。只有 `ActionProposed` 同时带这两个。 */
   const actionToCall = new Map<string, string>();
-  /**
-   * 插话的权威信号是**事件**，不是消息文本里的前缀。
-   *
-   * transcript 上「用户插话」与「系统提示」都是 `role:user` 的 text 块，
-   * 天然分不开。靠 `startsWith("[执行中插话]")` 认是把 Runtime 的一句
-   * 措辞变成 Layer 2 的解析契约 —— 改一个字，界面就静默错分类。
-   * 用事件的 `content` 反查（消息文本以它结尾）则是**数据对数据**。
-   *
-   * 【定】没有事件流（`--no-trace` 跑的 Run）时这条认不出来，
-   * 界面会把插话显示成系统提示。**如实降级，不猜** —— 缺口登记在 §0.12（S4-3）。
-   */
-  const interjections = input.events
-    .filter((e) => e.type === "InterjectionAccepted")
-    .map((e) => (e.payload as { content: string }).content);
-
   const touch = (
     toolCallId: string,
     seq: number,
@@ -166,12 +144,10 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
 
     const text = joinText(m.content);
     if (text.length === 0) continue;
-    const origin: UiUserMessage["origin"] = !firstUserTextSeen
-      ? "TASK"
-      : interjections.some((c) => text.endsWith(c))
-        ? "INTERJECTION"
-        : "SYSTEM";
-    firstUserTextSeen = true;
+    // 消息来源在 transcript 中冻结，丢失 Trace 或两次输入相同都不影响归属。
+    const origin: UiUserMessage["origin"] = m.origin !== "USER"
+      ? "SYSTEM" : firstUserTextSeen ? "INTERJECTION" : "TASK";
+    if (m.origin === "USER") firstUserTextSeen = true;
     const entry: UiUserMessage = {
       id: `msg:${seq}`,
       kind: "USER_MESSAGE",
@@ -180,6 +156,7 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
       turn: m.turn,
       text,
       origin,
+      ...(m.interjectionId ? { interjectionId: m.interjectionId } : {}),
     };
     out.set(entry.id, entry);
   }
@@ -430,7 +407,7 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
         "ERROR",
       );
     case "InterjectionAccepted":
-      return mk(`插话已排队：${ev.payload.content}`);
+      return mk(`插话已接收：${ev.payload.content}`);
     case "BudgetSoftLimitReached":
       return mk(
         `预算软限 ${ev.payload.axis}：${ev.payload.used} / ${ev.payload.limit}` +

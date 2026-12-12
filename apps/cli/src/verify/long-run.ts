@@ -2,6 +2,7 @@
  * 用真实本地 Service、SQLite 和文件分页，验证长任务能否穿过多次压缩和重启。
  * 只替换模型，既不接真实账号，也不把每次请求长期留在模型替身里。
  */
+import { webCommand } from "./fixtures/web-command.js";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,7 +11,8 @@ import {
 } from "@workagent/harness-runtime";
 import { startService } from "../../../workagent-service/src/server.js";
 import type { UiRunDetail } from "../../../web-api.js";
-import { DEFAULT_TOOLS, workspaceStorage } from "../compose.js";
+import { DEFAULT_TOOLS } from "../compose.js";
+import { workspaceStorage } from "../paths.js";
 import { banner, estimateFromBody, fact, makeUsage, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
 
@@ -85,7 +87,7 @@ async function exercise() {
     const res = await fetch(new URL(path, svc.url), {
       method: body ? "POST" : "GET",
       headers: { Authorization: "Bearer " + svc.token, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: body ? JSON.stringify(webCommand(svc, path, body)) : undefined,
     });
     if (!res.ok) throw new Error(await res.text());
     return res.json() as Promise<T>;
@@ -106,6 +108,7 @@ async function exercise() {
     const page = () => request<UiRunDetail>(path + "?recentTurns=40");
     const samples: number[] = [];
     let interrupted: UiRunDetail | undefined;
+    let interjectionId = "";
     section("A. 真工具逐页读取与服务重启");
     while (svc.host.hasLiveRun()) {
       if (performance.now() - start > 180_000) throw new Error("千轮回归超过 180 秒");
@@ -129,7 +132,7 @@ async function exercise() {
         const t = performance.now();
         const view = await page();
         samples.push(mark.line);
-        if (mark.line === 40) svc.host.interject(runId, "保留分页前的补充说明");
+        if (mark.line === 40) interjectionId = svc.host.interject(runId, "保留分页前的补充说明");
         fact("第 " + mark.line + " 页", "详情 " + Math.round(performance.now() - t) + "ms，响应 " +
           Buffer.byteLength(JSON.stringify(view)) + "B，Trace " + size(trace) + "B，堆 " +
           Math.round(process.memoryUsage().heapUsed / 1_048_576) + "MiB");
@@ -137,7 +140,7 @@ async function exercise() {
     }
     const final = await page();
     const usage = final.snapshot.budgetUsage;
-    const raw = await svc.host.transcriptEntries(runId);
+    const raw = await svc.host.history.transcriptEntries(runId);
     const checks = readRunFacts(raw)?.verifications.length;
     const compactions = raw.filter((r) => r.kind === "COMPACT_BOUNDARY").length;
     const tools = raw.flatMap((r) => r.message?.content.flatMap((b) => b.type === "tool_call" ? [b.toolCallId] : []) ?? []);
@@ -150,7 +153,7 @@ async function exercise() {
     fact("总耗时", Math.round(performance.now() - start) + "ms");
     if (endpoint === "deepseek") {
       // 该声明要求保留工具轮的推理块，刻意缩小夹具的物理上下文，验证不会将其当成可追加的预算。
-      const last = svc.host.eventsSince(runId, 0).findLast((e) => e.type === "BudgetHardLimitReached");
+      const last = svc.host.history.eventsFor(runId, 0).findLast((e) => e.type === "BudgetHardLimitReached");
       fact("上限类别 / 结算", [last?.payload.axis, final.outcome?.kind]);
       // 注入 C1：上下文硬限事件改成 outputTokens，错误地把请求容量标成累计预算。
       verdict(usage.turns > 40 && final.status === "FAILED" && !final.budget.checkpoint &&
@@ -172,10 +175,10 @@ async function exercise() {
     const more = await request<UiRunDetail>(path + "?recentTurns=120");
     const projected = (d: UiRunDetail) => d.timeline.filter((item) => item.kind === "TOOL_ACTIVITY");
     fact("40 轮 / 120 轮 / 全量，工具步骤数", [projected(final).length, projected(more).length, projected(full).length]);
-    // 注入 B0：去掉窗口首个 TurnStarted 定位，前一页的 LoopContinued 会生成多余的第 0 轮。
+    // 注入 B0：去掉窗口首个 TurnStarted 定位会出现第 0 轮，清空 earlierInterjectionIds 会丢失送达证据。
     verdict(final.turns.length === 40 && final.turns[0]?.turn === 961 && more.turns.length === 120 &&
       final.snapshot.messageCount === full.snapshot.messageCount &&
-      final.earlierInterjections?.some((msg) => msg.text.endsWith("保留分页前的补充说明")) === true,
+      final.earlierInterjectionIds?.includes(interjectionId) === true,
     "分页不生成虚假的第 0 轮，不丢失前页已接收的插话，压缩后可见上下文计数与全量一致");
     // 注入 B1：server.ts detail 调用去掉 recentTurns，完整历史仍正确，前台超出窗口。
     verdict(final.earlierTurns === 960 && more.earlierTurns === 880 && !full.earlierTurns &&
@@ -183,15 +186,15 @@ async function exercise() {
       final.cursor === full.cursor && final.snapshot.turnCount === full.snapshot.turnCount &&
       JSON.stringify(projected(final)) === JSON.stringify(projected(full).slice(-39)),
     "工作台只加载选定轮次，明细与完整记录的尾段逐项一致");
-    const allEvents = svc.host.eventsSince(runId, 0);
+    const allEvents = svc.host.history.eventsFor(runId, 0);
     const tail: number[] = [];
     svc.host.subscribe(runId, 0, (e) => tail.push(e.sequence), 37)();
     const since = allEvents.at(-60)?.sequence ?? 0;
     const headers = readFileSync(trace, "utf8").split("\n").filter((s) => s.startsWith('{"kind":"header"')).length;
-    fact("执行段 / 总事件 / 初次回放 / 重连", [headers, allEvents.length, tail.length, svc.host.eventsSince(runId, since).length]);
+    fact("执行段 / 总事件 / 初次回放 / 重连", [headers, allEvents.length, tail.length, svc.host.history.eventsFor(runId, since).length]);
     // 注入 B2：subscribe 忽略 tail，首连将返回全部事件。
     verdict(headers === 2 && allEvents.length > 4096 && tail.length === 37 &&
-      tail.join() === allEvents.slice(-37).map((e) => e.sequence).join() && svc.host.eventsSince(runId, since).length === 59,
+      tail.join() === allEvents.slice(-37).map((e) => e.sequence).join() && svc.host.history.eventsFor(runId, since).length === 59,
     "超过内存缓冲的跨段 Trace 仍可回放，初次订阅限定尾部，重连遵从游标");
   } finally {
     model.reached?.resume();

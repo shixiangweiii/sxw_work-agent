@@ -122,20 +122,6 @@ export const writeFileDefinition: ToolDefinition = {
   recoveryObservation: { requiresPreFingerprint: false },
 };
 
-/**
- * 从路径后缀推产物类型，决定跑哪些 Artifact 级检查器。
- *
- * 【定】只认后缀，**不看内容**。看内容去猜类型的话，一份坏掉的 JSON
- * 会被判成 text 从而跳过 JSON 检查 —— 而那恰恰是最需要被抓住的情况：
- * 检查器会在最该报警的时候安静下来。
- *
- * 【定】实现搬去了 `artifact-checks/artifactKindOf`，这里只留转发（ADR-0010）。
- * 搬家的理由：`run_shell` 也要推 kind，而这张表抄第二份的后果是
- * 两个工具对同一个扩展名跑不同的检查器，**且两边都是绿的**。
- * 它住在检查器旁边是因为 kind 的全部意义就是决定跑哪些检查器。
- */
-const kindOf = artifactKindOf;
-
 // 受限写入只能原子替换目录项，不在可能被替换为链接的旧 inode 上截断或写入。
 async function replaceRegularFile(target: string, content: string, signal: AbortSignal) {
   const temp = target + ".tmp-" + randomUUID();
@@ -213,7 +199,7 @@ export async function executeWriteFile(
               // logicalId 用相对路径：「同一个文件被改了两次」是版本链最自然的来源。
               logicalId: input.path,
               role,
-              kind: kindOf(input.path),
+              kind: artifactKindOf(input.path),
               path: input.path,
               content: input.content,
             },

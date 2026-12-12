@@ -85,8 +85,6 @@ export interface CreateCloudSandboxOptions {
   config: CloudSandboxConfig;
   /** 验收脚本注入假池子用。不传就用全局 fetch。 */
   fetchImpl?: typeof fetch;
-  /** 借用期限（毫秒）。不传按「命令超时 ＋ 5 分钟」算。 */
-  leaseTtlMs?: number;
 }
 
 export function createCloudSandbox(opts: CreateCloudSandboxOptions): CloudSandboxRuntime {
@@ -97,10 +95,7 @@ export function createCloudSandbox(opts: CreateCloudSandboxOptions): CloudSandbo
     requestTimeoutMs: opts.config.requestTimeoutMs,
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   });
-  const handler = new CloudShellHandler({
-    client,
-    ...(opts.leaseTtlMs === undefined ? {} : { leaseTtlMs: opts.leaseTtlMs }),
-  });
+  const handler = new CloudShellHandler({ client });
   const resolvers = new Map<string, TrustedEffectResolver>([
     [`${CLOUD_SHELL_RESOLVER_ID}@${cloudShellDefinition.version}`, new CloudShellEffectResolver()],
   ]);
@@ -116,8 +111,8 @@ export function createCloudSandbox(opts: CreateCloudSandboxOptions): CloudSandbo
     {
       text:
         `☁️ 云沙箱已接入（${opts.config.baseUrl}）：cloud_shell 每次调用借一台一次性 Linux 沙箱，` +
-        `跑完立刻销毁。**默认完全断网**，要联网必须在调用里显式声明域名。` +
-        `⚠️ 它按秒计费，而 Atlas 没有成本预算轴 —— 轮次与工具调用数是仅有的两道闸。`,
+        `跑完归还并核对销毁回执。**默认完全断网**，要联网必须在调用里显式声明域名。` +
+        `⚠️ 它按秒计费，而 Atlas 没有成本预算轴 —— 长任务请另行留意用量。`,
       detail:
         `· 沙箱看不到 workspace：要用的文件写进 inputs（**会离开本机**），要带回的写进 outputs。\n` +
         `· 出网策略由池子下发，Atlas 会读回平台回显核对，对不上就拒绝执行。\n` +

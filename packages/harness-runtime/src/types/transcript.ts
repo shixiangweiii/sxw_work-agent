@@ -30,6 +30,8 @@ export type ContextMessageOrigin = "USER" | "MODEL" | "TOOL" | "RUNTIME";
 export interface ContextMessage {
   role: MessageRole;
   origin: ContextMessageOrigin;
+  /** 插话入队与落库的关联标识，不进入模型文本。 */
+  interjectionId?: string;
   content: ModelContent[];
   /** Runtime Compact 摘要携带的恢复索引；旧摘要被再次压缩时写入新索引形成链。 */
   recoveryIndexRefs?: string[];

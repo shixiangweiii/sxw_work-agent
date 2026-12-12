@@ -22,6 +22,9 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import { pathToFileURL } from "node:url";
+import { webCommand } from "./fixtures/web-command.js";
+import { verifyWorkbenchContract } from "./workbench-contract.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -45,9 +48,11 @@ import { OFFICE_BUDGETS } from "../execution-budgets.js";
 import { RandomIdGenerator } from "@workagent/testkit";
 import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
 import { commonTools } from "@workagent/tools-common";
-import type { UiServiceInfo } from "../../../web-api.js";
+import type { UiServiceInfo, UiRunDetail } from "../../../web-api.js";
 import { appendLogSnapshot, microCaseTools } from "@workagent/micro-cases";
-import { compose, DEFAULT_TOOLS, REPO_ROOT, loadEnv, workspaceStorage, type Composed } from "../compose.js";
+import { compose, DEFAULT_TOOLS, type Composed } from "../compose.js";
+import { REPO_ROOT, workspaceStorage } from "../paths.js";
+import { loadEnv } from "../endpoints.js";
 import {
   projectTimeline,
   projectTurns,
@@ -61,6 +66,10 @@ import { closeServer, startFakeProvider } from "./fixtures/fake-provider.js";
 import { parseComputerFlags } from "@workagent/tools-computer";
 import { FakeGuiDriver, refOf, TEXTEDIT, TERMINAL } from "./fixtures/fake-gui-driver.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
+
+// 与浏览器直接载入同一批原生 ES 模块，避免按源码位置截取函数。
+const inspectorModule = (name: string) =>
+  import(pathToFileURL(resolve(REPO_ROOT, "apps/workagent-ui/public", name + ".js")).href);
 
 const TOKEN = "verify-ui-fixed-token-0123456789abcdef";
 
@@ -220,7 +229,7 @@ async function call(
   const res = await fetch(`http://127.0.0.1:${svc.port}${path}`, {
     method: init?.method ?? "GET",
     headers,
-    ...(init?.body ? { body: JSON.stringify(init.body) } : {}),
+    ...(init?.method === "POST" ? { body: JSON.stringify(webCommand(svc, path, init.body)) } : {}),
   });
   const raw = await res.text();
   let body: Record<string, unknown> = {};
@@ -412,7 +421,7 @@ async function verifyModelSelection(): Promise<void> {
   const post = (path: string, body: object) => call(service, path, { method: "POST", body });
   const submit = (body: object) => post("/api/runs", { task: "核对本次任务模型", ...body });
   const settled = (id: string) => waitFor(async () => {
-    const detail = await service.host.detail(id);
+    const detail = await service.host.history.detail(id);
     return detail && !detail.liveInThisProcess ? detail : undefined;
   });
   const selection = { endpoint: "bailian", modelId: "qwen3.8-flash" };
@@ -487,29 +496,32 @@ async function verifyModelSelection(): Promise<void> {
       // 注入：把 microCaseTools 加回 DEFAULT_TOOLS，三处会一起多出测量工具。
       verdict(advertised && noMeasurement, "日常工具表和系统提示在界面、冻结声明及实际请求上排除了测量工具");
 
-      await runs.createRun({
+      const segment = await runs.createRun({
         runId: legacyId, status: "CANCELLED", now: Date.now(),
         spec: { ...spec, id: asId("rs_old_measurement_fixture"), agentSpec: {
           ...spec.agentSpec, toolSnapshots: [...spec.agentSpec.toolSnapshots, ...microCaseTools],
         } },
       });
+      await segment.release(Date.now());
+      const lengthBefore = (await new SqliteTranscriptStore(db).readAll(legacyId)).length;
       const callsBefore = alternate.messageBodies.length;
       const refused = await post("/api/runs/" + legacyId + "/resume", {});
-      const old = await service.host.detail(legacyId);
+      const old = await service.host.history.detail(legacyId);
       const entries = await new SqliteTranscriptStore(db).readAll(legacyId);
-      fact("旧任务恢复 / 历史状态 / 新写条目", [refused.status, old?.status, entries.length]);
+      fact("旧任务恢复 / 历史状态 / 新写条目", [refused.status, old?.status, entries.length - lengthBefore]);
       // 注入：去掉 Facade 的装配检查，恢复会写入事件并调用模型。
       verdict(refused.status === 409 && microCaseTools.every((tool) => refused.raw.includes(tool.definition.name)) &&
-        old?.status === "CANCELLED" && entries.length === 0 && alternate.messageBodies.length === callsBefore,
+        old?.status === "CANCELLED" && entries.length === lengthBefore && alternate.messageBodies.length === callsBefore,
         "缺少冻结测量工具的旧任务可查，恢复在写入和模型调用前被拒绝");
     } finally {
       db.close();
     }
     // 紧接着提交并完成下一个任务，同时验证拒绝路径释放了前台槽。
-    const second = await submit({ modelSelection: selection, approvalMode: "CONFIRM" });
+    await post("/api/approval-mode", { mode: "CONFIRM" });
+    const second = await submit({ modelSelection: selection });
     const id = String(second.body["runId"]);
     const approval = await nextPending(service, "APPROVAL");
-    const rejected = await submit({ approvalMode: "AUTO" });
+    const rejected = await submit({});
     await post(`/api/runs/${id}/cancel`, {});
     const b = await settled(id);
     const headers = (runId: string) => readFileSync(join(workspaceRoot, ".workagent", "runs", runId + ".jsonl"), "utf8")
@@ -550,7 +562,7 @@ async function verifyModelSelection(): Promise<void> {
     });
     const beforeExtra = primary.messageBodies.length;
     const extra = await post(`/api/runs/${id}/resume`, {});
-    const afterExtra = await service.host.detail(id);
+    const afterExtra = await service.host.history.detail(id);
     fact("恢复环境新增 append_log", `HTTP ${extra.status} · ${extra.body.error ?? afterExtra?.status}`);
     // 注入：只检查当前缺少的测量工具，就会把新增的 append_log 发给模型。
     verdict(extra.status === 409 && extra.raw.includes("append_log") && afterExtra?.status === "CANCELLED" &&
@@ -621,7 +633,7 @@ async function verifyAlternateDesktop(): Promise<void> {
     const modelSelection = { endpoint: "bailian", modelId: "qwen3.8-flash" };
     const started = await post("/api/runs", { task: "用桌面写 Atlas", modelSelection });
     const id = String(started.body.runId);
-    const detail = await svc.host.detail(id);
+    const detail = await svc.host.history.detail(id);
     fact("备用 Run / 内存库详情", `${id} / ${detail?.spec.modelId}`);
     // 注入：备用环境另开 :memory: 连接，公共查询立即读不到这一条。
     verdict(detail?.spec.modelId === modelSelection.modelId &&
@@ -684,6 +696,7 @@ async function main(): Promise<void> {
     "执行事实能不能只靠既有的事件流与注入点投影成界面，而 Runtime 一行不改？",
   );
 
+  await verifyWorkbenchContract();
   await verifyModelSelection();
   await verifyAlternateDesktop();
   if (process.argv.includes("--models")) return;
@@ -1359,7 +1372,7 @@ async function main(): Promise<void> {
       await call(svcAtomic, "/api/runs", { method: "POST", body: { task: "占住前台" } });
       const held = await nextPending(svcAtomic, "HANDOFF");
 
-      // ── P1-2：前台被占住时提交第二个 Run 并选 AUTO
+      // 旧载荷不能在新建任务时改变审批档位。
       const before = String(
         ((await call(svcAtomic, "/api/state")).body["service"] as Record<string, unknown>)[
           "approvalModeId"
@@ -1377,7 +1390,7 @@ async function main(): Promise<void> {
       fact("前台被占住时提交第二个 Run", `HTTP ${rejected.status}`);
       fact("档位（提交前 → 提交后）", `${before} → ${after}`);
       verdict(
-        rejected.status !== 200 && after === before && before !== "AUTO",
+        rejected.status === 400 && after === before && before !== "AUTO",
         "启动失败时**全局档位不变** —— 一个失败的请求不得把正在跑的那个 Run 切成 AUTO",
       );
 
@@ -1391,30 +1404,7 @@ async function main(): Promise<void> {
       const elevated = held ? svcAtomic.host.isRunElevated(held.runId) : true;
       fact("向 HANDOFF 卡片发伪造 APPROVAL", `HTTP ${fake?.status}`);
       fact("那个 Run 被提升了吗", elevated ? "是 ← 失败请求留下了状态" : "否");
-      /**
-       * ── ⚠️ 【定】这条判据测的是**合取**，不是某一道守卫（M4 那次的形态）──────
-       *
-       * 实测过三种注入，结果必须原样记在这里，否则下一个人会以为它能单独
-       * 打死其中一道：
-       *
-       *   只摘 kind 校验          → **不红**（被回滚兜住）
-       *   只摘失败回滚            → **不红**（被 kind 校验挡住）
-       *   两道同时摘             → 翻红 ✅
-       *
-       * 【定】这**不是冗余，是纵深** —— 两道防的是不同的事：
-       *   kind 校验：对着 HANDOFF / QUESTION 卡片发伪造的 APPROVAL；
-       *   失败回滚：卡片在 elevate 与 answer 之间被 abort 清掉（Run 被取消）。
-       * 第二种 kind 校验挡不住，第一种回滚兜得住 —— 它们只是在
-       * 「最终有没有留下提升」这一个可观察量上重合。
-       *
-       * 所以措辞只声称它测得到的那件事：**失败的应答不留下提升**。
-       * 一条不准的 kills 比没有更糟（阶段 3.5 那次的原话）。
-       */
-      verdict(
-        fake?.status === 409 && !elevated,
-        "kind 不匹配的应答返回 409，且**没有留下逐 Run 提升** —— 注意这条测的是" +
-          "「最终不留状态」这个合取：单摘 kind 校验或单摘失败回滚都不会红，两道同摘才红",
-      );
+      verdict(fake?.status === 409 && !elevated, "错误的应答类型在修改本次授权前被拒绝");
 
       // ── P1-3：切到 CONFIRM 必须收回已有的提升
       if (held) svcAtomic.host.elevateRun(held.runId);
@@ -1624,7 +1614,7 @@ async function main(): Promise<void> {
       });
       const baselineRun = await drainEventTypes(
         baseline,
-        baseline.makeRunSpec("G 段夹具", "EVAL"),
+        baseline.makeRunSpec("G 段夹具", { entry: "EVAL" }),
       );
       baseline.db.close();
       const httpEventTypes = (traceLines ?? [])
@@ -1954,7 +1944,7 @@ async function main(): Promise<void> {
         const malformedAuditCalls = projectTurns({
           entries: [],
           events: [
-            ...svcAudit.host.eventsSince(secondRunId, 0)
+            ...svcAudit.host.history.eventsFor(secondRunId, 0)
               .filter((event) => event.type === "TurnStarted")
               .slice(0, 1),
             malformedAuditFailure,
@@ -1990,23 +1980,9 @@ async function main(): Promise<void> {
           ) => void;
           loadModelInvocationAudit: (entry: AuditProbeEntry, force: boolean) => Promise<void>;
         };
-        const lifecycleStart = uiSrc.indexOf("\nfunction bindModelAuditView(");
-        const lifecycleEnd = uiSrc.indexOf("\n\nfunction renderModelAuditPanel(", lifecycleStart);
-        if (lifecycleStart < 0 || lifecycleEnd < 0 || lifecycleEnd <= lifecycleStart) {
-          throw new Error(
-            "verify:ui 无法定位模型审计生命周期源码区间；请同步更新 app.js 标记与 G2 夹具" +
-              `（start=${lifecycleStart}, end=${lifecycleEnd}）`,
-          );
-        }
-        const makeLifecycle = new Function(
-          "S",
-          "api",
-          "renderModelAuditPanel",
-          `${uiSrc.slice(lifecycleStart, lifecycleEnd)}\n` +
-            "return { bindModelAuditView, loadModelInvocationAudit };",
-        ) as (
+        const makeLifecycle = (await inspectorModule("model-audit-view")).createAuditLifecycle as (
           state: AuditProbeState,
-          fakeApi: (path: string, opts?: { signal?: AbortSignal }) => Promise<unknown>,
+          fakeApi: (path: string, opts?: { signal?: AbortSignal; cache?: string }) => Promise<unknown>,
           render: (
             panel: AuditProbePanel,
             call: AuditProbeCall,
@@ -2132,9 +2108,11 @@ async function main(): Promise<void> {
           modelAuditUi: revisionViewer,
         };
         const revisionPaints: AuditPaint[] = [];
+        const requestCache: (string | undefined)[] = [];
         const revisionLifecycle = makeLifecycle(
           revisionState,
-          async () => {
+          async (_path, opts) => {
+            requestCache.push(opts?.cache);
             const next = revisionQueue.shift();
             if (!next) throw new Error("审计生命周期夹具缺少延迟响应");
             return next.promise;
@@ -2166,7 +2144,8 @@ async function main(): Promise<void> {
             revisionEntry.status === "error" &&
             revisionEntry.error === "fixture audit read failed" &&
             revisionPaints.at(-1)?.status === "error" &&
-            uiSrc.includes("cache: \"no-store\"") &&
+            // 将 loadModelInvocationAudit 中的 cache 改为 default，三次重读都将失去保护。
+            requestCache.length === 3 && requestCache.every((mode) => mode === "no-store") &&
             uiSrc.includes("renderLazyJsonDetails") &&
             uiSrc.includes("拼接后的上下文（便于阅读）") &&
             uiSrc.includes("Provider 原始事件（SDK 解码）") &&
@@ -2598,24 +2577,30 @@ async function main(): Promise<void> {
           body: { task: "预算覆盖验收", budgets: { turns: 2 } },
         });
         const bRunId = String(started.body["runId"] ?? "");
-        await waitFor(async () => {
-          const d = await call(svcB, `/api/runs/${bRunId}`);
-          const s = String(d.body["status"]);
-          return s === "COMPLETED" || s === "FAILED" ? true : undefined;
+        let last = "无响应";
+        const settled = await waitFor(async () => {
+          const { body } = await call(svcB, "/api/runs/" + bRunId);
+          last = body.status + " / live=" + body.liveInThisProcess;
+          return body.liveInThisProcess === false ? body : undefined;
         });
-        const detail = await call(svcB, `/api/runs/${bRunId}`);
+        if (!settled) throw new Error("预算触顶后未释放前台，最后状态 " + last);
+        const checkpoint = (settled.budget as UiRunDetail["budget"]).checkpoint;
+        const detail = { body: settled };
+        fact("触顶状态 / 受限项", [last, checkpoint?.blocked]);
         const axes = (detail.body["budgetAxes"] as Array<{ axis: string; used: number; limit?: number }>) ?? [];
         const turnsAxis = axes.find((a) => a.axis === "turns");
         fact("POST 带 budgets:{turns:2}", `HTTP ${started.status}`);
         fact("详情页 turns 轴", `${turnsAxis?.used} / ${turnsAxis?.limit}`);
-        const l1 =
-          started.status === 200 && turnsAxis?.limit === 2 && turnsAxis?.used === 2;
+        // 即便用量仍为 2/2，将 ASK_USER 改成 STOP 后也必须失败。
+        const l1 = started.status === 200 && turnsAxis?.limit === 2 && turnsAxis.used === 2 &&
+          settled.status === "BUDGET_REQUIRED" && !svcB.host.hasLiveRun() && !!checkpoint?.checkpointId &&
+          checkpoint.blocked.join() === "turns";
         verdict(
           l1,
           l1
             ? "界面填的 2 走完 HTTP → RunHost → makeRunSpec → spec.budgets，**并且真的停在第 2 轮**。" +
               "只断言 limit 的话，一个「存下来但不参与判定」的实现也会绿"
-            : `没生效：HTTP ${started.status} · turns ${turnsAxis?.used}/${turnsAxis?.limit}（期望 2/2）`,
+            : `预算检查点不符合预期，状态 ${last}，HTTP ${started.status} · turns ${turnsAxis?.used}/${turnsAxis?.limit}（期望 2/2）`,
         );
 
         /**
@@ -2661,22 +2646,14 @@ async function main(): Promise<void> {
         /**
          * L3：界面上的「秒」与 `RunBudgets` 的毫秒之间那次换算。
          *
-         * 【定】直接从 `app.js` 里把 `fmt` / `unfmt` 抠出来跑，不重写一份 ——
+         * 【定】直接载入浏览器使用的格式化函数，不重写一份 ——
          * 重写一份测的就是这条判据自己，而不是界面上真正在跑的那两个函数。
          *
          * 要防的失败没有任何征兆：「预算」页用 `fmt` 把 600000 显示成 "600s"，
          * 用户照着在表单里填 600，如果 `unfmt` 少了 ×1000 就会得到一个
          * **600 毫秒**的墙钟预算 —— Run 立刻撞墙，而两边都不报错。
          */
-        const uiSrc = readFileSync(resolve(REPO_ROOT, "apps/workagent-ui/public/app.js"), "utf8");
-        const grab = (name: string): string => {
-          const m = uiSrc.match(new RegExp(`\\nfunction ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
-          if (!m) throw new Error(`app.js 里找不到 ${name}()`);
-          return m[0];
-        };
-        const pair = new Function(
-          `${grab("fmt")}\n${grab("unfmt")}\nreturn { fmt: fmt, unfmt: unfmt };`,
-        )() as { fmt(n: number, u: string): string; unfmt(n: number, u: string): number };
+        const pair = await inspectorModule("summary-presentation");
         // 页面上看到什么，就往表单里填什么 —— 填回去必须还是原值。
         const shown = pair.fmt(600_000, "ms");
         const typedBack = pair.unfmt(Number(shown.replace(/[^0-9.]/g, "")), "ms");
@@ -2724,27 +2701,7 @@ async function main(): Promise<void> {
     // ══════════════════════════════════════ M. Run 顶部结果与核心预算摘要
     section("M. Run 顶部摘要：中文解释不改写 Outcome，预算只读冻结轴");
     {
-      /**
-       * 与 L3 一样，直接执行 app.js 里的真实纯函数，而不是在验收里抄一份映射。
-       * 两个锚点把 DOM 渲染函数排除在外，测试只需要 AXIS_LABEL 与 fmt 两个依赖。
-       */
-      const uiSrc = readFileSync(resolve(REPO_ROOT, "apps/workagent-ui/public/app.js"), "utf8");
-      const helperStart = uiSrc.indexOf("\nfunction outcomePresentation(");
-      const helperEnd = uiSrc.indexOf("\nfunction renderRunSummary(", helperStart);
-      const fmtMatch = uiSrc.match(/\nfunction fmt\([^)]*\) \{[\s\S]*?\n\}/);
-      if (helperStart < 0 || helperEnd <= helperStart || !fmtMatch) {
-        throw new Error("app.js 里找不到顶部摘要的纯展示 helper");
-      }
-      const helperSrc = uiSrc.slice(helperStart, helperEnd);
-      const presentation = new Function(
-        "AXIS_LABEL",
-        `${fmtMatch[0]}\n${helperSrc}\nreturn { outcomePresentation, coreBudgetPresentation };`,
-      )({
-        turns: "轮次",
-        modelCalls: "模型调用",
-        toolCalls: "工具调用",
-        activeWallClockMs: "活跃墙钟",
-      }) as {
+      const presentation = await inspectorModule("summary-presentation") as {
         outcomePresentation(outcome: Record<string, unknown>): {
           title: string;
           tone: string;
@@ -2896,17 +2853,7 @@ async function main(): Promise<void> {
        * 如果测试自己再写一份分轮/关联逻辑，两份代码一起错时仍会全绿。
        */
       const uiSrc = readFileSync(resolve(REPO_ROOT, "apps/workagent-ui/public/app.js"), "utf8");
-      const helperStart = uiSrc.indexOf("\nconst TRACE_EVENT_META =");
-      const helperEnd = uiSrc.indexOf("\nasync function copyTraceJson(", helperStart);
-      if (helperStart < 0 || helperEnd <= helperStart) {
-        throw new Error("app.js 里找不到 Trace Inspector 的纯展示 helper");
-      }
-      const helperSrc = uiSrc.slice(helperStart, helperEnd);
-      const traceHelpers = new Function(
-        `${helperSrc}\nreturn { buildTracePresentation, traceEventPresentation, traceEventMatches, ` +
-          `traceTurnMatches, traceUnknownLineMatches, traceStatsEquation, traceRefreshInPlaceAllowed, ` +
-          `traceResponseCanCommit, traceScrollAfterRefresh };`,
-      )() as {
+      const traceHelpers = await inspectorModule("trace-presentation") as {
         buildTracePresentation(lines: Array<Record<string, unknown>>): {
           stats: Record<string, number>;
           segments: Array<{
@@ -3300,8 +3247,8 @@ async function main(): Promise<void> {
     section("B. 投影：确定性、id 稳定、前缀一致（§23.2 幂等）");
 
     const host = svc.host;
-    const entries: TranscriptEntry[] = await host.transcriptEntries(runId);
-    const events = host.eventsSince(runId, 0);
+    const entries: TranscriptEntry[] = await host.history.transcriptEntries(runId);
+    const events = host.history.eventsFor(runId, 0);
     fact("两条轨道", `transcript ${entries.length} 条 / 事件 ${events.length} 条`);
 
     const t1 = projectTimeline({ entries, events });
@@ -3380,7 +3327,7 @@ async function main(): Promise<void> {
     );
 
     const snapshot = detail["snapshot"] as { budgetUsage: Record<string, number> };
-    const inspected = await host.inspectFor(runId);
+    const inspected = await host.history.inspectFor(runId);
     verdict(
       JSON.stringify(snapshot.budgetUsage) === JSON.stringify(inspected?.budgetUsage),
       "界面拿到的预算数字与 `runtime.inspect()` **逐字一致** —— 服务不重算（不得绕过 #6）",

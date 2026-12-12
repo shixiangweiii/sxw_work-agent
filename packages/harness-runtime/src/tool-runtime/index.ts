@@ -38,6 +38,8 @@ export class ToolRegistry {
   }
 }
 
+const FLAT_SCHEMA_KEYS = new Set(["type", "properties", "required", "additionalProperties", "description", "title", "$schema"]);
+
 export interface SchemaValidation {
   ok: boolean;
   normalized?: JsonValue;
@@ -76,7 +78,7 @@ export function validateAndNormalize(
   const out: Record<string, JsonValue> = {};
 
   for (const key of schema.required ?? []) {
-    if (input[key] === undefined) {
+    if (!Object.hasOwn(input, key) || input[key] === undefined) {
       const got = Object.keys(input);
       return fail(
         `缺少必需字段 "${key}"。收到的字段：${got.length > 0 ? got.join(", ") : "（无）"}`,
@@ -87,44 +89,16 @@ export function validateAndNormalize(
   const declared = schema.properties;
   for (const [key, prop] of Object.entries(declared ?? {})) {
     const v = input[key];
-    if (v === undefined) continue;
+    if (!Object.hasOwn(input, key) || v === undefined) continue;
     const mismatch = typeMismatch(prop.type, v);
     if (mismatch) return fail(`字段 "${key}" ${mismatch}`);
     out[key] = v as JsonValue;
   }
 
-  /**
-   * ── 【定】`properties` 之外的键，按 **JSON Schema 的标准语义**处置 ────────
-   *
-   * 标准里 `additionalProperties` 缺省是**允许**。所以：
-   *
-   *   additionalProperties === false  → 丢弃（schema 明确说了"就这些"）
-   *   其余一切（含缺省、含 properties 整个缺席）→ **原样保留**
-   *
-   * ── 这条改过一次，原来的写法是"一律丢弃"，而那是一个真实缺陷 ──────────
-   *
-   * 原注释写着：「发给模型的就是服务器给的那份原 schema，所以『未声明』
-   * 在两种工具上是同一个意思：模型编出来的字段」。
-   *
-   * **那句话只有在 `properties` 完整覆盖所有参数时才成立**，而这恰恰是一个
-   * 需要**解析过 schema** 才能下的判断。根级 `$ref` / `oneOf` /
-   * `additionalProperties` / `patternProperties` 形态的 schema 把参数表达在
-   * 别处，此时"未声明"的意思是"Atlas 看不懂它声明在哪"，不是"模型编的"。
-   * 一律丢弃的后果：模型传 `{region:"cn"}`，下游收到 `{}`，
-   * **校验通过、无任何报错、模型无从发现自己的意图被改写了**。
-   *
-   * 【定】用标准关键字而不是给外部工具开分支：两类工具走**同一条规则**，
-   * Runtime 因此不需要知道"有 MCP 这回事"。自家工具想要严格，就在自己的
-   * schema 里显式写 `additionalProperties: false`（`verify:tools` B4 段钉着）——
-   * 把"我要严格"说出来，比让它做一个隐式默认要诚实。
-   */
-  if (schema["additionalProperties"] === false) return { ok: true, normalized: out };
-
-  for (const [key, v] of Object.entries(input)) {
-    if (declared && Object.prototype.hasOwnProperty.call(declared, key)) continue;
-    if (v === undefined) continue;
-    out[key] = v as JsonValue;
-  }
+  // 只有扁平、封闭且能枚举全部字段的声明才允许裁剪。动态键、组合和引用交由声明端验证。
+  const enumerable = Object.keys(schema).every((key) => FLAT_SCHEMA_KEYS.has(key));
+  if (schema.additionalProperties !== false || !enumerable) return { ok: true, normalized: input as JsonValue };
+  if (schema.required?.some((key) => !Object.hasOwn(out, key))) return fail("必需字段未在封闭声明中定义");
   return { ok: true, normalized: out };
 }
 

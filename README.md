@@ -1,6 +1,6 @@
 # WorkAgent
 
-自建生产级 Agent Harness。学习导向，个人使用。
+用于个人研究和日常办公的 Agent Harness。重点是执行可观察、中断可恢复、交付能核实。
 
 **2026-12-12 · 阶段 4 已开展第二个办公案例。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
 
@@ -37,8 +37,12 @@ npm run dev -- --task "看看根目录里有什么，然后写一份 summary.txt
 - 每个普通任务是一条对话。首个 Run 的 ID 也是对话 ID，原有独立 Run 可直接查看。已完成或失败后追问会新建 Run。取消或中断后通过「恢复执行」续跑原 Run，待核实的外部操作需要明确的人工决策。归档后需先取消归档。受限的会后跟进预设保留独立执行边界。
 - 每次追问按同一项目和对话选取最近 6 次执行。每次保留首条用户消息、最近 3 条插话（各 512 字符）、末次回复（2,048 字符）和最近 4 条产物引用（各 256 字符）。详情标明截断和省略数量。原始记录仍可浏览。旧工具参数、推理原文、单次授权不会作为历史协议重放。
 - 这些摘录作为低信任参考块和当次任务分开，随 RunSpec 一并冻结，参与预算计算。更换模型前请注意历史内容也会发送到新端点。Trace 记录引用的 Run 编号及截断数量。文件预览按登记编号读取，磁盘内容变化时会提示。
-- `GET /api/state` 返回活动项目的 `conversations`，`runs` 仍是最近 50 次及当前执行。`POST /api/runs` 可带 `conversationId` 与 `activeWorkspaceId` 追问，返回 `runId`、`conversationId`。`PATCH /api/conversations/:id` 可改 `title` 或 `archived`，改名和归档写入项目的 `.workagent/conversations.json`。
-- 两个 Web 视图在提交、恢复、更改审批方式和应答时携带 `expectedApprovalMode` 和 `activeWorkspaceId`。其他标签页改变了项目或审批档位时，服务返回 409，请重新核对。全局审批档位对接下来的操作生效，切换工作区时回到服务启动值。执行沙箱只能通过启动参数设置。
+- `GET /api/state` 返回活动项目的 `conversations`，`runs` 仍是最近 50 次及当前执行。`POST /api/runs` 可带 `conversationId` 在当前项目中追问，返回 `runId`、`conversationId`。`PATCH /api/conversations/:id` 可改 `title` 或 `archived`，改名和归档写入项目的 `.workagent/conversations.json`。
+- 从 `GET /api/state` 读取项目、审批和预算快照。提交新任务必须带 `activeWorkspaceId`、`expectedApprovalMode`、`expectedBudgetVersion`。单独调用 `POST /api/approval-mode` 修改档位。提交任务不再接受旧字段 `approvalMode`。
+- 恢复、预算决策、切换审批方式和应答都要带项目 ID 及预期审批方式，应答另带对应 `runId`。插话与取消要求项目 ID，保存偏好必须带预算版本。损坏的请求拒绝执行，目标已变化时刷新确认。插话回执按 ID 匹配，同一句可以多次发送。
+- 两个视图显示全局档位和当前 Run 的临时自动批准状态，可撤销。更换项目回到服务启动时的档位。执行权限只能在启动时设置。
+- 工作区按真实目录登记，拒绝根目录、用户主目录和指向它们的别名。切换前先校验目标。写入注册表使用短时 `.lock`，若进程异常终止留下锁文件，先核对文件中的进程号及有无其他写入者。
+- 恢复沿用冻结的提示和工具顺序。工具增删、声明变化、执行权限或端点身份不符时明确拒绝。当前 RunSpec 必须含预算策略。升级前请先结束旧任务，缺少策略的历史快照不做迁移。
 
 ### 模型配置
 
@@ -103,8 +107,15 @@ MCP 工具档位只能来自人写的配置，不读取服务器自述的 `annot
 
 浏览器任务推荐使用 `npm run ui`：Service 在多个 Run 和 workspace 切换之间复用同一个 MCP
 进程。相应代价是 MCP 的 cwd 固定在 Service 启动时的 workspace；切换 workspace 后，MCP
-写出的相对路径文件仍落在原目录。CLI 会在单次命令结束时关闭 MCP。当前工具结果通道只接文本；
-image/resource 块不会进入上下文，但会明确提示模型发生了丢弃。
+写出的相对路径文件仍落在原目录。CLI 会在单次命令结束时关闭 MCP。文本进入结果通道，支持的图片、音频、内嵌资源会生成资源引用。链接只保留元数据，不主动下载。
+
+### 一次性云沙箱
+
+在 `.workagent-state/cloud-sandbox.json` 配置 `baseUrl` 和按需使用的 `apiKey`，或用 `--cloud-sandbox-config <path>` 指定。启动只校验配置，首次执行 `cloud_shell` 时借用。云上只能看到明确上传的文件。使用受信任的池时才考虑 `trustUploadsToPool`。
+
+默认断网。执行前核对平台网络回显、剩余租期和硬截止时间，取消后停止新的投递和写回，归还使用独立超时。输入只接受单链接普通文件，单文件上限 48 MiB，单批 96 MiB。每个输出最多接收 256 MiB。指定 `artifact_path` 时必须把它列在 `outputs`，未取回会记录必需项失败。如果中断后只能确认部分文件已经写回，恢复时会暂停并等待人工核实。
+
+`cleanup` 分开报告实例确认销毁（DESTROYED）、租约已结束但销毁待确认（RELEASED）、归还未确认（UNCONFIRMED）。命令投递后结果不明或清理失败时，先核对池中状态，避免重放非幂等命令。跨仓离线样本由 FC 项目的 `scripts/lease_contract_sample.py` 生成，验证时将其标准输出与 [七组响应样本](apps/cli/src/verify/fixtures/lease-contract.json) 逐字节比较。真实联调的 `npm run probe:cloud-live` 会消耗云资源，不在常规验收中。
 
 ### 本机钉钉待办（DWS CLI）
 
@@ -120,7 +131,7 @@ image/resource 块不会进入上下文，但会明确提示模型发生了丢�
 
 缺省关闭。启动时查本地版本、账号及已启用命令的契约。`read` 可查询本人今天到期的待办和本人全部未完成待办，例如“查询我今天到期的钉钉待办，在当前工作区生成 Markdown 摘要”。`read-write` 再开放给自己创建待办，支持带时区的截止时间。改配置后重启服务。一个服务使用一个钉钉账号，可切换本地工作区。恢复旧 Run 需要匹配原账号、工具集及二进制版本。
 
-DWS 在宿主机使用已登录的身份。这些专用工具约束自身调用，通用 shell 继续执行原审批与沙箱策略。任务 ID、标题、截止时间和状态可进入当前模型与本地请求审计。每次创建都有独立的确认卡，AUTO 模式也要人工批准。远端可能已创建而结果不明时，Run 显示 `RECOVERY_REQUIRED`，依据任务 ID 或钉钉客户端实际状态核实，再从 CLI 或 Web 选择继续或取消。继续不会重新提交旧的创建。
+DWS 在宿主机使用已登录的身份。这些专用工具约束自身调用，通用 shell 继续执行原审批与沙箱策略。任务 ID、标题、截止时间和状态可进入当前模型与本地请求审计。每次创建都有独立的确认卡，AUTO 模式也要人工批准。回读同时核对 ID、标题及截止时间。未设置截止时间时发现远端有日期，同样需要人工核实。远端可能已创建而结果不明时，Run 显示 `RECOVERY_REQUIRED`，依据任务 ID 或钉钉客户端实际状态核实，再从 CLI 或 Web 选择继续或取消。继续不会重新提交旧的创建。
 
 ### Case 02 会后跟进
 
@@ -141,7 +152,7 @@ npm run meeting -- --workspace /path/to/meeting --dws-config .workagent-state/dw
 npm run ui -- --workspace /path/to/meeting --dws-config .workagent-state/dws.local.json
 ```
 
-工作台在新任务输入框的「＋」菜单选择「会后跟进 · 钉钉待办」，白盒使用对应的勾选项。选中后可预览固定的任务说明。预设只在 DWS 读写模式和沙箱开启时可用。切换工作区后重新选择。API 提交时传 `meeting: true` 和从 `GET /api/state` 读取的 `activeWorkspaceId`，省略自由文本。工作区变化返回 HTTP 409，防止旧标签页提交到其他目录。普通自由文本任务仍使用完整的日常工具表。
+工作台在新任务输入框的「＋」菜单选择「会后跟进 · 钉钉待办」，白盒使用对应的勾选项。选中后可预览固定的任务说明。预设只在 DWS 读写模式和沙箱开启时可用。切换工作区后重新选择。API 在新任务必填字段之外传 `meeting: true`，省略自由文本。工作区变化返回 HTTP 409，防止旧标签页提交到其他目录。普通自由文本任务仍使用完整的日常工具表。
 
 预设只允许读这四个文件、写后两份产物，只能取回本 Run 的资源。Shell、桌面、云沙箱、MCP 不进入该 Run。Web 服务已配置的 MCP 进程仍会在服务启动时运行。计划须先核验，拟新增行格式为 `- [ ] 标题 | 2027-01-18T16:00:00+08:00`，无截止时间用「无」。审批不接受同批多笔、同一 Run 已拒绝的标题或与计划不符的时间。清单查询失败后，本次跟进停止创建。受限装配还会检查同名项，另一客户端仍可能在最后的查询与创建之间并发写入。恢复时沿用原模型、DWS 和预设，CLI 使用 `npm run meeting -- --workspace ... --dws-config ... --resume <runId>`。遇到 `RECOVERY_REQUIRED` 先人工核对远端，再决定继续或中止。
 
@@ -171,14 +182,14 @@ npm run verify:langfuse -- --live
 
 | `--approval` | 含义 |
 |---|---|
-| `default`（默认） | **自动放行** workspace 内、非 IRREVERSIBLE 的写；不可逆操作与 EXECUTE 仍逐次问 |
+| `default`（默认） | 工作区内可逆写入、断网且不上传文件的云命令可自动批准。显式信任池时可自动批准断网上传。开网云命令、本机命令及不可逆写入要确认 |
 | `confirm` | 每一个**需要审批的**操作都问（不做有限自动放行）。注意读操作与 `fetch_url` 在任何档位下都不问 —— 那是决 3 的设计，换来的是三条护栏 |
 | `auto` | 一般操作自动批准；需要逐次人工确认的操作（如创建钉钉待办）仍询问，Policy 和沙箱边界仍生效 |
 
 | `--sandbox` | 含义 |
 |---|---|
 | `on`（默认） | `run_shell` 只能写 workspace 与本次调用的 `$TMPDIR`；**越界写由 Policy 直接拒绝** |
-| `off` | 无沙箱：可写任意路径、可联网、越界写改为走审批。**凭证读禁与 env 白名单仍在** |
+| `off` | 放开工作区写入范围及联网限制，越界写入走审批。仍通过 macOS Seatbelt 限制凭证读取，并使用环境变量白名单 |
 
 审批档位**运行中随时可改**（界面上的选择器，或终端审批提示里的 `a` = 本次 Run 不再问）；
 执行特权**随 RunSpec 冻结**，改它要重启，换一档 resume 会被 §18.3 第三维闸门拒绝。
@@ -288,7 +299,7 @@ TTY 也可在提示时输入 `+10`、`turns=5,modelCalls=5`、`summary`、`unlim
 
 `GET /api/state` 提供 `budgetDefaults`、`budgetMode` 和 `budgetVersion` 等服务信息。新任务与保存设置时带 `expectedBudgetVersion`。预算决策通过 `POST /api/runs/:id/budget` 传入 `activeWorkspaceId`、`expectedApprovalMode`、`checkpointId` 及 `decision`（EXTEND / SUMMARY / UNLIMITED / STOP）。EXTEND 可传 `increments`，UNLIMITED 可传 `guardFailures`。过时或重复的检查点返回冲突。授权记录通过 SQLite 事务与状态一起写入，保留原始 RunSpec 及决策前后额度。预算授权不改变审批方式和沙箱。
 
-工作台默认读取最近 40 轮，按需加载更早步骤。白盒保留完整执行记录。Trace 是诊断来源，恢复使用 SQLite。工作台与白盒都可追溯调整时间、修订号及检查点。已登记文件若在暂停后发生变化，预算卡会提示原验证状态失效。
+工作台默认读取最近 40 轮，按需加载更早步骤。内存保留近期 8 次已结束执行的回退数据，较早的诊断依赖落盘 Trace。白盒保留完整执行记录。Trace 是诊断来源，恢复使用 SQLite。工作台与白盒都可追溯调整时间、修订号及检查点。已登记文件若在暂停后发生变化，预算卡会提示原验证状态失效。
 
 ### 其余入口
 
@@ -321,7 +332,7 @@ RUNNING 敲一句话回车 = 插话；等审批时回车 = 应答；等接管时
 
 ---
 
-## 30 条验收脚本
+## 本地验收脚本
 
 不写单测（D-25）。验收以**可运行脚本**交付，输出可读证据供人判断，与 Spike 0 的探针形态一致。
 
@@ -333,11 +344,13 @@ npm run verify:budget-cli          # CLI 子进程与本地回环 Provider
 npm run verify:budget-workspace    # 双视图浏览器预算流程
 npm run verify:long-run            # 1,000 轮、重启、压缩、分页与回放
 npm run verify:long-context        # DeepSeek 协议保留上下文硬限
-npm run verify:all                 # 30 条脚本，每条打印可读证据与判据合计
+npm run verify:all                 # 运行全部已注册脚本，每条打印可读证据与判据合计
 ```
 
 | 脚本 | 挂了意味着 |
 |---|---|
+| `verify:runtime-regression` | 截断回复、首轮中断、批内恢复、审批、混合缺口、计量、重复拒绝、脱敏或图片元数据验证退化 |
+| `verify:eval` | 错配清单、缺少提示或日志的反例通过，或零次试验被判通过 |
 | `verify:endpoint-profile` | 端点能力声明没落地，换端点仍需改主循环 |
 | `verify:pairing` | 消息级恢复下的批内配对代价比预估更大 |
 | `verify:resume` | 恢复粒度选错了 —— 这是删掉纯 Kernel 的主要理由 |
@@ -373,9 +386,7 @@ npm run verify:all                 # 30 条脚本，每条打印可读证据与�
 
 `verify:scenarios -- --live` 与 `verify:drift -- --live` 用真实端点跑，**花钱，不在 `verify:all` 里**。
 
-**判据必须有判别力。** 一条永远成立的断言不是判据，是装饰 —— 这是收口批的主要教训：
-84 条全绿里有 4 条什么都没测（详见 CLAUDE.md「收口修复批次」）。新增判据要能指出
-「改坏哪一行会让它翻红」，并在实施时真跑一次。
+**判据必须有判别力。** 每个新断言都要说明改坏哪一行会失败，并实际运行反例。归档评测要求文件和字节数对应。无法判断的排版保留给人工核验，不自动计为通过。显式 `-n` 和 `--live` 必须带正整数次数。
 
 Eval 层（不复用生产结算路径，§24.1【定】）：
 
@@ -399,7 +410,7 @@ while (true) {
   ⓪ 排空 Interject 队列
   ① 编译 ContextFrame（Resource 外置 → 可恢复 Compact → 协议校验）
   ② 调模型（流式，delta 直接 yield）
-  ③ 无 tool call → 结算 outcome，具名 Terminal 退出
+  ③ 核对流和回答的完整性，无工具调用时按执行事实结算
   ④ 执行 ActionBatch（串行，每个 call 恰好一个 result）
   ⑤ 构造完整的下一个 LoopState，写明 transition.reason
 }
@@ -433,7 +444,9 @@ tools/dws/                   本机钉钉待办、契约探测与回执核验
 tools/cloud-sandbox/         一次性云沙箱租约和出网校验
 cases/meeting-actions/       Case 02 任务说明、文件范围与审批前置检查
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root ＋ 终端入口 ＋ 30 条验收脚本 ＋ 一次性探针
+apps/cli/src/compose.ts      装配、恢复检查与 RunSpec 创建
+apps/cli/src/                endpoints、execution-policy、paths、system-prompts、redaction 各自管理一项规则
+apps/cli/                    Composition Root ＋ 终端入口 ＋ 本地验收脚本 ＋ 一次性探针
 apps/workagent-service/      ★阶段 4。Layer 2：投影 / Runtime Host / 三条人机通道 / HTTP ＋ SSE
 apps/web-api.ts              浏览器和 Service 的纯类型 HTTP 契约
 apps/workagent-ui/src/       Layer 1 工作台，React + TypeScript，Vite 构建到 dist/
@@ -463,7 +476,7 @@ apps/workagent-ui/public/    白盒检查器，构建时原样复制，入口 /i
 这条管道只保证证据可恢复、可原样落盘；它不引入 Planner、任务级 Completion Gate，
 也不把任何站点、正文选择或目录规则写进生产 Runtime。
 
-### 边界 grep：编号 1…15、共 16 条规则（有机械判据）
+### 边界检查
 
 ```bash
 npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 apps/cli/src/verify/boundaries.ts）
@@ -480,17 +493,18 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | 7 | 阶段 3.5：沙箱与命令解析不得进 Runtime / 适配器 |
 | 8 | ★阶段 4：**UI 不得依赖任何后端模块**（检查源码、依赖清单和共享 HTTP 契约） |
 | 9 | ★阶段 4：**Layer 2 不得推进执行语义**（不写状态、不起循环、不结算 outcome） |
-| 10 | ★阶段 4：**模型产出不得走 `innerHTML`**（审批面板是 EXECUTE 唯一的人工边界） |
+| 10 | ★阶段 4：**模型产出不得走 `innerHTML`** |
 | 11 | ★阶段 4 收口：**界面不得用内联 `style` 属性** —— 它会被自己的 CSP 静默丢弃，八条预算轴曾因此全部渲染成满格 |
 | 12 | ★ADR-0011：**MCP 客户端不得进 Runtime / 适配器**；协议与进程管理属于工具域 |
 | 13 | ★阶段 4：界面高度不得用“视口减写死常数”计算；MCP notice 让顶栏换行后该假设会失效 |
 | 14 | Resource / Context 生产模块不得含合成归档 Eval 的站点、目录或固定数量语义 |
 | 15 | ★ADR-0013：**屏幕与输入（驱动、助手、坐标换算）不得进 Runtime / 适配器**；Runtime 只认识「模型可见的图像资源」 |
+| 16 | 云沙箱客户端、租约和工具协议只在工具侧实现 |
 
 前两条是研究问题「端点差异能否被完全挡在主循环之外」的机械判据。
 判据要区分**注释、类型定义与真实依赖** —— 这些文件里到处在引用规则本身，
 所以照抄原始 grep 命令会假红，权威形态是 `verify:tools` A 段（它过滤注释行，
-并对第 6b 条做 canary 注入实测）；MCP 边界的判别力由 `verify:mcp` A 段验证，
+扫描路径错误时直接失败，并对第 6b 条注入实际 Case 导入）；MCP 边界的判别力由 `verify:mcp` A 段验证，
 阶段 4 的 UI 边界由 `verify:ui` A 段验证。
 
 第 7 条与第 4 / 6 条同源但形态不同：`run_shell` 的诱惑不是 import 工具包，
@@ -506,7 +520,6 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 |---|---|
 | 二进制 Resource 不做文本扫描，按不透明本地字节保存 | 事件明确记录 `OPAQUE_BINARY_NOT_TEXT_SCANNED`；只允许批准后原样物化 |
 | 基于进展的「还活着」判定（进展是批结算时才排空的） | 需先把工具执行改成 generator |
-| `requiredCapabilities` 逐工具零消费 | bugfix 阶段接授权层，或删掉 |
 | Web 入口同时只允许一个前台 Run（接管/提问通道不带 runId） | 需先扩 Runtime 侧接口，等真实并发场景 |
 | MCP 仅支持本地 stdio；resources/prompts/OAuth 与远程传输未实现 | 出现真实服务器需求时扩协议面 |
 | MCP resource link 只保留链接元数据，不主动拉取链接目标 | 出现需要递归获取的真实服务器需求时再扩协议面 |

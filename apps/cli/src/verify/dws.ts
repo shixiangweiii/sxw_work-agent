@@ -1,4 +1,5 @@
 /** DWS 接入的本地验收。子进程、SQLite 与 Web 审批走真实入口，DWS 和模型使用夹具。 */
+import { webCommand } from "./fixtures/web-command.js";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import {
@@ -14,7 +15,9 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { NullTraceSink, asId, type ApprovalDecider, type RunEvent, type RunId } from "@workagent/harness-runtime";
-import { prepareDwsTools, compose, REPO_ROOT, type ApprovalMode, type Composed } from "../compose.js";
+import { prepareDwsTools, compose, type Composed } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
+import { type ApprovalMode } from "../execution-policy.js";
 import { interactiveApproval } from "../main.js";
 import { StdinChannel } from "../stdin-channel.js";
 import { startService, type RunningService } from "../../../workagent-service/src/server.js";
@@ -80,7 +83,7 @@ async function api(svc: RunningService, path: string, body?: object) {
   const res = await fetch("http://127.0.0.1:" + svc.port + path, {
     method: body ? "POST" : "GET",
     headers: { Authorization: "Bearer " + svc.token, "Content-Type": "application/json" },
-    ...(body ? { body: JSON.stringify(body) } : {}),
+    ...(body ? { body: JSON.stringify(webCommand(svc, path, body)) } : {}),
   });
   return { status: res.status, data: (await res.json()) as Record<string, any> };
 }
@@ -518,11 +521,12 @@ async function runCases() {
   // 单行反例：把 run-loop 的 mustRecover 固定为 false，失联后模型会继续运行。
   if (group("unknown")) {
     const states: unknown[] = [];
-    for (const mode of ["lost", "wrong-id", "wrong-title", "wrong-due", "missing-id", "undated", "conflicting-error"]) {
+    for (const mode of ["lost", "wrong-id", "wrong-title", "wrong-due", "missing-id", "undated", "unexpected-due", "conflicting-error"]) {
       control(mode === "undated" ? "wrong-id" : mode);
       const before = writes();
       const readsBefore = log().filter((r) => r.argv[1] === "+due-today").length;
-      const write = mode === "undated" ? call(create, { title }) : createCall();
+      // 回读只核对带截止时间的输入时，远端意外加上的日期不会被发现。
+      const write = mode === "undated" || mode === "unexpected-due" ? call(create, { title }) : createCall();
       const { c, model } = newRun(dws, [{ toolCalls: [write, call(today)] }, done]);
       try {
         const { result, events } = await start(c);
@@ -554,7 +558,7 @@ async function runCases() {
     expected(
       "失联和错误回读暂停，跳过同批后续读取，拒绝非法决策，人工继续不重发旧动作",
       states,
-      Array.from({ length: 7 }, () => ["RECOVERY_REQUIRED", true, true, 2, 1, "COMPLETED_WITH_LIMITS"]),
+      Array.from({ length: 8 }, () => ["RECOVERY_REQUIRED", true, true, 2, 1, "COMPLETED_WITH_LIMITS"]),
     );
     control();
   }
@@ -580,7 +584,12 @@ async function runCases() {
       }
       const id = asId<RunId>(readFileSync(join(work, "crashed-run"), "utf8"));
       // 在恢复之前读，防止恢复时追加的下一轮预算把上一轮丢失的事实遮住。
-      const { c } = newRun(dws, [done], human, work);
+      // worker 在 slow-read 窗口冻结了 1000ms 限额，恢复端也要装配同一工具契约。
+      const installed = window === "slow-read" ? { ...dws, snapshots: structuredClone(dws.snapshots) } : dws;
+      if (window === "slow-read") {
+        installed.snapshots.find((tool) => tool.definition.name === create)!.definition.timeoutPolicy.timeoutMs = 1000;
+      }
+      const { c } = newRun(installed, [done], human, work);
       const snapshot = await c.runtime.inspect(id);
       c.db.close();
       const budget = snapshot?.budgetUsage;
@@ -588,10 +597,11 @@ async function runCases() {
         workspaceRoot: work,
         endpoint: "bailian",
         registryFile: join(root, window + "-registry.json"),
-        composeOverrides: { dws, modelPortOverride: new ScriptedModelPort([done]) },
+        composeOverrides: { dws: installed, modelPortOverride: new ScriptedModelPort([done]) },
       });
       try {
         const res = await api(svc, "/api/runs/" + id + "/resume", {});
+        if (res.status >= 300) throw new Error("恢复被拒绝 " + window + " HTTP " + res.status + " " + res.data.error);
         const detail = await until(async () => {
           const d = (await api(svc, "/api/runs/" + id)).data;
           return ["COMPLETED", "RECOVERY_REQUIRED", "FAILED", "CANCELLED"].includes(d.status) ? d : undefined;

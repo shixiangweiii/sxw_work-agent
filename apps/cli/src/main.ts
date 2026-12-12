@@ -55,29 +55,31 @@ import {
   autoGrantVerdict,
   type AutoGrantOptions,
   BUDGET_VALUE_FLAGS,
-  compose,
-  DEFAULT_STATE_DIR,
-  ENDPOINT_SELECTIONS,
-  endpointChoices,
-  defaultCloudSandboxConfigPath,
-  defaultMcpConfigPath,
-  prepareDwsTools,
   describeModes,
   fullAccessWarning,
   parseApprovalMode,
   parseBudgetFlags,
   parseSandboxArg,
-  gitProvenance,
-  hostOf,
-  parseEndpointArg,
-  REPO_ROOT,
-  resolveDbPath,
   stripUnsafeDisplayChars,
-  workspaceStorage,
   type ApprovalMode,
   type AutoGrantVerdict,
+} from "./execution-policy.js";
+import { compose, prepareDwsTools, gitProvenance } from "./compose.js";
+import {
+  DEFAULT_STATE_DIR,
+  defaultCloudSandboxConfigPath,
+  defaultMcpConfigPath,
+  REPO_ROOT,
+  resolveDbPath,
+  workspaceStorage,
+} from "./paths.js";
+import {
+  ENDPOINT_SELECTIONS,
+  endpointChoices,
+  hostOf,
+  parseEndpointArg,
   type EndpointChoice,
-} from "./compose.js";
+} from "./endpoints.js";
 import { assertKnownArgs, argValue, RUN_VALUE_FLAGS } from "./entry-args.js";
 import { FileTraceSink } from "./trace/file-sink.js";
 import { finishRendering, renderEvent } from "./render.js";
@@ -147,19 +149,7 @@ interface Args {
    * 在用户那里完全不可区分。
    */
   cloudSandboxConfig: string;
-  /**
-   * 预算限额覆盖，按 axis id（`{ turns: "40" }`）。
-   *
-   * 起因是实测 Run `run_6c3fec671ceb`：八条轴里**只有 `turns` 撞了墙**
-   * （18/20），其余七条全部宽裕（活跃墙钟 35%、billed token 39%），
-   * 而 `maxTurns` 是全仓唯一调不动的东西 —— `compose.ts` 写死
-   * `budgets: DEFAULT_BUDGETS`，CLI 与界面都没有入口。
-   * 又一次「装配完成 ≠ 可达」（前三次：`interject` / `resume` / `--endpoint`）。
-   *
-   * 【定】这里存的是**原始字符串**，不在 parseArgs 里转数字：
-   * 合法性由 `applyBudgetOverrides` 一处判定，命令行与 HTTP 请求体
-   * 因此走同一条判据，而不是"命令行严一点、接口松一点"。
-   */
+  /** 保留原始字符串，CLI 和 Web 共用 applyBudgetOverrides 校验。 */
   budgets: Record<string, string>;
   budgetDecision?: BudgetDecision;
   /**
@@ -242,7 +232,7 @@ function parseArgs(argv: string[]): Args {
   /**
    * 【定】`--endpoint` 受**枚举约束**，拼错立刻失败。
    *
-   * 校验在 `compose.ts` 里（那是全仓唯一写死端点名的地方），`eval/suite`
+   * 校验在 `endpoints.ts` 里，`eval/suite`
    * 调的是同一个函数 —— 抄一份的话，两个入口的枚举迟早会不一致。
    */
   const endpoint = parseEndpointArg(argv);
@@ -361,7 +351,7 @@ export function interactiveApproval(
    */
 
   /**
-   * 【定】档位判定住在 Composition Root（`compose.ts` 的 `autoGrantVerdict`），
+   * 【定】档位判定住在 Composition Root（`execution-policy.ts` 的 `autoGrantVerdict`），
    * 终端与 Web 两个入口**共用同一份**。
    *
    * 阶段 4 之前它是这里的一个闭包 —— 只有终端能用。Web 入口再抄一份的直接后果是
@@ -423,7 +413,7 @@ export function interactiveApproval(
        */
       if (executionPrivilege() === "UNRESTRICTED") {
         console.log(
-          `  \x1b[31m无沙箱（UNRESTRICTED）：这条命令可写任意路径、可联网，` +
+          `  \x1b[31mUNRESTRICTED：命令可写工作区外、可联网，` +
             `直接作用在这台机器上\x1b[0m`,
         );
         console.log(`  仍然生效：读不到凭证文件（.env / .ssh / .aws）`);
@@ -982,7 +972,7 @@ async function main(): Promise<void> {
       }) as typeof gen;
     } else {
       console.log();
-      const spec = composed.makeRunSpec(args.task, "CLI", undefined, newBudget);
+      const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget });
       traceTask = spec.input.task;
       traceTimezone = spec.agentSpec.timezone;
       traceExecutionPrivilege = executionPrivilegeOf(spec.agentSpec);
@@ -1228,7 +1218,7 @@ function terminalQuestion(
 /**
  * 把**模型产出的文本**变成可以安全打进终端的形式。
  *
- * 【定】判定与字符类都在 `compose.ts` 的 `stripUnsafeDisplayChars()` 里，
+ * 【定】判定与字符类都在 `execution-policy.ts` 的 `stripUnsafeDisplayChars()` 里，
  * 终端与浏览器**共用同一份**。阶段 4 收口批提出来的理由是实测：
  * Web 审批面板用 textContent 挡住了 HTML 注入，却原样保留了 Unicode 双向
  * 与零宽字符 —— 一条闸门只覆盖了两个入口中的一个，而没被覆盖的那个

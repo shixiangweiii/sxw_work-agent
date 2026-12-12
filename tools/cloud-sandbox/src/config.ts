@@ -9,14 +9,10 @@
  *   这里放那里是因为它是**部署配置** —— 池子地址与调用方 Key 属于这台机器
  *            怎么接那个服务，与「正在做哪个项目」无关。
  *
- * ── 【定】配了连不上就**启动失败**，没配就当没有这个工具 ────────────────
- *
- * 照 ADR-0011：降级成「少几个工具」的失败形态特别难查 —— 同一句任务昨天
- * 能跑云沙箱今天不能，而 Run 照常跑到底，最后告诉你「我做不了那件事」。
+ * 配置内容无效时启动失败。连接推迟到首次借用，以免启动就占用沙箱。
  */
 
 import { readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
 
 export interface CloudSandboxConfig {
   /** 池子的基地址，例如 http://127.0.0.1:8000 */
@@ -119,9 +115,4 @@ function positive(v: unknown, dflt: number, name: string, source: string): numbe
     throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的 ${name} 必须是正整数毫秒数`);
   }
   return v;
-}
-
-/** `.workagent-state/cloud-sandbox.json` 的绝对路径。 */
-export function defaultConfigPath(stateDir: string): string {
-  return isAbsolute(stateDir) ? resolve(stateDir, CONFIG_FILENAME) : resolve(process.cwd(), stateDir, CONFIG_FILENAME);
 }

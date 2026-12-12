@@ -59,6 +59,7 @@ export class ProgressGuard {
           : digest(result.content)
         : undefined;
       return {
+        batchIndex: action.batchIndex,
         name: action.toolName,
         input: action.inputDigest,
         effect: action.resolvedEffect.digest,
@@ -68,9 +69,13 @@ export class ProgressGuard {
         plan: def.contextCheckpoint === "PLAN",
       };
     });
-    const business = samples.filter((s) => !s.plan);
+    const all = [
+      ...samples,
+      ...outcome.rejectedInputs.map((r) => ({ ...r, external: false, plan: false })),
+    ].sort((a, b) => a.batchIndex - b.batchIndex);
+    const business = all.filter((s) => !s.plan).map(({ batchIndex: _, ...sample }) => sample);
     // 只读外部状态可能在等页面加载，沿用纯观察重置规则。只改计划则计作同一种动作。
-    if (!samples.length || (business.length > 0 && business.every((s) => s.external))) {
+    if (!all.length || (business.length > 0 && business.every((s) => s.external))) {
       this.state = { recent: [] };
       return this.state;
     }
@@ -82,8 +87,8 @@ export class ProgressGuard {
       if (!stop && !repeatedTail(recent, period, NO_PROGRESS_THRESHOLD - 1)) continue;
       if (!stop && repeatedTail(recent.slice(0, -1), period, NO_PROGRESS_THRESHOLD - 1)) break;
       this.state.pending = {
-        toolName: samples.map((s) => s.name).join("+"),
-        inputDigest: digest(JSON.stringify(samples.map((s) => s.input))),
+        toolName: all.map((s) => s.name).join("+"),
+        inputDigest: digest(JSON.stringify(all.map((s) => s.input))),
         cycleLength: period,
         repeats: stop ? NO_PROGRESS_THRESHOLD : NO_PROGRESS_THRESHOLD - 1,
       };

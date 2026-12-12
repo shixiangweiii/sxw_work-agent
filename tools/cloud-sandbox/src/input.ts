@@ -1,12 +1,4 @@
-/**
- * `cloud_shell` 的入参解析。**resolver / handler / 审批面共用这一份。**
- *
- * 【定】三处各解析一遍的后果不是重复，是**分叉**：审批面上显示「断网」而
- * 实际跑的是白名单，或者 resolver 数出 2 个 inputs 而 handler 传了 3 个 ——
- * 而两边都不会报错。`fs-common.ts` 的 `writeBoundaryRefusal` 收敛成一份，
- * 是同一条纪律。
- */
-
+/** 【场景工具】办公文件转换、代码执行、聊天分析共用输入，审批、判定和投递必须读取同一规则。 */
 import type { JsonValue } from "@workagent/harness-runtime";
 
 /** 出网档位。`label` 进 digest 与审批面，必须是规范化后的。 */
@@ -24,13 +16,7 @@ export function parseLines(raw: JsonValue | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
-/**
- * 解析 `network`。
- *
- * 【定】**认不出来的一律按 `none` 处理**，不报错也不放行。
- * 失败方向固定在保守侧：模型拼错一个档位名，后果应该是「这次没网、命令失败、
- * 它看得见」，而不是「悄悄开了全网」。
- */
+/** 未传网络参数时断网。除显式档位外，字符串按以逗号分隔的白名单交池端校验。 */
 export function parseNetwork(raw: JsonValue | undefined): NetworkSpec {
   if (typeof raw !== "string") return { kind: "none", allow: [], label: "none" };
   const v = raw.trim().toLowerCase();
@@ -73,7 +59,7 @@ export function parseInput(
     inputs: parseLines(raw.inputs as JsonValue),
     outputs: parseLines(raw.outputs as JsonValue),
     network: parseNetwork(raw.network as JsonValue),
-    timeoutMs: Math.min(Math.max(1_000, t), maxTimeoutMs),
+    timeoutMs: Math.min(Math.max(1_000, Math.trunc(t)), maxTimeoutMs),
     ...(typeof raw.artifact_path === "string" && raw.artifact_path.trim()
       ? { artifactPath: raw.artifact_path.trim() }
       : {}),

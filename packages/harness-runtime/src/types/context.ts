@@ -8,13 +8,13 @@
 
 import type {
   ContextFrameId,
-  ContextItemId,
   ModelInvocationId,
   RunId,
   Timestamp,
 } from "./ids.js";
 // 纯类型循环引用（transcript.ts 反过来引本文件的 ModelContent）。
 // import type 会被完全擦除，不产生运行期依赖环。
+import type { ToolSnapshot } from "./tool.js";
 import type { ContextMessage } from "./transcript.js";
 import type { ModelImage, ResourceReference } from "./resource.js";
 
@@ -77,17 +77,12 @@ export type ModelContent =
     };
 
 export interface ContextItem {
-  id: ContextItemId;
   kind: ContextItemKind;
   source: ContextSource;
   trust: ContextTrust;
   protocolRole: ContextProtocolRole;
-  /** 同组的项构成不可拆分单元。一个 tool_call 与其 result 属于同一组。 */
-  protocolGroupId?: string;
   content?: ModelContent;
-  contentHash: string;
   estimatedTokens: number;
-  createdAt: Timestamp;
 }
 
 /**
@@ -105,9 +100,9 @@ export interface ContextFrame {
   invocationId: ModelInvocationId;
   /** 这个帧是按哪套端点规则编译的。端点声明变更后，旧帧的合法性判断不能照搬。 */
   endpointProfileVersion: string;
+  /** 与执行注册表使用同一份冻结声明。计数与实际请求都从帧读取。 */
+  toolSnapshots: readonly ToolSnapshot[];
   items: ContextItem[];
-  totalTokens: number;
-  irreducibleTokens: number;
   fixedOverheadTokens: number;
   /** 必须同时覆盖推理与正文 —— 实测推理可以吃光整个输出预算且接口返回成功。 */
   reservedOutputTokens: number;
@@ -122,8 +117,6 @@ export interface ContextFrame {
    * 决定，形状适配器只负责把这里有的图按端点声明放进请求 —— 适配器不做取舍。
    */
   liveImages: Record<string, ModelImage>;
-  contentHash: string;
-  createdAt: Timestamp;
 }
 
 export interface TrustSummary {
@@ -167,7 +160,17 @@ export interface CompactionRecord {
   recoveryIndexRef?: string;
 }
 
+export interface TokenCount {
+  tokens: number;
+  source: "REMOTE" | "REMOTE_WITH_ESTIMATES" | "LOCAL";
+  baseTokens: number;
+  /** EXACT 来自端点的 count_tokens；ESTIMATED 是本地估算。 */
+  accuracy: "EXACT" | "ESTIMATED";
+}
+
 export interface ContextFrameOutcome {
+  /** 判定输入上限的同一笔计数，包括计数来源和底数。 */
+  count: TokenCount;
   status:
     | "READY"
     | "COMPACTED_READY"
@@ -175,9 +178,8 @@ export interface ContextFrameOutcome {
     | "PROTOCOL_INVALID"
     | "CONTEXT_MATERIALIZATION_FAILED";
   frame?: ContextFrame;
-  totalTokens: number;
-  irreducibleTokens: number;
-  fixedOverheadTokens: number;
+  /** 仅超硬限时对保留项做辅助估算，不作超限判定。 */
+  irreducibleTokens?: number;
   compactionApplied: CompactionRecord[];
   protocolError?: string;
   /**

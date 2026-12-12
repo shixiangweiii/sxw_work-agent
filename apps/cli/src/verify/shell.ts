@@ -46,7 +46,8 @@ import {
   runShellDefinition,
   toSandboxDenyRules,
 } from "@workagent/tools-common";
-import { compose, REPO_ROOT } from "../compose.js";
+import { compose } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import { CompositeToolHandler } from "../composite.js";
 import { MicroCaseToolHandler } from "@workagent/micro-cases";
 import {
@@ -94,14 +95,9 @@ function policyFor(command: string, allowNetwork = false) {
     batchIndex: 0,
     toolCallId: "tc_x",
     toolName: "run_shell",
-    rawInput: input,
-    stage: "PREPARED",
-    createdAt: 0,
     normalizedInput: input,
     inputDigest: "d",
     resolvedEffect: effect,
-    actionDigest: "a",
-    preparedAt: 0,
   } as unknown as PreparedAction;
   return {
     effect,
@@ -378,6 +374,11 @@ async function main(): Promise<void> {
 
   const ws = tempWorkspace();
   const ctx = ctxFor(ws.root);
+
+  // 去掉投递前的 aborted 检查，监听器收不到已经发生的取消，命令会创建文件。
+  const cancelledBefore = await executeRunShell({ command: "touch pre-cancelled" }, ctxFor(ws.root, AbortSignal.abort()));
+  verdict(cancelledBefore.sideEffectState === "NOT_STARTED" && !cancelledBefore.ok &&
+    !existsSync(join(ws.root, "pre-cancelled")), "已取消的请求不会启动命令");
 
   // B1 workspace 内可写
   const inside = await executeRunShell(

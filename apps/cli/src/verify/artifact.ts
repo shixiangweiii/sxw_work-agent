@@ -625,6 +625,31 @@ async function sectionTimeoutKeepsArtifact(): Promise<void> {
 async function sectionArtifactIdentity(): Promise<void> {
   section("I. Artifact identity：内容去重不得吃掉 run / role 的 provenance");
 
+  // 保留可读前缀，回退到 slug+版本+内容哈希作主键时，第二份同字节文件会登记失败。
+  const files = tempWorkspace();
+  try {
+    const stem = "交".repeat(42);
+    const paths = ["a-b.txt", "a_b.txt", stem + "一.txt", stem + "二.txt"];
+    const run = await runScript(files.root, [{
+      text: "不同文件，同样内容",
+      toolCalls: paths.map((path, i) => ({
+        toolCallId: "slug" + i, name: "write_file",
+        input: { path, content: "same", artifact_role: "DELIVERABLE" },
+      })),
+    }]);
+    try {
+      const rows = await run.composed.ports.artifacts.listByRun(run.runId as RunId);
+      fact("同字节、同显示前缀的文件", rows.map((row) => row.logicalId + " v" + row.version));
+      verdict(rows.length === paths.length && new Set(rows.map((row) => row.artifactId)).size === paths.length &&
+        paths.every((path) => rows.some((row) => row.path === path && row.version === 1)) &&
+        run.outcome?.deliveredArtifactIds.length === paths.length, "标点和长文件名前缀相同也能分别交付");
+    } finally {
+      run.composed.db.close();
+    }
+  } finally {
+    files.cleanup();
+  }
+
   // ── I1：同一个 Run 内的 role 晋升（**最容易撞上的那条**）
   const ws = tempWorkspace();
   let composed: RunResult["composed"] | undefined;
@@ -1786,7 +1811,8 @@ async function sectionArtifacts(): Promise<void> {
               toolCallId: "v2",
               name: "write_file",
               input: {
-                path: "out.json",
+                // 去掉登记入口的相对路径归一化时，第二次写将形成另一条 v1。
+                path: join(ws2.root, "out.json"),
                 content: JSON.stringify({ v: 2, note: "最终版" }),
                 artifact_role: "DELIVERABLE",
               },
@@ -1816,7 +1842,7 @@ async function sectionArtifacts(): Promise<void> {
       fact("另一条版本链 sidecar.json 仍在", sidecarIn ? "是（对）" : "否（错）");
 
       const e2Ok =
-        outIds.length === 2 &&
+        outIds.length === 2 && finalOut?.version === 2 &&
         finalIn &&
         supersededIn.length === 0 &&
         sidecarIn &&

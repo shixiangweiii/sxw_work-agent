@@ -106,15 +106,9 @@ export interface ManifestDiff {
   added: FileEntry[];
   removed: FileEntry[];
   changed: Array<{ path: string; before: FileEntry; after: FileEntry }>;
-  unchanged: FileEntry[];
 }
 
-/**
- * 两张 manifest 的差。
- *
- * `unchanged` 也要返回 —— 「没有附带破坏」这条判据靠的正是它：
- * 业务源文件必须逐个 sha256 未变，而不是「看起来没动」。
- */
+// 业务文件是否保持原样可由 removed 和 changed 共同判断。
 export function diffManifests(before: WorkspaceManifest, after: WorkspaceManifest): ManifestDiff {
   const b = new Map(before.files.map((f) => [f.path, f]));
   const a = new Map(after.files.map((f) => [f.path, f]));
@@ -122,16 +116,14 @@ export function diffManifests(before: WorkspaceManifest, after: WorkspaceManifes
   const added = after.files.filter((f) => !b.has(f.path));
   const removed = before.files.filter((f) => !a.has(f.path));
   const changed: ManifestDiff["changed"] = [];
-  const unchanged: FileEntry[] = [];
 
   for (const [path, beforeEntry] of b) {
     const afterEntry = a.get(path);
     if (!afterEntry) continue;
-    if (afterEntry.sha256 === beforeEntry.sha256) unchanged.push(afterEntry);
-    else changed.push({ path, before: beforeEntry, after: afterEntry });
+    if (afterEntry.sha256 !== beforeEntry.sha256) changed.push({ path, before: beforeEntry, after: afterEntry });
   }
 
-  return { added, removed, changed, unchanged };
+  return { added, removed, changed };
 }
 
 function rel(root: string, p: string): string {

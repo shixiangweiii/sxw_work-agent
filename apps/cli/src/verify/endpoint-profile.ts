@@ -30,13 +30,9 @@ import {
   readUsagePartial,
 } from "@workagent/shape-anthropic-messages";
 import { fakeProfile, strictFakeProfile } from "@workagent/testkit";
-import {
-  DEFAULT_TOOLS,
-  compose,
-  REPO_ROOT,
-  readEndpointConfig,
-  prepareEndpoint,
-} from "../compose.js";
+import { DEFAULT_TOOLS, compose } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
+import { readEndpointConfig, prepareEndpoint } from "../endpoints.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
 const LOOP_FILES = [
@@ -166,32 +162,18 @@ async function main(): Promise<void> {
   // ── B. protocolRoleOf 的判定必须随声明改变
   section("B. 同一个推理块，两个端点下的协议角色");
 
-  /**
-   * 【定】字段要与 `ContextItem` 当前的形状一致。
-   *
-   * 这里此前多带一个 `redactionApplied: true` —— 那个字段已于 2026-08-31 删除，
-   * 而 `as unknown as ContextItem` 这层断言让编译器完全看不见它。
-   * 夹具比被测类型多一个字段是无害的，但它是一条**读起来像事实的假话**：
-   * 下一个人会以为 `ContextItem` 上还有那个字段。
-   */
-  const reasoningItem = {
-    id: "ci_x",
+  const reasoningItem: ContextItem = {
     kind: "MODEL_REASONING",
     source: { kind: "RUN" },
     trust: "MODEL_GENERATED",
     protocolRole: "ORDINARY",
     content: { type: "reasoning", text: "我先看看目录", signature: "" },
-    contentHash: "x",
     estimatedTokens: 10,
-    createdAt: 0,
-  } as unknown as ContextItem;
+  };
 
   const mk = (p: typeof real) =>
     createAnthropicProtocol({
       profile: p,
-      tools: DEFAULT_TOOLS,
-      systemPrompt: "test",
-      maxOutputTokens: 1024,
     });
 
   const roleReal = mk(real).protocolRoleOf(reasoningItem);
@@ -290,7 +272,9 @@ async function main(): Promise<void> {
   section("C. 「含 tool_call 但缺推理块」的帧，两个端点下的校验结果");
 
   const frameWithoutReasoning = {
+    toolSnapshots: DEFAULT_TOOLS,
     items: [
+      { kind: "SYSTEM_INSTRUCTION", content: { type: "text", text: "test" } },
       {
         kind: "MODEL_TOOL_CALL",
         content: { type: "tool_call", toolCallId: "t1", name: "list_dir", input: {} },

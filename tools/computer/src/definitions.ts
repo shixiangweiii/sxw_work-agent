@@ -63,10 +63,7 @@ export interface ComputerToolSet {
 /**
  * 按启用档位与端点视觉声明产出工具快照。
  *
- * 【定】版本里带配置摘要（档位、白名单、坐标约定、截图尺寸）。工具定义随
- * RunSpec 冻结；resume 时若这些变了，`ResumeExternalToolsUnverifiable.drifted`
- * 会点名它 —— 白名单从 TextEdit 换成了 Numbers，旧 Run 接着点下去的就不是
- * 当初授权的那个应用了，这件事必须说出来。
+ * 档位、白名单、坐标约定和截图尺寸参与版本摘要，恢复时拒绝与冻结工具不符的配置。
  */
 export function computerToolSnapshots(
   config: ComputerUseConfig,

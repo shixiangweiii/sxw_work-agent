@@ -18,15 +18,8 @@ import { asId } from "@workagent/harness-runtime";
 
 export const CLOUD_SHELL_RESOLVER_ID = "cloud_shell_effect";
 
-/** 实现版本。入参或执行语义变化就升 —— 它是冻结工具快照的显式身份之一。 */
-/**
- * 1.0.1：inputs / outputs 的 description 改写 —— 真实端点实跑（run_dec51574f08f）里
- * 模型第一反应是传**数组**，错了两次才改成换行分隔，白花两轮。现在显式写「不是数组」
- * 并给例子，同时说明「文件必须已经存在」（那次还撞了 ENOENT）。
- *
- * 【定】description 变了就升版本 —— 它进工具快照的身份，resume 时要能看出工具面变过。
- */
-const IMPL_VERSION = "1.0.1";
+// 命令失败分类、归还回执和声明输出的核验语义参与恢复契约。
+const IMPL_VERSION = "1.1.1";
 
 /** 命令在沙箱里的工作目录；inputs / outputs 的相对路径都相对它。 */
 export const SANDBOX_WORKDIR = "/home/user/workspace";
@@ -55,7 +48,7 @@ const properties: Record<string, JsonSchemaProperty> = {
       "这条命令需要的本地文件。**类型是字符串、不是数组**：多个文件用换行分隔，" +
       '例如 "data.csv\nscript.py"；一个文件就直接写 "data.csv"。' +
       "路径相对 workspace 根，会上传到沙箱里同样的相对位置。" +
-      "不声明就上传不了 —— 云沙箱看不见你的 workspace；**文件必须已经存在**，不存在会被直接拒绝。" +
+      "不声明就上传不了 —— 云沙箱看不见你的 workspace；**仅支持已存在的单链接普通文件**，不存在会被直接拒绝。" +
       "注意：上传意味着这些文件离开本机（即使命令断网），会被记为数据外发。",
   },
   outputs: {
@@ -101,7 +94,7 @@ export const cloudShellDefinition: ToolDefinition = {
   name: "cloud_shell",
   description:
     "在一台**一次性的云端 Linux 沙箱**里执行一条 shell 命令。" +
-    "每次调用都是一台全新的机器，命令跑完**立刻销毁** —— 装的东西、改的文件、起的进程全没了。" +
+    "每次调用都是一台全新的机器，命令结束后归还实例。cleanup 报告销毁已确认、仅已归还或归还未确认。" +
     // ── 与 run_shell 的分水岭，成对写死 ──
     "它与 run_shell 的区别**不是**本机还是云上，是：run_shell 直接看得到你的 workspace，" +
     "而 cloud_shell **只看得到你在 inputs 里声明过的文件**，也只带得回 outputs 里声明过的文件。" +
@@ -109,7 +102,7 @@ export const cloudShellDefinition: ToolDefinition = {
     "跑 Linux 专有的工具链、跑不信任的代码、以及本机做不了的事 → 用 cloud_shell。" +
     `沙箱里命令的工作目录固定是 ${SANDBOX_WORKDIR}。` +
     "默认**完全断网**（见 network 参数）；常用 Python 包已预装，直接 import 即可。" +
-    '返回 JSON：{"exitCode","stdout","stderr","truncated","durationMs","outputs","note"}。' +
+    '返回 JSON：{"exitCode","stdout","stderr","truncated","durationMs","outputs","cleanup","note"}。' +
     "命令返回非零退出码不算工具故障，看 exitCode 字段判断。",
   inputSchema: {
     type: "object",

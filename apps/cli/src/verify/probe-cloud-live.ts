@@ -45,7 +45,6 @@ function actionFor(raw: Record<string, unknown>): PreparedAction {
     toolVersion: cloudShellDefinition.version,
     normalizedInput: v.normalized ?? {},
     resolvedEffect: new CloudShellEffectResolver().resolve(v.normalized ?? {}, "/tmp"),
-    stage: "PREPARED",
   } as unknown as PreparedAction;
 }
 
@@ -109,7 +108,7 @@ async function main(): Promise<void> {
   verdict(
     a.ok &&
       a.sideEffectState === "APPLIED" &&
-      report.includes('"rows": 2') &&
+      report.includes('"rows": 2') && report.includes('"sum": 10') &&
       a.artifact?.role === "DELIVERABLE" &&
       a.artifact?.kind === "json",
     "真实云沙箱里：上传的文件读到了、**预装的 pandas 在断网下直接可用**、产出取回了 workspace、产物按真实字节登记",
@@ -126,7 +125,7 @@ async function main(): Promise<void> {
   const bOut = JSON.parse(b.output || "{}");
   fact("沙箱里 curl pypi", JSON.stringify(String(bOut.stdout ?? "").trim()));
   verdict(
-    b.ok && !["200", "301", "302"].includes(String(bOut.stdout ?? "").trim()),
+    b.ok && String(bOut.stdout ?? "").trim() === "000blocked",
     "默认档位下沙箱连不上公网。注意这不是 Atlas 自己说的 —— 它下发了策略、**读回平台回显核对过**才执行",
   );
 
@@ -145,7 +144,7 @@ async function main(): Promise<void> {
   fact("输出", String(cOut.stdout ?? "").trim());
   const text = String(cOut.stdout ?? "");
   verdict(
-    c.ok && !text.includes("allowed=000") && text.includes("other=000"),
+    c.ok && /allowed=[23]\d\d/.test(text) && text.includes("other=000"),
     "白名单里的域名通、不在白名单的 000。这条走的是真实平台的 SNI 过滤，假池子验不了",
   );
 
@@ -161,9 +160,12 @@ async function main(): Promise<void> {
   const stats = await fetch(`${baseUrl}/v1/pool/stats`, {
     headers: process.env.CLOUD_POOL_KEY ? { authorization: `Bearer ${process.env.CLOUD_POOL_KEY}` } : {},
   }).then((r) => r.json() as Promise<Record<string, unknown>>);
-  fact("池子状态", JSON.stringify(stats.states ?? stats));
-  const leased = Number((stats.states as Record<string, number> | undefined)?.LEASED ?? 0);
-  verdict(leased === 0, "没有借出中的沙箱残留 —— 每次调用都归还了（归还即销毁）");
+  // 缺少真实 stats 字段也必须失败，不能默认按零计算。
+  const receipts = [aOut, bOut, cOut].map((row) => row.cleanup);
+  fact("实例清理回执", receipts);
+  fact("剩余有效租约", stats.active_leases);
+  verdict(stats.active_leases === 0 && receipts.every((status) => status === "DESTROYED"),
+    "三次调用均取得实例销毁确认，池内没有有效租约");
 }
 
 void runVerify(main, () => ws?.cleanup());

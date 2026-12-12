@@ -59,6 +59,9 @@ export function createSegment({ runId, sequence, occurredAt, type }: RunEvent, m
     const at = event.occurredAt;
     if (event.type === "LoopTerminated") {
       result = event.payload.outcome.kind;
+    } else if (event.type === "BudgetCheckpointSaved") {
+      // 达到硬限后可能被直接终止，只有已持久化的检查点表示等待追加。
+      result = "BUDGET_REQUIRED";
     } else if (event.type === "RecoveryRequired") {
       result = "RECOVERY_REQUIRED";
       children.push(span(id, event.type, at, at, { items: event.payload.items }));

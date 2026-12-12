@@ -184,7 +184,8 @@ async function main(): Promise<void> {
       resources,
       artifacts,
       sameRef.ref,
-      "assets/existing.txt",
+      // 去掉登记入口的路径归一化，物化相同文件时将另建登记。
+      "./assets/existing.txt",
     );
     const afterReuse = await artifacts.get(preexisting.artifactId);
     const currentRegistrationHasSource = reusedEvents.some(

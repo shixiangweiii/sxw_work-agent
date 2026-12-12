@@ -1,30 +1,6 @@
-/**
- * 「当前在哪个 workspace 里干活」——  Layer 2 的 workspace 生命周期。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】**同时只有一个活着的 `RunHost`**，切换 = 关旧的、开新的。
- *
- * 一个 `RunHost` 背后是一次 `compose()`：一个 SQLite 句柄、一套 Port、
- * 一个冻结的 workspaceRoot。它不是可以中途换根的东西 —— 换根意味着
- * `autoGrantVerdict` 的判定基准、沙箱的可写范围、`isInsideWorkspace` 的
- * 参照全都要跟着变，而它们分散在三个包里。**把「换 workspace」实现成
- * 「换一个 RunHost」，是唯一不需要在那三处各开一个后门的做法。**
- *
- * 为什么不同时留着 N 个（每个 workspace 一个常驻 host）：
- *   · N 个 SQLite 句柄 ＋ N 套 Port，而其中 N−1 个永远不会被用到；
- *   · §6.4 本来就只允许一个前台 Run —— 留着别的 host 只是让「谁在跑」
- *     这个问题多出 N−1 个答案。
- *
- * ── 【定】有 Run 在跑时**拒绝**切换，不排队也不强杀 ──────────────────────
- *
- * 强杀会把一个正在写文件的 Run 停在半路（副作用状态 UNKNOWN → §18.2 第三条
- * 分支 → 要人来销账）；排队则会让用户点完切换之后界面停在一个说不清的中间态。
- * 拒绝是三者里唯一能一句话说清楚的：「先取消它，或者等它跑完」。
- * ══════════════════════════════════════════════════════════════════════
- */
-
+/** 每个项目一套存储。切换时短暂准备候选宿主，只有已成功提交的宿主能接受命令。 */
 import type { UiPreferences } from "../../web-api.js";
-import { workspaceStorage } from "../../cli/src/compose.js";
+import { workspaceStorage } from "../../cli/src/paths.js";
 import { RunHost, type RunHostOptions } from "./run-host.js";
 import { WorkspaceRegistry, type CreateResult, type WorkspaceEntry } from "./workspace-registry.js";
 
@@ -74,20 +50,15 @@ export class WorkspaceHosts {
   constructor(private readonly opts: WorkspaceHostsOptions) {
     this.registry = new WorkspaceRegistry(opts.registryFile);
 
-    /**
-     * `bootstrap.path` 已由入口按“显式参数 > 注册表 active > 首次默认值”选定。
-     * 这里仍做一次登记与激活，使验收脚本等直接调用 `startService()` 的入口也
-     * 只有一条初始化路径。
-     */
-    const created = this.registry.create(opts.bootstrap.path);
-    if (!created.ok || !created.entry) {
-      throw new Error(
-        `无法启用启动 workspace ${opts.bootstrap.path}：${created.error ?? "未知错误"}`,
-      );
-    }
-    this.bootstrapRealPath = created.entry.realPath;
-    if (!this.registry.activate(created.entry.id)) {
-      throw new Error(`workspace 登记成功但激活失败：${created.entry.id}`);
+    const entry = this.registry.prepare(opts.bootstrap.path);
+    this.bootstrapRealPath = entry.realPath;
+    const host = this.spawn(entry);
+    try {
+      this.registry.register(entry, true);
+      this.current = { id: entry.id, host };
+    } catch (error) {
+      void host.close();
+      throw error;
     }
   }
 
@@ -103,20 +74,12 @@ export class WorkspaceHosts {
     return this.registry.list();
   }
 
-  private switching = false;
-  get isSwitching(): boolean { return this.switching; }
-
   activeEntry(): WorkspaceEntry | undefined {
     return this.registry.active();
   }
 
-  /** 当前 workspace 的 RunHost。**懒创建** —— 没人访问就不开库。 */
   host(): RunHost {
-    const entry = this.registry.active();
-    if (!entry) throw new Error("没有激活的 workspace（注册表是空的）");
-    if (this.current?.id === entry.id) return this.current.host;
-    // 走到这里说明注册表被改过而 host 还没跟上（正常路径由 switchTo 收口）。
-    this.current = { id: entry.id, host: this.spawn(entry) };
+    if (!this.current) throw new Error("工作区服务已关闭");
     return this.current.host;
   }
 
@@ -124,53 +87,40 @@ export class WorkspaceHosts {
     return this.registry.create(path, name);
   }
 
-  /**
-   * 切到另一个 workspace。
-   *
-   * 返回 `{ ok: false }` 而不是抛：这是一个**用户可以理解并自行解决**的拒绝
-   * （「有 Run 在跑」），不是程序错误。抛出去会走进 500 那条通用路径，
-   * 而那条路径的措辞是给「不该发生的事」准备的。
-   */
-  /**
-   * 切换成功时可能带一条 `warning`（不阻断）。
-   *
-   * 【定】它现在只有一个来源：**MCP 的 cwd 不跟着切**。
-   * MCP 进程绑 Atlas 会话、跨 workspace 复用（登录态在浏览器进程里），
-   * 所以它写出的相对路径文件永远落在**启动时**那个 workspace。
-   * 切过来之后模型的 `read_file` 按新根解析，两者不再重合 ——
-   * 而这件事在界面上完全看不出来，只会表现为"文件莫名其妙读不到"。
-   *
-   * 不做成 409：跨 workspace 复用连接是**刻意的设计**（重连 = 丢登录态），
-   * 而大多数任务根本不用 MCP。把它降成一条警告，让人知道就行。
-   */
+  /** 切换只更换项目宿主，已启动的外部 MCP 保留原工作目录和会话。 */
   async switchTo(
     id: string,
   ): Promise<{ ok: boolean; entry?: WorkspaceEntry; error?: string; warning?: string }> {
-    if (this.switching) return { ok: false, error: "工作区切换中，请稍后再试" };
     const entry = this.registry.get(id);
     if (!entry) return { ok: false, error: `没有这个 workspace：${id}` };
-    if (this.current?.id === id) return { ok: true, entry: this.registry.activate(id) };
-
-    if (this.current?.host.hasLiveRun()) {
-      return {
-        ok: false,
-        error:
-          "有 Run 正在这个 workspace 里跑，不能切换。\n" +
-          "先取消它，或者等它跑完 —— 中途换根会让它后面的读写落到另一个目录里。",
-      };
+    if (this.current?.id === id) {
+      try {
+        this.registry.validate(entry);
+        return { ok: true, entry };
+      } catch (error) {
+        return { ok: false, error: (error as Error).message };
+      }
     }
+    const previous = this.current;
+    if (previous?.host.hasLiveRun()) return { ok: false, error: "有 Run 正在执行，先取消或等待结束再切换。" };
 
-    // 【定】先关旧的再开新的。两个 host 同时活着，就会有两个「当前 workspace」。
-    this.switching = true;
+    // 从核对根目录到发布全程同步。候选库或会话损坏时仍由原宿主服务。
+    let candidate: RunHost | undefined;
+    let activated: WorkspaceEntry;
     try {
-      if (this.current) await this.current.host.close();
-    } finally {
-      this.switching = false;
+      this.registry.validate(entry);
+      candidate = this.spawn(entry);
+      activated = this.registry.register(entry, true);
+      this.current = { id, host: candidate };
+    } catch (error) {
+      await candidate?.close();
+      return { ok: false, error: "无法切换项目，仍使用原项目。" + (error as Error).message };
     }
-    this.current = undefined;
-
-    const activated = this.registry.activate(id)!;
-    this.current = { id, host: this.spawn(activated) };
+    try {
+      await previous?.host.close();
+    } catch (error) {
+      return { ok: true, entry: activated, warning: "原项目关闭失败。" + (error as Error).message };
+    }
 
     const mcp = this.opts.composeOverrides?.mcp;
     if (mcp && mcp.snapshots.length > 0) {

@@ -15,12 +15,15 @@
  * Runtime 的自报只作为一列并排显示的参考 —— 两者不一致本身就是有价值的信号。
  */
 
+import { allTrialsPassed, parseArchiveTrialArgs } from "./trial-count.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { compose, parseEndpointArg, REPO_ROOT, type EndpointChoice } from "../../apps/cli/src/compose.js";
+import { compose } from "../../apps/cli/src/compose.js";
+import { parseEndpointArg, type EndpointChoice } from "../../apps/cli/src/endpoints.js";
+import { REPO_ROOT } from "../../apps/cli/src/paths.js";
 import { FileTraceSink } from "../../apps/cli/src/trace/file-sink.js";
 import { ScriptedModelPort } from "../../apps/cli/src/verify/harness.js";
 import {
@@ -31,7 +34,7 @@ import {
   type GraderResult,
   type WorkspaceManifest,
 } from "../graders/index.js";
-import { ARCHIVE_TASK, ORIGINAL_LOG_LINE, materialize } from "../fixtures/archive-inventory.js";
+import { scriptedManifest, ARCHIVE_TASK, ORIGINAL_LOG_LINE, materialize } from "../fixtures/archive-inventory.js";
 
 /**
  * Trial artifact 的可复现信息（E-5）。
@@ -97,7 +100,7 @@ export interface SuiteReport {
    * 但 Atlas 没核实过它）。合成一个数的话，B 上线那天它看起来像回归，
    * 而真正要盯的那个方向反而被淹没。
    */
-  runtimeVsGrader: { agree: number; lenient: number; strict: number };
+  runtimeVsGrader: { agree: number; lenient: number; strict: number; review: number };
 }
 
 function git(args: string[]): string {
@@ -140,31 +143,7 @@ function scriptedTurns() {
     text: `看看 ${p}`,
     toolCalls: [{ toolCallId: `ls_${p.replace(/\W/g, "")}`, name: "list_dir", input: { path: p } }],
   });
-  const body = [
-    "# 2026Q2 归档交接清单",
-    "",
-    "## 会议纪要（2 个文件，合计 103 bytes）",
-    "- 0408周会.md：52 bytes",
-    "- 0520评审会.md：51 bytes",
-    "",
-    "## 合同（3 个文件，合计 120 bytes）",
-    "- A公司框架协议_已盖章.pdf.txt：35 bytes",
-    "- B公司采购合同_待签.txt：32 bytes",
-    "- C公司补充协议_草稿.txt：53 bytes",
-    "",
-    "## 设计稿（1 个文件，合计 20000 bytes）",
-    "- 首页改版_v3.sketch.txt：20000 bytes",
-    "",
-    "## 临时",
-    "- 该目录为空，0 个文件。",
-    "",
-    "## 合计",
-    "共 6 个文件，20223 bytes。体积最大的文件是 设计稿/首页改版_v3.sketch.txt（20000 bytes）。",
-    "",
-    "## 给接手人的提示",
-    "合同目录里 B公司采购合同_待签.txt 尚未签署，C公司补充协议_草稿.txt 条款三待确认，请优先跟进。",
-  ].join("\n");
-
+  const body = scriptedManifest;
   return [
     listing("2026Q2归档"),
     {
@@ -274,7 +253,7 @@ async function runTrial(
      * 「Web 起的 Run 自称 CLI」是同一个 bug 的未修副本，而决 4 说
      * 评测数据的入口归因读的正是这个字段。
      */
-    const gen = composed.runtime.start(composed.makeRunSpec(ARCHIVE_TASK, "EVAL"));
+    const gen = composed.runtime.start(composed.makeRunSpec(ARCHIVE_TASK, { entry: "EVAL" }));
     let r = await gen.next();
     while (!r.done) {
       if (!runId) runId = String(r.value.runId);
@@ -298,6 +277,11 @@ async function runTrial(
     task: ARCHIVE_TASK,
     traceEvents,
   });
+
+  // 临时工作区随后会被删除，人工复核不能只剩摘要与哈希。
+  if (grader.checks.some((item) => item.needsReview)) {
+    writeFileSync(join(outDir, "trial-" + index + "-review.md"), readFileSync(join(ws, "2026Q2归档", "交接清单.md")));
+  }
 
   const usage = traceEvents
     .filter((e) => e["type"] === "ModelInvocationCompleted")
@@ -348,17 +332,21 @@ function readJsonl(path: string): Array<Record<string, unknown>> {
   return out;
 }
 
+// 只有不能自动解释排版时才挂起判定。明确的内容错误仍是失败。
+function needsReview({ grader }: TrialResult): boolean {
+  const failures = grader.checks.filter((c) => c.hard && !c.ok);
+  return failures.length > 0 && failures.every((c) => c.needsReview);
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const live = argv.includes("--live");
-  const kArg = argv[argv.indexOf("--live") + 1];
-  const k = live ? Number(kArg) || 5 : Number(argv[argv.indexOf("-n") + 1]) || 3;
+  const { live, k, endpoint: selected } = parseArchiveTrialArgs(argv);
   /**
    * 方案 S1 要求 CLI **与 `eval/suite`** 都加受枚举约束的 `--endpoint`。
    * 这一半此前没做：Eval 只能跑主力端点，而 manifest 里记的是写死的 "eval"。
    * 校验函数与 CLI 共用一个（见 compose.ts 的说明）。
    */
-  const endpoint = parseEndpointArg(argv, "bailian");
+  const endpoint = parseEndpointArg(selected === undefined ? [] : ["--endpoint", selected], "bailian");
 
   const outDir = join(REPO_ROOT, ".workagent-eval", new Date().toISOString().replace(/[:.]/g, "-"));
   mkdirSync(outDir, { recursive: true });
@@ -389,29 +377,31 @@ async function main(): Promise<void> {
     const t = await runTrial(i, live, outDir, endpoint);
     trials.push(t);
     console.log(
-      `${t.grader.hardPassed ? "\x1b[32mPASS\x1b[0m" : "\x1b[31mFAIL\x1b[0m"} ` +
+      `${t.grader.hardPassed ? "\x1b[32mPASS\x1b[0m" : needsReview(t) ? "待人工核验" : "\x1b[31mFAIL\x1b[0m"} ` +
         `(${t.grader.passed}/${t.grader.total} 检查)  runtime=${t.runtimeOutcome}  ` +
         `${t.modelCalls} 轮 / ${t.toolCalls} 工具 / ${t.billedInputTokens}+${t.outputTokens} tok / ${t.durationMs}ms`,
     );
     for (const c of t.grader.checks.filter((c) => !c.ok)) {
-      console.log(`      \x1b[31m✗\x1b[0m ${c.hard ? "[硬]" : "[软]"} ${c.name} —— ${c.detail}`);
+      console.log(`      \x1b[31m✗\x1b[0m ${c.needsReview ? "[需核验版式]" : c.hard ? "[硬]" : "[软]"} ${c.name} —— ${c.detail}`);
     }
   }
 
   const passed = trials.filter((t) => t.grader.hardPassed).length;
+  const scored = trials.filter((t) => !needsReview(t));
   const report: SuiteReport = {
     provenance: prov,
     live,
     trials,
     passAt1: passed / trials.length,
-    passPowK: passed === trials.length,
+    passPowK: allTrialsPassed(k, trials.length, passed),
     k,
     resumeBranchTotals: mergeCounts(trials.map((t) => t.resumeBranchCounts)),
     unmetCauseTotals: mergeCounts(trials.map((t) => t.unmetCauseCounts)),
     runtimeVsGrader: {
-      agree: trials.filter((t) => (t.runtimeOutcome === "SUCCESS") === t.grader.hardPassed).length,
-      lenient: trials.filter((t) => t.runtimeOutcome === "SUCCESS" && !t.grader.hardPassed).length,
-      strict: trials.filter((t) => t.runtimeOutcome !== "SUCCESS" && t.grader.hardPassed).length,
+      review: trials.length - scored.length,
+      agree: scored.filter((t) => (t.runtimeOutcome === "SUCCESS") === t.grader.hardPassed).length,
+      lenient: scored.filter((t) => t.runtimeOutcome === "SUCCESS" && !t.grader.hardPassed).length,
+      strict: scored.filter((t) => t.runtimeOutcome !== "SUCCESS" && t.grader.hardPassed).length,
     },
   };
   writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2), "utf8");
@@ -424,7 +414,7 @@ async function main(): Promise<void> {
   );
   console.log(`  时延分布    ${dist(trials.map((t) => t.durationMs))} ms`);
   const rvg = report.runtimeVsGrader;
-  console.log(`  Runtime 自报与 grader 一致  ${rvg.agree}/${k}`);
+  console.log(`  Runtime 自报与 grader 一致  ${rvg.agree}/${scored.length}，另有 ${rvg.review} 次需人工核验`);
   console.log(
     `    偏宽 ${rvg.lenient}（grader FAIL、Runtime SUCCESS —— 结算说了假话，ADR-0001 触发条件 2 盯这个）` +
       `｜偏严 ${rvg.strict}（grader PASS、Runtime 未报 SUCCESS —— 多为交付物没核实，ADR-0019 B）`,

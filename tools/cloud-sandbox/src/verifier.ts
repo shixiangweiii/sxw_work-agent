@@ -1,26 +1,4 @@
-/**
- * `cloud_shell` 的观察器（ADR-0016）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 它存在的全部意义是回答一个**按调用**变化的问题：
- *
- *     崩在这次 cloud_shell 中途，事后能不能判断它发生没发生？
- *
- * 【定】答案取决于这次调用有没有开网，所以这是**Action 级事实**，
- * 不是工具的静态声明（决 6：「分支判据是 Action 级事实」）。
- *
- *   network="none"  →  归还即销毁，durable effect 恰好是取回来的 outputs，
- *                      而那是 workspace 里的已知路径 → **可观察，分支二**
- *   开了网          →  命令可能调过外部 API，那部分无从观察 → **分支三**
- *
- * 这比 `run_shell` 好一档：本机 shell 的副作用范围本身就说不清，所以它
- * `canObserve` 恒假。这里能说清，是因为「用完即销毁」把范围收窄了。
- *
- * 【定】`verify()` 一律 SKIPPED。再跑一条命令去「核实」上一条，那是模型的
- * 观察、不是独立证据 —— 与 `ComputerVerifier` 同一条理由。
- * ══════════════════════════════════════════════════════════════════════
- */
-
+/** 【机制工具】云命令的恢复观察。只能对断网调用的本地输出作结论。 */
 import { stat } from "node:fs/promises";
 import type {
   JsonValue,
@@ -31,7 +9,7 @@ import type {
   VerificationPort,
   VerificationResult,
 } from "@workagent/harness-runtime";
-import { resolveToolPath } from "@workagent/tools-common";
+import { isInsideWorkspace, resolveToolPath } from "@workagent/tools-common";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./definitions.js";
 import { parseInput } from "./input.js";
 
@@ -43,12 +21,13 @@ interface OutputFingerprint {
   size?: number;
 }
 
-async function snapshot(abs: string, rel: string): Promise<OutputFingerprint> {
+async function snapshot(abs: string, rel: string): Promise<OutputFingerprint | undefined> {
   try {
     const st = await stat(abs);
+    if (!st.isFile()) return undefined;
     return { path: rel, exists: true, mtimeMs: st.mtimeMs, size: st.size };
-  } catch {
-    return { path: rel, exists: false };
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { path: rel, exists: false } : undefined;
   }
 }
 
@@ -59,20 +38,20 @@ export class CloudSandboxVerifier implements VerificationPort {
 
   async verify(
     action: PreparedAction,
-    _outcome: ToolExecutionOutcome,
+    outcome: ToolExecutionOutcome,
     _ctx: ToolExecutionContext,
   ): Promise<VerificationResult> {
+    // 命令执行与文件交付是两件事。已经取回的产物由独立内容检查器验证。
+    const declared = (action.normalizedInput as { artifact_path?: string })?.artifact_path?.trim();
+    const missing = !!declared && !outcome.artifact;
     return {
-      id: `ver_${action.id}`,
+      id: "ver_" + action.id,
       actionId: action.id,
       at: Date.now(),
       mode: "NONE",
-      required: false,
-      status: "SKIPPED",
-      detail:
-        `cloud_shell 没有独立的事后核实：沙箱已经销毁，能再看的只有取回来的那几个文件，` +
-        `而它们的结构检查已经由产物链做过。再跑一条命令去「确认」上一条，` +
-        `那是模型的观察、不是独立证据。（${action.toolName}）`,
+      required: missing,
+      status: missing ? "FAILED" : "SKIPPED",
+      detail: missing ? "未取回声明的交付物 " + declared : "云命令不重放，仅独立核验已登记的交付物。",
     };
   }
 
@@ -102,7 +81,11 @@ export class CloudSandboxVerifier implements VerificationPort {
 
     const fingerprints: OutputFingerprint[] = [];
     for (const rel of input.outputs) {
-      fingerprints.push(await snapshot(resolveToolPath(ctx.workspaceRoot, rel), rel));
+      const path = resolveToolPath(ctx.workspaceRoot, rel);
+      if (!isInsideWorkspace(ctx.workspaceRoot, path)) return undefined;
+      const before = await snapshot(path, rel);
+      if (!before) return undefined;
+      fingerprints.push(before);
     }
     // 【定】ObservationResult 只有 fingerprint 与 at —— 它刻意不带「说明」：
     // Runtime 不理解指纹的内容，一段解释文字在那里没有消费者（见它的注释）。
@@ -115,16 +98,21 @@ export class CloudSandboxVerifier implements VerificationPort {
     pre: unknown,
   ): Promise<{ applied: boolean; detail: string } | undefined> {
     if (!this.handles(action.toolName)) return undefined;
-    if (!Array.isArray(pre)) return undefined;
+    if (!Array.isArray(pre) || pre.length === 0) return undefined;
     const before = pre as OutputFingerprint[];
     const changed: string[] = [];
     for (const b of before) {
-      const now = await snapshot(resolveToolPath(ctx.workspaceRoot, b.path), b.path);
+      const path = resolveToolPath(ctx.workspaceRoot, b.path);
+      if (!isInsideWorkspace(ctx.workspaceRoot, path)) return undefined;
+      const now = await snapshot(path, b.path);
+      if (!now || (b.exists && !now.exists)) return undefined;
       // 【定】读不了 ≠ 没变。任何一个判不出来就整体给不出结论 → 降级到分支三。
       if (b.exists !== now.exists || b.mtimeMs !== now.mtimeMs || b.size !== now.size) {
         changed.push(b.path);
       }
     }
+    // 部分写回需要人核对，不能把所有输出都补成成功或失败。
+    if (changed.length && changed.length !== before.length) return undefined;
     return {
       applied: changed.length > 0,
       detail:

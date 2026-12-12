@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { gitProvenance, REPO_ROOT } from "../../apps/cli/src/compose.js";
+import { gitProvenance } from "../../apps/cli/src/compose.js";
+import { REPO_ROOT } from "../../apps/cli/src/paths.js";
 import { scenarios } from "../fixtures/meeting.js";
+import { trialCount } from "./trial-count.js";
 import { runMeeting } from "./meeting-case.js";
 
 const { values: v } = parseArgs({ options: {
@@ -13,7 +15,7 @@ const { values: v } = parseArgs({ options: {
 } });
 const endpoint = v.endpoint;
 if (endpoint !== "deepseek" && endpoint !== "bailian") throw Error("端点需为 deepseek 或 bailian");
-const n = Number(v.trials);
+const n = trialCount(v.trials);
 const maxTurns = Number(v["max-turns"]);
 if (![n, maxTurns].every((x) => Number.isSafeInteger(x) && x >= 1)) throw Error("次数和轮次预算必须为正整数");
 const chosen = scenarios.filter((s) => v.scenario === "all" || v.scenario === s);

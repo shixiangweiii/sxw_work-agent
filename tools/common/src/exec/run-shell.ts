@@ -330,34 +330,7 @@ export async function executeRunShell(
   },
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionOutcome> {
-  /**
-   * 【定】执行期再查一次沙箱可用性。
-   *
-   * 装配期已经查过（没有沙箱就不进工具面），这里是第二道 —— 理由与
-   * `main.ts` 的 autoGrant「执行前用 realpath 重新校验一次」相同：
-   * 授权是在决定的那一刻给的，而环境可以在那之后变。
-   * 一条闸门排在另一条后面等于没有闸门，两道都要能单独触发。
-   */
-  /**
-   * ── ADR-0012：UNRESTRICTED 是**唯一**允许不进沙箱的路径 ─────────────────
-   *
-   * 【定】它与「沙箱不可用就降级」有本质区别，这个区别就是这一段存在的理由：
-   *
-   *   降级   ＝ 环境决定的、无声的、调用方看不出来的边界消失；
-   *   本档位 ＝ 人在启动参数里显式选择的、冻结进 RunSpec 的、
-   *            出现在受信事实 / 审批面 / Trace / 界面徽章上的边界让渡。
-   *
-   * 所以上面那条【定】（不降级为无沙箱执行）**一个字没改**：SANDBOXED 档
-   * 拿不到沙箱仍然是硬失败。改的只是"有没有第二种被允许的情形"。
-   */
-  /**
-   * ── 【定】两档**都**要走 seatbelt，这条闸门一个字没改（ADR-0012）───────
-   *
-   * UNRESTRICTED 不是"不套沙箱"，是一份只剩凭证读禁的窄 profile
-   * （见 `SandboxProfileOptions.executionPrivilege` 那段被判据 B10 逼出来的
-   * 记录）。所以「没有沙箱就拒绝执行」在两档下同样成立 ——
-   * 少了它，UNRESTRICTED 会在非 darwin 上悄悄退化成"连凭证读禁也没有"。
-   */
+  // 两档都需要 Seatbelt。UNRESTRICTED 仍限制凭证文件读取。
   if (!isSandboxAvailable()) {
     return {
       ok: false,
@@ -424,6 +397,17 @@ export async function executeRunShell(
 
   const started = Date.now();
   ctx.onProgress(`开始执行：${input.description ?? truncate(input.command, 60)}`);
+  // 文件快照与审批期间可能已经取消。abort 监听器不会回放之前发生的事件。
+  if (ctx.signal.aborted) {
+    rmSync(tmpDir, { recursive: true, force: true });
+    return {
+      ok: false, output: "", sideEffectState: "NOT_STARTED",
+      error: makeError({
+        code: "TOOL_SHELL_CANCELLED", source: "TOOL_HANDLER", category: "CANCELLED",
+        retryability: "NEVER", sideEffectState: "NOT_STARTED", safeMessage: "命令在启动前已取消。",
+      }),
+    };
+  }
 
   return await new Promise<ToolExecutionOutcome>((resolveOutcome) => {
     const child = spawn(SANDBOX_EXEC, ["-p", profile, "/bin/bash", "-c", script], {

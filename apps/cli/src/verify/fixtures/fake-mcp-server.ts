@@ -130,6 +130,8 @@ const PAGES: Array<Array<Record<string, unknown>>> = [
       inputSchema: {
         type: "object",
         patternProperties: { "^opt_": { type: "string" } },
+        required: ["opt_a"],
+        additionalProperties: false,
       },
     },
     {

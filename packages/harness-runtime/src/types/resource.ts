@@ -121,38 +121,35 @@ export interface ModelImage {
   estimatedTokens: number;
 }
 
-/**
- * 从 PNG / JPEG 字节读出像素尺寸。读不出返回 undefined。
- *
- * 【定】尺寸从**字节本身**读，不信工具自报：token 估算与坐标反算都依赖它，
- * 一个自报的尺寸与真实图像不符时，两者会一起错，而且不会报错。
- */
-export function imageDimensions(bytes: Uint8Array): { width: number; height: number } | undefined {
-  // PNG：8 字节签名 + IHDR（宽高各 4 字节，大端，偏移 16 / 20）
-  if (
-    bytes.length >= 24 &&
-    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-  ) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { width: dv.getUint32(16), height: dv.getUint32(20) };
+/** 核对媒体类型、签名、尺寸块和正尺寸。仅提取元数据，不能证明整张图可解码。 */
+export function imageDimensions(
+  bytes: Uint8Array,
+  mediaType: ModelImageMediaType,
+): { width: number; height: number } | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dimensions = (width: number, height: number) => width && height ? { width, height } : undefined;
+  if (mediaType === "image/png") {
+    // 完整签名、长度 13 的首个 IHDR 和 CRC 槽位。没有尺寸块的 24 字节前缀不够。
+    if (bytes.length < 33 || view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a ||
+        view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452) return undefined;
+    return dimensions(view.getUint32(16), view.getUint32(20));
   }
-  // JPEG：扫描 SOF0..SOF15（除 DHT/JPG/DAC）段，取高、宽
-  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let i = 2;
-    while (i + 9 < bytes.length) {
-      if (bytes[i] !== 0xff) return undefined;
-      const marker = bytes[i + 1]!;
-      const len = (bytes[i + 2]! << 8) | bytes[i + 3]!;
-      const isSof =
-        marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-      if (isSof) {
-        return {
-          height: (bytes[i + 5]! << 8) | bytes[i + 6]!,
-          width: (bytes[i + 7]! << 8) | bytes[i + 8]!,
-        };
-      }
-      i += 2 + len;
+  if (bytes.length < 4 || view.getUint16(0) !== 0xffd8) return undefined;
+  // JPEG 的长宽由 SOF 给出。段边界必须合法，不能在截断段上读取尺寸。
+  let cursor = 2;
+  while (cursor + 4 <= bytes.length) {
+    if (bytes[cursor++] !== 0xff) return undefined;
+    while (bytes[cursor] === 0xff) cursor++;
+    if (cursor + 3 > bytes.length) return undefined;
+    const marker = bytes[cursor++]!;
+    if (marker === 0xda || marker === 0xd9) return undefined;
+    const length = view.getUint16(cursor);
+    if (length < 2 || cursor + length > bytes.length) return undefined;
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      if (length < 11 || length !== 8 + 3 * bytes[cursor + 7]!) return undefined;
+      return dimensions(view.getUint16(cursor + 5), view.getUint16(cursor + 3));
     }
+    cursor += length;
   }
   return undefined;
 }
@@ -161,8 +158,8 @@ export function imageDimensions(bytes: Uint8Array): { width: number; height: num
 export const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 
 /**
- * ResourceRefs 在模型协议、token 估算与 Context hash 中的唯一文本表示。
- * 固定键顺序，避免对象构造顺序让相同引用生成不同帧 hash。
+ * ResourceRefs 在模型协议与 token 估算中的统一文本表示。
+ * 固定键顺序，避免对象构造顺序影响稳定前缀。
  */
 export function renderResourceReferences(refs: ResourceReference[] | undefined): string {
   if (!refs || refs.length === 0) return "";
@@ -182,7 +179,7 @@ export function renderResourceReferences(refs: ResourceReference[] | undefined):
   });
 }
 
-/** 模型实际收到的 tool_result 文本；Context hash 与 Adapter 必须共同调用它。 */
+/** 模型实际收到的 tool_result 文本；Context 与 Adapter 必须共同调用它。 */
 export function renderToolResultForModel(
   content: string,
   refs: ResourceReference[] | undefined,

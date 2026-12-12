@@ -12,7 +12,8 @@ import {
   type ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { updatePlanSnapshot } from "@workagent/tools-common";
-import { compose, REPO_ROOT, ResumeToolsetMismatchError } from "../compose.js";
+import { compose, ResumeToolsetMismatchError } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import { ScriptedModelPort, banner, estimateFromBody, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
 const ws = tempWorkspace();
@@ -31,13 +32,15 @@ async function drift(frozen: ToolSnapshot[], tools: ToolSnapshot[]): Promise<boo
     const runId = asId<RunId>("run_plan_drift");
     const spec = c.makeRunSpec("恢复一致性");
     spec.agentSpec.toolSnapshots = frozen;
-    await c.ports.runs.createRun({ runId, spec, status: "CANCELLED", now: Date.now() });
+    const segment = await c.ports.runs.createRun({ runId, spec, status: "CANCELLED", now: Date.now() });
+    await segment.release(Date.now());
+    const before = await c.ports.transcript.readAll(runId);
     try {
       for await (const _ of c.runtime.resume(runId)) { /* 应在首个事件前拒绝 */ }
       return false;
     } catch (error) {
       return error instanceof ResumeToolsetMismatchError && error.message.includes("计划检查点") &&
-        model.turnsConsumed === 0 && (await c.ports.transcript.readAll(runId)).length === 0 &&
+        model.turnsConsumed === 0 && isDeepStrictEqual(await c.ports.transcript.readAll(runId), before) &&
         (await c.ports.runs.getStatus(runId)) === "CANCELLED";
     }
   } finally {

@@ -1,7 +1,14 @@
 import {
-  ENDPOINT_SELECTIONS, EndpointConfigError, endpointChoices, loadEnv, prepareEndpoint, readEndpointConfig,
-  type ComposeOptions, type EndpointChoice, type PreparedEndpoint,
-} from "../../cli/src/compose.js";
+  ENDPOINT_SELECTIONS,
+  EndpointConfigError,
+  endpointChoices,
+  loadEnv,
+  prepareEndpoint,
+  readEndpointConfig,
+  type EndpointChoice,
+  type PreparedEndpoint,
+} from "../../cli/src/endpoints.js";
+import { type ComposeOptions } from "../../cli/src/compose.js";
 
 import type { UiModelOption } from "../../web-api.js";
 

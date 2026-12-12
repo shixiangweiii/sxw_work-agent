@@ -22,11 +22,9 @@ export type AgentSpecId = Brand<string, "AgentSpecId">;
 export type EndpointId = Brand<string, "EndpointId">;
 export type EndpointCapabilityProfileId = Brand<string, "EndpointCapabilityProfileId">;
 export type ModelInvocationId = Brand<string, "ModelInvocationId">;
-export type ContextItemId = Brand<string, "ContextItemId">;
 export type ContextFrameId = Brand<string, "ContextFrameId">;
 export type ActionBatchId = Brand<string, "ActionBatchId">;
 export type ActionId = Brand<string, "ActionId">;
-export type AttemptId = Brand<string, "AttemptId">;
 export type ToolId = Brand<string, "ToolId">;
 
 /** 把裸 string 标记为某种 ID。只应在 IdGeneratorPort 与反序列化边界使用。 */
@@ -40,13 +38,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-/**
- * 短摘要。**全仓唯一一份** —— `inputDigest`、`ResolvedEffect.digest`、
- * ContextItem/Frame 的 contentHash 都走它。
- *
- * 【定】不要在各文件里各写一个 `sha256(s).slice(0, 32)`：Progress Guard 的
- * 打转检测比的正是这几个 digest，两处口径一旦分叉，比对会静默失准。
- */
+/** 操作输入、Effect 与进展窗口使用同一摘要口径。 */
 export function digest(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 32);
 }

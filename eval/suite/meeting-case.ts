@@ -1,7 +1,9 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CollectingTraceSink, DEFAULT_CONTEXT_POLICY, type ModelPort, type RunEvent } from "@workagent/harness-runtime";
-import { REPO_ROOT, compose, prepareDwsTools, type EndpointChoice } from "../../apps/cli/src/compose.js";
+import { REPO_ROOT } from "../../apps/cli/src/paths.js";
+import { compose, prepareDwsTools } from "../../apps/cli/src/compose.js";
+import { type EndpointChoice } from "../../apps/cli/src/endpoints.js";
 import { publishSegment } from "../../apps/cli/src/trace/langfuse.js";
 import { ScriptedModelPort, type ScriptedTurn } from "../../apps/cli/src/verify/harness.js";
 import { meetingTask } from "../../cases/meeting-actions/src/task.js";
@@ -138,7 +140,7 @@ export async function runMeeting(root: string, scenario: Scenario, opts: {
     },
   });
   try {
-    const spec = c.makeRunSpec(meetingTask, "EVAL", { turns: opts.maxTurns ?? 20 });
+    const spec = c.makeRunSpec(meetingTask, { entry: "EVAL", budgetOverrides: { turns: opts.maxTurns ?? 20 } });
     async function drain(gen: ReturnType<typeof c.runtime.start>) {
       let step = await gen.next();
       while (!step.done) step = await gen.next();

@@ -35,7 +35,8 @@ import {
   createAnthropicModelPort,
   createAnthropicProtocol,
 } from "@workagent/shape-anthropic-messages";
-import { compose, REPO_ROOT, type Composed } from "../compose.js";
+import { compose, type Composed } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import {
   readModelInvocationAudit,
 } from "../model-audit/file-store.js";
@@ -156,7 +157,7 @@ async function main(): Promise<void> {
       modelPortOverride: model,
       dbPath: ":memory:",
     });
-    const webRun = await drain(web, web.makeRunSpec("Web 入口", "WEB"));
+    const webRun = await drain(web, web.makeRunSpec("Web 入口", { entry: "WEB" }));
     web.db.close();
     const webFiles = auditFilesFor(webRun.runId);
 
@@ -168,7 +169,7 @@ async function main(): Promise<void> {
       modelPortOverride: model,
       dbPath: ":memory:",
     });
-    const evalRun = await drain(evalRunComposed, evalRunComposed.makeRunSpec("评测入口", "EVAL"));
+    const evalRun = await drain(evalRunComposed, evalRunComposed.makeRunSpec("评测入口", { entry: "EVAL" }));
     evalRunComposed.db.close();
     const evalFiles = auditFilesFor(evalRun.runId);
 
@@ -299,9 +300,6 @@ async function main(): Promise<void> {
     ] as const;
     const classifier = createAnthropicProtocol({
       profile,
-      tools: [],
-      systemPrompt: "",
-      maxOutputTokens: 1024,
     });
     const mappingResults = streamErrorMappings.map(([type, code, category, retryability], index) => {
       const body = index === 2
@@ -384,7 +382,7 @@ async function main(): Promise<void> {
     });
     const budgetedRun = await drain(
       budgeted,
-      budgeted.makeRunSpec("预算打断慢调用", "CLI", { activeWallClockMs: 120 }),
+      budgeted.makeRunSpec("预算打断慢调用", { budgetOverrides: { activeWallClockMs: 120 } }),
     );
     budgeted.db.close();
     const budgetedRead = readModelInvocationAudit(auditFilesFor(budgetedRun.runId)[0]!);

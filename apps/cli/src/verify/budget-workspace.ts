@@ -58,7 +58,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
       if (Date.now() > end) throw new Error("未按预期释放前台 " + id);
       await pause(30);
     }
-    const detail = await service.host.detail(id);
+    const detail = await service.host.history.detail(id);
     if (!detail) throw new Error("找不到原执行 " + id);
     return detail;
   }

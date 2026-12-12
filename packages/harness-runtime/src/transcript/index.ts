@@ -60,6 +60,21 @@ export function rebuildFromEntries(entries: TranscriptEntry[]): ContextMessage[]
  */
 export const RUN_FACTS_META_KIND = "RUN_FACTS";
 
+/** 创建事务、首次执行与检查共享一次时间基准。离线时间只计入总墙钟。 */
+export function initialRunFacts(startedAt: number): ResumableRunFacts {
+  return {
+    turnCount: 0, consecutiveFailures: 0, verifications: [], recoveryItems: [], lastSequence: 0,
+    budgetUsage: {
+      turns: 0, modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0, billedInputTokens: 0,
+      activeWallClockMs: 0, startedAt,
+    },
+  };
+}
+
+export function taskMessage(task: string): ContextMessage {
+  return { role: "user", origin: "USER", turn: 0, content: [{ type: "text", text: task }] };
+}
+
 export function makeRunFactsEntry(
   runId: RunId,
   facts: ResumableRunFacts,

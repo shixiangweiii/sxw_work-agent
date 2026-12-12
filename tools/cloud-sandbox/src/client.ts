@@ -1,25 +1,8 @@
-/**
- * 沙箱池（`sxw_fc-sandbox`）的 HTTP 客户端。**只会说话，不做判定。**
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】判定全在 `handler.ts`：读黑名单、outputs 边界、回显核对、产物登记。
- * 判定若写进这里，验收脚本只能拿一个假池子去**模仿**它，判据测的就成了假池子
- * —— 与 ADR-0013「判定不进 Swift 助手」一字不差。
- *
- * 【定】边界 grep 第 16 条守着这个文件不进 `packages/` 与 `adapters/`。
- * 诱惑形态与 MCP 第 12 条同构：把它搬进 `ports/` 叫一个「SandboxPort」，
- * 那里本来就叫 Port，看着天经地义 —— 而边界 4 / 6 / 7 一条都不会响。
- * ══════════════════════════════════════════════════════════════════════
- */
-
-/** 池子里一次借用。`leaseId` 是**凭证**，不得出现在 output / 事件 / trace / 审批面。 */
+/** 【场景工具】办公、开发、聊天中的云命令及文件传输。错误信息不得含租约和服务器原文。 */
 export interface Lease {
   leaseId: string;
-  sandboxId: string;
+  active: boolean;
   expiresAt: number;
-  /** 本次借用生效的出网策略（池子回给我们的「我按这个下发了」）。 */
-  egress?: EgressEcho;
-  /** 平台自己回显的那一份。闸门二比的就是它。 */
   egressPlatform?: EgressEcho;
 }
 
@@ -83,102 +66,117 @@ export class PoolClient {
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
-  get baseUrl(): string {
-    return this.opts.baseUrl;
-  }
-
-  async acquire(egress: EgressRequest | undefined, leaseTtlMs: number): Promise<Lease> {
-    const body: Record<string, unknown> = {
+  async acquire(egress: EgressRequest | undefined, ttlMs: number, signal: AbortSignal): Promise<Lease> {
+    const r = await this.call("POST", "/v1/leases", {
       wait_timeout_s: this.opts.waitTimeoutMs / 1000,
-      lease_ttl_s: leaseTtlMs / 1000,
-    };
-    // 【定】不传 egress ＝ 池子按彻底断网处理。**不要**为了「显式」而传一个
-    // 等价的全禁策略 —— 那会让「调用方要求断网」与「调用方没说」在池子的
-    // 借用记录上不可区分，而这两件事在事后归因时完全不同。
-    if (egress) body.egress = egress;
-    const r = await this.call("POST", "/v1/leases", body, this.opts.waitTimeoutMs + 10_000);
-    const j = (await r.json()) as Record<string, unknown>;
+      lease_ttl_s: ttlMs / 1000,
+      ...(egress ? { egress } : {}),
+    }, this.opts.waitTimeoutMs + 10_000, signal);
+    const row = await r.json() as Record<string, unknown>;
+    if (typeof row.lease_id !== "string" || !row.lease_id.trim()) {
+      throw new PoolError("SANDBOX_ERROR", "借用响应缺少有效租约。");
+    }
+    // 其余字段无效时仍保留 ID，交由执行器在 finally 归还。
     return {
-      leaseId: String(j.lease_id),
-      sandboxId: String(j.sandbox_id),
-      expiresAt: Number(j.expires_at),
-      egress: (j.egress as EgressEcho) ?? undefined,
-      egressPlatform: (j.egress_platform as EgressEcho) ?? undefined,
+      leaseId: row.lease_id,
+      active: row.state === "ACTIVE" && typeof row.sandbox_id === "string" && !!row.sandbox_id,
+      expiresAt: typeof row.expires_at === "number" && typeof row.hard_deadline === "number"
+        ? Math.min(row.expires_at, row.hard_deadline) * 1000 : NaN,
+      egressPlatform: row.egress_platform as EgressEcho | undefined,
     };
   }
 
-  async release(leaseId: string): Promise<void> {
-    await this.call("DELETE", `/v1/leases/${encodeURIComponent(leaseId)}`, undefined, this.opts.requestTimeoutMs);
+  async release(id: string): Promise<"DESTROYED" | "RELEASED" | "UNCONFIRMED"> {
+    // 取消执行后仍需归还，清理拥有独立的短超时。
+    const r = await this.call("DELETE", this.path(id), undefined, Math.min(this.opts.requestTimeoutMs, 25_000));
+    const reply = await r.json() as Record<string, unknown>;
+    if (reply.lease_id !== id || typeof reply.state !== "string" || typeof reply.destroyed !== "boolean" ||
+        !["RELEASED", "EXPIRED", "FAILED"].includes(reply.state)) {
+      return "UNCONFIRMED";
+    }
+    return reply.destroyed === true ? "DESTROYED" : "RELEASED";
   }
 
-  async upload(leaseId: string, path: string, data: Uint8Array): Promise<void> {
-    const url = `/v1/leases/${encodeURIComponent(leaseId)}/files?path=${encodeURIComponent(path)}`;
-    await this.call("PUT", url, data, this.opts.requestTimeoutMs);
+  async upload(id: string, path: string, data: Uint8Array, signal: AbortSignal): Promise<void> {
+    const r = await this.call("PUT", this.path(id, path), data, this.opts.requestTimeoutMs, signal);
+    const reply = await r.json() as Record<string, unknown>;
+    if (reply.size !== data.byteLength || reply.path !== path) {
+      throw new PoolError("SANDBOX_ERROR", "上传回执与请求不一致。");
+    }
   }
 
-  async download(leaseId: string, path: string): Promise<Uint8Array> {
-    const url = `/v1/leases/${encodeURIComponent(leaseId)}/files?path=${encodeURIComponent(path)}`;
-    const r = await this.call("GET", url, undefined, this.opts.requestTimeoutMs);
-    return new Uint8Array(await r.arrayBuffer());
+  async download(id: string, path: string, limit: number, signal: AbortSignal): Promise<Uint8Array> {
+    const r = await this.call("GET", this.path(id, path), undefined, this.opts.requestTimeoutMs, signal);
+    const tooLarge = new PoolError("SANDBOX_ERROR", "下载大小超过上限。");
+    if (Number(r.headers.get("content-length")) > limit) {
+      await r.body?.cancel();
+      throw tooLarge;
+    }
+    if (!r.body) throw new PoolError("SANDBOX_ERROR", "文件响应缺少内容。");
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = r.body.getReader();
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const { value, done } = await reader.read();
+        if (done) return Buffer.concat(chunks, size);
+        // 即使服务器省略长度或传输时解压，也按实际接收字节限制内存。
+        size += value.byteLength;
+        if (size > limit) throw tooLarge;
+        chunks.push(value);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
   }
 
-  async command(leaseId: string, cmd: string, cwd: string, timeoutMs: number): Promise<ExecResult> {
-    const r = await this.call(
-      "POST",
-      `/v1/leases/${encodeURIComponent(leaseId)}/commands`,
-      { cmd, cwd, timeout_s: timeoutMs / 1000 },
-      timeoutMs + 30_000,
-    );
-    const j = (await r.json()) as Record<string, unknown>;
+  async command(id: string, cmd: string, cwd: string, timeoutMs: number, signal: AbortSignal): Promise<ExecResult> {
+    const r = await this.call("POST", this.path(id) + "/commands",
+      { cmd, cwd, timeout_s: timeoutMs / 1000 }, timeoutMs + 30_000, signal);
+    const j = await r.json() as Record<string, unknown>;
+    if (typeof j.exit_code !== "number" || !Number.isInteger(j.exit_code) ||
+        typeof j.stdout !== "string" || typeof j.stderr !== "string") {
+      throw new PoolError("SANDBOX_ERROR", "命令响应不完整。");
+    }
     return {
-      exitCode: Number(j.exit_code),
-      stdout: String(j.stdout ?? ""),
-      stderr: String(j.stderr ?? ""),
-      error: j.error ? String(j.error) : undefined,
+      exitCode: j.exit_code,
+      stdout: j.stdout,
+      stderr: j.stderr,
+      error: typeof j.error === "string" ? j.error : undefined,
       truncated: j.truncated === true,
       stdoutBytes: Number(j.stdout_bytes ?? 0),
       stderrBytes: Number(j.stderr_bytes ?? 0),
     };
   }
 
+  private path(id: string, file?: string): string {
+    return "/v1/leases/" + encodeURIComponent(id) + (file ? "/files?path=" + encodeURIComponent(file) : "");
+  }
+
   private async call(
-    method: string,
-    path: string,
-    body: unknown,
-    timeoutMs: number,
+    method: string, path: string, body: unknown, timeoutMs: number, signal?: AbortSignal,
   ): Promise<Response> {
+    signal?.throwIfAborted();
     const headers: Record<string, string> = {};
-    if (this.opts.apiKey) headers.authorization = `Bearer ${this.opts.apiKey}`;
-    let payload: string | Uint8Array | undefined;
-    if (body instanceof Uint8Array) {
-      payload = body;
-      headers["content-type"] = "application/octet-stream";
-    } else if (body !== undefined) {
-      payload = JSON.stringify(body);
-      headers["content-type"] = "application/json";
-    }
+    if (this.opts.apiKey) headers.authorization = "Bearer " + this.opts.apiKey;
+    const binary = body instanceof Uint8Array;
+    if (body !== undefined) headers["content-type"] = binary ? "application/octet-stream" : "application/json";
+    const timeout = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.opts.baseUrl}${path}`, {
-        method,
-        headers,
-        ...(payload === undefined ? {} : { body: payload as unknown as string }),
-        signal: AbortSignal.timeout(timeoutMs),
+      res = await this.fetchImpl(this.opts.baseUrl + path, {
+        method, headers,
+        body: binary ? Buffer.from(body.buffer, body.byteOffset, body.byteLength) : JSON.stringify(body),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
-    } catch (e) {
-      throw new PoolError("UNREACHABLE", `连不上沙箱池 ${this.opts.baseUrl}：${(e as Error).message}`);
+    } catch {
+      throw new PoolError("UNREACHABLE", "沙箱池请求未取得响应。");
     }
     if (res.ok) return res;
-    const text = (await res.text().catch(() => "")).slice(0, 400);
-    /**
-     * 【定】这张映射表决定了 Atlas 事实表里写什么，它必须逐条对得上池子的语义：
-     *   429 队列满 / 503 排空中 / 504 等待超时 → **一个沙箱都没借到**，命令没跑；
-     *   502 → 沙箱侧出错，跑没跑说不清。
-     * 合并成一类的后果很具体：「池子忙」会被记成「副作用状态未知」，
-     * 于是一次本该直接重试的请求变成了要人来销账的恢复项。
-     */
-    const kind: PoolFailureKind =
-      res.status === 429 || res.status === 503 || res.status === 504 ? "NOT_ACQUIRED" : "SANDBOX_ERROR";
-    throw new PoolError(kind, `沙箱池返回 ${res.status}：${text}`, res.status);
+    await res.body?.cancel().catch(() => {});
+    // 同一 HTTP 状态出现在命令阶段时不能证明命令未投递。
+    const refused = path === "/v1/leases" && [429, 503, 504].includes(res.status);
+    throw new PoolError(refused ? "NOT_ACQUIRED" : "SANDBOX_ERROR", "沙箱池 HTTP " + res.status, res.status);
   }
 }

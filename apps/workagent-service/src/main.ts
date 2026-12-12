@@ -11,17 +11,15 @@
  */
 
 import { resolve } from "node:path";
+import { parseApprovalMode, parseBudgetFlags, parseSandboxArg } from "../../cli/src/execution-policy.js";
+import { parseEndpointArg } from "../../cli/src/endpoints.js";
 import {
-  parseApprovalMode,
-  parseBudgetFlags,
-  parseEndpointArg,
-  parseSandboxArg,
   REPO_ROOT,
   DEFAULT_STATE_DIR,
   defaultCloudSandboxConfigPath,
   defaultMcpConfigPath,
-  prepareDwsTools,
-} from "../../cli/src/compose.js";
+} from "../../cli/src/paths.js";
+import { prepareDwsTools } from "../../cli/src/compose.js";
 import { connectMcpServers } from "@workagent/tools-mcp";
 import { loadCloudSandboxConfig } from "@workagent/tools-cloud-sandbox";
 import {

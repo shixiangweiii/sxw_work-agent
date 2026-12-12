@@ -19,20 +19,22 @@
  * 【定】已排空并落盘为消息的才是事实，队列里的不是。
  * 因此 drain() 之后调用方必须先把它们落盘再进内存 messages（不变量 5）。
  *
- * 【定】队列里只有**话本身**。此前每条还带 `intent`（ADD_CONTEXT /
- * CONSTRAIN / REDIRECT）、`urgency`（NEXT_FRAME / NEXT_SAFE_POINT）与 `at`，
- * 而 facade 一律写死前两个常量、主循环只读 `content` —— 三个纯装饰字段
- * 描述着一套并不存在的调度语义（插话永远在下一轮迭代开始处排空）。
+ * 以唯一 ID 关联发送回执和已提交消息，避免相同文本相互误认。
  */
-export class InterjectQueue {
-  private items: string[] = [];
+interface Interjection {
+  id: string;
+  content: string;
+}
 
-  push(content: string): void {
-    this.items.push(content);
+export class InterjectQueue {
+  private items: Interjection[] = [];
+
+  push(item: Interjection): void {
+    this.items.push(item);
   }
 
   /** 排空并返回。调用方负责落盘。 */
-  drain(): string[] {
+  drain(): Interjection[] {
     const out = this.items;
     this.items = [];
     return out;
@@ -48,7 +50,6 @@ export class InterjectQueue {
 export class RunInterrupts {
   private readonly controller = new AbortController();
   readonly interjections = new InterjectQueue();
-  private cancelReason: string | undefined;
 
   get signal(): AbortSignal {
     return this.controller.signal;
@@ -58,14 +59,9 @@ export class RunInterrupts {
     return this.controller.signal.aborted;
   }
 
-  get reason(): string | undefined {
-    return this.cancelReason;
-  }
-
   cancel(reason = "用户取消"): void {
     if (this.controller.signal.aborted) return;
-    this.cancelReason = reason;
-    this.controller.abort();
+    this.controller.abort(new DOMException(reason, "AbortError"));
   }
 
   /**

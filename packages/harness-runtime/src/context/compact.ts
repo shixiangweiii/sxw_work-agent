@@ -1,29 +1,4 @@
-/**
- * Compact（V05 §11.6、§11.8）。
- *
- * 压缩顺序不是随便定的，它来自实测的缓存规则：
- *
- *   Compact 重写中部的代价 ∝ 改写点有多靠前。改写点之后的缓存全丢，之前的保留。
- *
- * 四个端点里三个确认是严格前缀匹配（改前缀第一处 → 命中归零）。
- * 因此本实现只从**尾部**动刀，绝不重写靠前的内容 —— 这不是偷懒，是可估价的成本选择。
- *
- * ══════════════════════════════════════════════════════════════════════
- * R-6 修复前，这个模块有三个叠在一起的缺陷。早期规划只承认了
- * 「Compact 写了但没被真跑过」（覆盖率问题），而实际情况更糟：**跑到了也不对**。
- *
- *   1. 压缩结果只作用于 compileFrame 内的局部变量，runLoop 后续仍从原始
- *      state.messages 追加 → 下一轮又看到未压缩的历史，等于没压；
- *   2. 从不写 COMPACT_BOUNDARY → transcript 的「从最后一个 boundary 之后重建」
- *      语义永远不触发，resume 也重建不出刚才用过的压缩上下文；
- *   3. targetTokens 收了但一次也没读 —— 一压就把所有能丢的全丢光，
- *      为了省 100 token 丢掉整段历史。
- *
- * 三条都在这一轮修掉。第 2 条的落点在 run-loop（写 boundary ＋ 回写 messages），
- * 本文件负责第 1 条要用的返回值和第 3 条的收敛逻辑。
- * ══════════════════════════════════════════════════════════════════════
- */
-
+/** 保留用户约束、模型协议和近期进展，从最旧可移除单元开始压缩。重写点之后的缓存可能失效。 */
 import type { CompactionRecord, ModelContent } from "../types/context.js";
 import type { ContextMessage } from "../types/transcript.js";
 import type { ModelProtocolPort } from "../ports/index.js";
@@ -106,8 +81,6 @@ export function compactMessages(
   // 整个单元原子地丢或不丢。
   const units = protocolUnits(working);
 
-  // 第一条 user 消息 = 当前目标，永不丢弃
-  const firstUser = working.findIndex((m) => isUserInput(m));
   const plan = latestPlan(working);
 
   /**
@@ -141,7 +114,6 @@ export function compactMessages(
    * 它们不是用户说的话。用 role 判定会把工具结果和旧 Compact 摘要永久保护。
    */
   const selfProtected = (m: ContextMessage, idx: number): boolean =>
-    idx === firstUser ||
     (idx === plan?.index && !plan.replacement) ||
     recentTurns.has(m.turn) ||
     isUserInput(m) ||
@@ -217,7 +189,7 @@ export function compactMessages(
     freedTokens,
     record: {
       reason:
-        `尾部压缩选择：整体移出 ${droppedCount} 条消息` +
+        `按最旧可移除单元压缩：整体移出 ${droppedCount} 条消息` +
         (reasoningFreed > 0 ? `，并剥离推理块（约 ${reasoningFreed} tokens）` : "") +
         `；收敛目标 ${deps.targetTokens} tokens`,
       freedTokens,
@@ -310,7 +282,7 @@ function protocolUnits(messages: ContextMessage[]): number[][] {
     byRoot.set(r, list);
   });
 
-  // 最旧优先 —— 尾部动刀，靠前的内容留着，缓存前缀才保得住。
+  // 按组内最早消息排序。优先保留近期工具结果，旧协议单元整体移出。
   return [...byRoot.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
 }
 

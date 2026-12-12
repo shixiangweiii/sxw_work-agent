@@ -98,7 +98,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
   await article.locator(".rv-stream").waitFor();
   await article.locator(".rv-artifact > summary").click();
   const preview = await article.locator(".rv-artifact pre").textContent();
-  const detail = await service.host.detail(first.runId);
+  const detail = await service.host.history.detail(first.runId);
   const human = detail?.timeline.find((e) => e.kind === "APPROVAL" && e.decidedBy === "HUMAN");
   fact("交付文件", detail?.artifacts[0]?.path);
   fact("登记及验证", detail?.artifacts[0]?.verifyDetail);
@@ -119,7 +119,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
   await article.waitFor();
   const second = await send(followup);
   const followupAnswer = await answer(second.runId);
-  const secondDetail = await service.host.detail(second.runId);
+  const secondDetail = await service.host.history.detail(second.runId);
   fact("对话中的执行", first.runId + " → " + second.runId);
   // 注入 C1：Composer.send 不传 conversationId，替身收到的请求中就没有“样品复核”。
   verdict(followupAnswer === "首要行动是复核样品。" && secondDetail?.spec.modelId === "qwen3.7-plus" &&
@@ -190,7 +190,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
   await page.getByLabel("接手说明").fill(note);
   await button("我做完了").click();
   await answer(interaction.runId);
-  const actions = (await service.host.detail(interaction.runId))?.timeline.filter((e) => e.kind === "TOOL_ACTIVITY");
+  const actions = (await service.host.history.detail(interaction.runId))?.timeline.filter((e) => e.kind === "TOOL_ACTIVITY");
   fact("人机通道", actions?.map((e) => e.toolName));
   // 注入 E1：RunActions 接管提交去掉 note，仍可结算但工具记录中没有操作员说明。
   verdict(!!actions?.[0]?.result?.includes('"choice":"用 Markdown"') &&
@@ -200,7 +200,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
   await button("用 Markdown").waitFor();
   await ui("stop").click();
   await button("恢复执行").waitFor();
-  const cancelled = (await service.host.detail(stopped.runId))?.status;
+  const cancelled = (await service.host.history.detail(stopped.runId))?.status;
   const [restart] = await Promise.all([
     page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname.startsWith("/api/runs")),
     button("恢复执行").click(),
@@ -210,7 +210,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
     await button("我做完了").click();
     await answer(stopped.runId);
   }
-  const resumed = await service.host.detail(stopped.runId);
+  const resumed = await service.host.history.detail(stopped.runId);
   fact("原执行状态", cancelled + " → " + resumed?.status);
   // 注入 E2：RunActions 的“恢复执行”改为 POST /api/runs，旧执行永远停在 CANCELLED。
   verdict(inPlace && cancelled === "CANCELLED" && resumed?.status === "COMPLETED",
@@ -293,6 +293,39 @@ async function exercise(page: Page, { service, root }: Fixture) {
     await page.locator("#pending .primary").click();
     await page.locator("#runbar .status.COMPLETED").waitFor();
   }
+  section("H. 临时授权在两个视图中可见且可撤销");
+  await page.goto(service.url);
+  const temporary = await send("临时批准测试");
+  await button("批准并在本次执行中自动放行一般操作").click();
+  await button("我做完了").waitFor();
+  await ui("elevated").waitFor();
+  const effective = service.host.info();
+  const inspector = await page.context().newPage();
+  inspector.setDefaultTimeout(8000);
+  try {
+    const url = new URL("/inspector.html", service.url);
+    url.search = new URL(service.url).search;
+    url.searchParams.set("run", temporary.runId);
+    await inspector.goto(url.href);
+    const revoke = inspector.getByRole("button", { name: "撤销临时授权" });
+    await revoke.waitFor();
+    const visible = (await inspector.locator("#svcinfo").innerText()).includes(temporary.runId);
+    await revoke.click();
+    await ui("elevated").waitFor({ state: "hidden" });
+    await button("我做完了").click();
+    await button("批准").waitFor();
+    const pendingAgain = service.host.pending(temporary.runId)[0];
+    fact("项目审批 / 临时授权 / 撤销后待处理", [effective.approvalModeId, effective.elevatedRunId, pendingAgain?.kind]);
+    // 删除白盒授权标签中的 runId，或撤销只改界面不改宿主，均会失败。
+    verdict(visible && effective.approvalModeId === "CONFIRM" && effective.elevatedRunId === temporary.runId &&
+      !service.host.info().elevatedRunId && pendingAgain?.approval?.toolName === "write_file",
+      "工作台提升、白盒看到执行编号并撤销，下一次写入重新询问");
+    await button("批准").click();
+    await answer(temporary.runId);
+  } finally {
+    await inspector.close();
+  }
+
 }
 
 async function verify() {
@@ -305,7 +338,8 @@ async function verify() {
     });
     try {
       fact("Chromium", browser.version());
-      const page = await browser.newPage({ viewport: { width: 1320, height: 850 }, locale: "zh-CN" });
+      const context = await browser.newContext({ viewport: { width: 1320, height: 850 }, locale: "zh-CN" });
+      const page = await context.newPage();
       await exercise(page, fixture);
     } finally {
       await browser.close();

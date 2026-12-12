@@ -39,7 +39,8 @@ import {
 import { commonMechanismTools, commonSceneTools, commonTools, renderText } from "@workagent/tools-common";
 import { microCaseTools } from "@workagent/micro-cases";
 import { runSegment } from "@workagent/testkit";
-import { DEFAULT_TOOLS, REPO_ROOT, compose } from "../compose.js";
+import { DEFAULT_TOOLS, compose } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import { BOUNDARIES, grepBoundary } from "./boundaries.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
@@ -259,6 +260,14 @@ async function main(): Promise<void> {
       "   把注释算成违规，这些 grep 会永远红，然后被人加白名单加到失去意义。\n",
   );
 
+  // 将 grepBoundary 的异常分支改为返回 []，缺路径就会被误判为通过。
+  let scanFailed = false;
+  try {
+    grepBoundary({ ...BOUNDARIES[0]!, paths: ["__missing_boundary_scan_root__"] });
+  } catch (error) {
+    scanFailed = /边界 1 扫描失败/.test(String(error));
+  }
+  verdict(scanFailed, "缺失扫描目录时必须明确报错");
   let boundariesOk = true;
   for (const b of BOUNDARIES) {
     const hits = grepBoundary(b);
@@ -284,7 +293,7 @@ async function main(): Promise<void> {
   try {
     writeFileSync(
       canary,
-      '// 判别力实测的临时文件，写完立刻删。\nimport { microCaseTools } from "@workagent/micro-cases";\nexport const x = microCaseTools;\n',
+      '// 判别力实测的临时文件，写完立刻删。\nimport { microCaseTools } from "@workagent/micro-cases";\nimport "@workagent/meeting-actions";\nexport const x = microCaseTools;\n',
       "utf8",
     );
     canaryHits = grepBoundary(BOUNDARIES.find((b) => b.id === "6b")!);
@@ -297,7 +306,9 @@ async function main(): Promise<void> {
       /* 已经不在了 */
     }
   }
-  const canaryCaught = canaryHits.some((h) => h.includes("__boundary_canary.ts"));
+  const canaryCaught = ["micro-cases", "meeting-actions"].every((name) =>
+    canaryHits.some((h) => h.includes("__boundary_canary.ts") && h.includes("@workagent/" + name)),
+  );
   const canaryCleaned = !existsSync(canary);
   fact("注入后第 6b 条命中", canaryHits.length === 0 ? "0（没抓到）" : canaryHits.join(" | "));
   fact("注入文件已清理", canaryCleaned ? "是" : "否（文件仍存在）");

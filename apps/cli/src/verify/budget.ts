@@ -43,7 +43,8 @@ import {
   type ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { listDirSnapshot, writeFileSnapshot } from "@workagent/tools-common";
-import { compose, DEFAULT_SYSTEM_PROMPT } from "../compose.js";
+import { compose } from "../compose.js";
+import { DEFAULT_SYSTEM_PROMPT } from "../system-prompts.js";
 import { ScriptedModelPort, banner, fact, makeUsage, runVerify, section, verdict, type ScriptedTurn } from "./harness.js";
 
 interface RunResult {
@@ -265,7 +266,7 @@ async function main(): Promise<void> {
     console.log(
       "   【定】A 段证明的是**读取点**能用，不是这条轴在真实 Run 里开着 ——\n" +
         "   它给每条轴都注入了一个 Partial 覆盖。而生产装配用的是 DEFAULT_BUDGETS，\n" +
-        "   `limit === undefined` 的轴会被 checkBudgets 直接 continue 掉。\n\n" +
+        "   `limit === undefined` 的轴会被 budgetVerdicts 直接 continue 掉。\n\n" +
         "   R-1 修复前，两条 token 轴长期没有默认值，\n" +
         "   今天除了故意留空的 total wall 之外，其余七条轴都有生产默认值。\n" +
         "   代价是 2026-08-28 办公任务实跑的题 1 单次 run 烧掉 420,784 billed input token，\n" +
@@ -500,7 +501,7 @@ async function main(): Promise<void> {
         approvalDecider: async () => ({ approved: true }),
         ...(o.startup ? { budgetOverrides: o.startup } : {}),
       });
-      const spec = composed.makeRunSpec("预算参数化验收", "CLI", o.perRun);
+      const spec = composed.makeRunSpec("预算参数化验收", { budgetOverrides: o.perRun });
       const gen = composed.runtime.start(spec); // ← 一个字都不覆盖
       let runId = "";
       let terminal = "";

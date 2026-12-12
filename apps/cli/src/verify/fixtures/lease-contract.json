@@ -1,0 +1,135 @@
+{
+  "acquire": {
+    "status": 200,
+    "body": {
+      "lease_id": "lease-fixture",
+      "sandbox_id": "fake-000000000001",
+      "state": "ACTIVE",
+      "source": "ready",
+      "created_at": 4102444800.0,
+      "expires_at": 4102445400.0,
+      "hard_deadline": 4102448400.0,
+      "ended_at": null,
+      "wait_ms": 0.0,
+      "client_id": "anonymous",
+      "egress": {
+        "allow_out": [],
+        "deny_out": [
+          "0.0.0.0/0"
+        ],
+        "mode": "allowlist",
+        "rules": {}
+      },
+      "egress_platform": {
+        "allow_out": [],
+        "allow_public_traffic": false,
+        "deny_out": [
+          "0.0.0.0/0"
+        ],
+        "rules": {}
+      }
+    }
+  },
+  "queueFull": {
+    "status": 429,
+    "body": {
+      "error": "QueueFull",
+      "detail": "queue is full (0)"
+    }
+  },
+  "command": {
+    "status": 200,
+    "body": {
+      "exit_code": 0,
+      "stdout": "ran: fixture\n",
+      "stderr": "",
+      "error": null,
+      "truncated": false,
+      "stdout_bytes": 13,
+      "stderr_bytes": 0
+    }
+  },
+  "timeout": {
+    "status": 200,
+    "body": {
+      "exit_code": -1,
+      "stdout": "partial\n",
+      "stderr": "",
+      "error": "TimeoutError: command exceeded 1s",
+      "truncated": false,
+      "stdout_bytes": 8,
+      "stderr_bytes": 0
+    }
+  },
+  "releasePending": {
+    "status": 200,
+    "body": {
+      "lease_id": "lease-fixture",
+      "sandbox_id": "fake-000000000001",
+      "state": "RELEASED",
+      "source": "ready",
+      "created_at": 4102444800.0,
+      "expires_at": 4102445400.0,
+      "hard_deadline": 4102448400.0,
+      "ended_at": 4102444801.0,
+      "wait_ms": 0.0,
+      "client_id": "anonymous",
+      "egress": {
+        "allow_out": [],
+        "deny_out": [
+          "0.0.0.0/0"
+        ],
+        "mode": "allowlist",
+        "rules": {}
+      },
+      "egress_platform": {
+        "allow_out": [],
+        "allow_public_traffic": false,
+        "deny_out": [
+          "0.0.0.0/0"
+        ],
+        "rules": {}
+      },
+      "destroyed": false
+    }
+  },
+  "inactive": {
+    "status": 409,
+    "body": {
+      "error": "LeaseNotActive",
+      "detail": "lease inactive or expired"
+    }
+  },
+  "releaseDone": {
+    "status": 200,
+    "body": {
+      "lease_id": "lease-fixture",
+      "sandbox_id": "fake-000000000001",
+      "state": "RELEASED",
+      "source": "ready",
+      "created_at": 4102444800.0,
+      "expires_at": 4102445400.0,
+      "hard_deadline": 4102448400.0,
+      "ended_at": 4102444801.0,
+      "wait_ms": 0.0,
+      "client_id": "anonymous",
+      "egress": {
+        "allow_out": [],
+        "deny_out": [
+          "0.0.0.0/0"
+        ],
+        "mode": "allowlist",
+        "rules": {}
+      },
+      "egress_platform": {
+        "allow_out": [],
+        "allow_public_traffic": false,
+        "deny_out": [
+          "0.0.0.0/0"
+        ],
+        "rules": {}
+      },
+      "destroyed": true
+    }
+  }
+}

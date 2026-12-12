@@ -1,0 +1,518 @@
+/** 用内存 SQLite、脚本化模型及 SDK 进程内 SSE 重放评审反例，全程不连接真实服务。 */
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { RunHistory } from "../../../workagent-service/src/run-history.js";
+import { makeFakePool } from "./fixtures/fake-sandbox-pool.js";
+import {
+  CollectingTraceSink, DEFAULT_CONTEXT_POLICY, asId, findUnpairedToolUses, makeError, readRunFacts, settleOutcome,
+  type ActionId, type ApprovalDecider, type ArtifactCheckFact, type RunEvent, type RunId, type StartResult,
+  type ToolSnapshot, type VerificationResult,
+} from "@workagent/harness-runtime";
+import { fakeProfile } from "@workagent/testkit";
+import { createAnthropicModelPort } from "@workagent/shape-anthropic-messages";
+import { compose, DEFAULT_TOOLS, ResumeToolsetMismatchError, type ComposeOptions } from "../compose.js";
+import { ScriptedModelPort, banner, fact, makeUsage, runVerify, section, tempWorkspace, verdict, type ScriptedTurn } from "./harness.js";
+import { solidPng } from "./fixtures/fake-gui-driver.js";
+
+const ws = tempWorkspace();
+const databases = new Set<ReturnType<typeof compose>["db"]>();
+const done = { text: "收尾", toolCalls: [] };
+const write = { name: "write_file", input: { path: "out.txt", content: "x" }, toolCallId: "write" };
+const list = { name: "list_dir", input: { path: "." }, toolCallId: "list" };
+const selected = (...names: string[]) => DEFAULT_TOOLS.filter((t) => names.includes(t.definition.name));
+const profile = fakeProfile();
+const cfg = {
+  choice: "bailian" as const, baseUrl: "http://127.0.0.1:1", apiKey: "local-fixture", modelId: profile.modelId,
+  profilePath: "", supportedModelIds: [profile.modelId],
+};
+
+function fixture(turns: ScriptedTurn[] = [done], options: Partial<ComposeOptions> = {}) {
+  const model = new ScriptedModelPort(turns);
+  const trace = new CollectingTraceSink();
+  const c = compose({
+    dbPath: ":memory:", workspaceRoot: ws.root, tools: selected("write_file", "list_dir"),
+    preparedEndpoint: { cfg, contextPolicy: DEFAULT_CONTEXT_POLICY, profile, notices: [] },
+    modelPortOverride: model, trace, approvalDecider: async () => ({ approved: false }),
+    ...options,
+  });
+  databases.add(c.db);
+  return { ...c, model, trace };
+}
+
+type Segment = AsyncGenerator<RunEvent, StartResult>;
+
+async function drive(gen: Segment) {
+  const events: RunEvent[] = [];
+  let step = await gen.next();
+  while (!step.done) {
+    events.push(step.value);
+    step = await gen.next();
+  }
+  return { ...step.value, events, id: events[0]!.runId };
+}
+
+async function stopAt(gen: Segment, type: RunEvent["type"]) {
+  for await (const event of gen) if (event.type === type) return event.runId;
+  throw new Error("未到达指定事件 " + type);
+}
+
+async function streams() {
+  section("A01 · 使用真实 SDK，注入不同的 SSE 结束位置");
+  const start = { type: "message_start", message: { usage: { input_tokens: 10 } } };
+  const prefix = [start, { type: "content_block_start", index: 0, content_block: { type: "text" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "前缀" } }];
+  const complete = (stop_reason: string) => [...prefix, { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason }, usage: { output_tokens: 7 } }, { type: "message_stop" }];
+  const noStop = complete("end_turn").slice(0, -1);
+  const partial = [start, { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t", name: "list_dir" } },
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(list.input) } },
+    { type: "content_block_stop", index: 0 }, { type: "message_delta", delta: { stop_reason: "tool_use" } }];
+  const original = globalThis.fetch;
+  try {
+    async function replay(events: Array<{ type: string; [key: string]: unknown }>) {
+      let requests = 0;
+      globalThis.fetch = async () => new Response((requests++ ? complete("end_turn") : events).map((e) =>
+        "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join(""),
+      { headers: { "Content-Type": "text/event-stream" } });
+      const local = fakeProfile({ tokens: { hasCountTokensEndpoint: false } });
+      const c = fixture([], {
+        preparedEndpoint: { cfg, contextPolicy: DEFAULT_CONTEXT_POLICY, profile: local, notices: [] },
+        modelPortOverride: createAnthropicModelPort({ ...cfg, profile: local }),
+      });
+      const result = await drive(c.runtime.start(c.makeRunSpec("完整回复")));
+      const usage = (await c.runtime.inspect(result.id))!.budgetUsage;
+      return {
+        kind: result.outcome?.kind, attempts: c.trace.byType("AttemptStarted").length,
+        prefix: result.outcome?.summary?.includes("前缀") ?? false, gaps: result.outcome?.incompleteItems.length,
+        input: usage.inputTokens, output: usage.outputTokens,
+      };
+    }
+    type Result = Awaited<ReturnType<typeof replay>>;
+    const rejected = (r: Result) => r.kind === "FAILED" && r.attempts === 0;
+    const toolEnd = (reason: string) => [...partial.slice(0, -1), ...complete(reason).slice(-2)];
+    const broken = [await replay([]), await replay(prefix), await replay(noStop), await replay(partial)];
+    fact("空流 / 文本 EOF / 缺停止 / 工具 EOF", broken.map((r) => r.kind));
+    // 注入 A01a：client.ts 中将 incomplete 改为 false。
+    verdict(broken.every(rejected) && broken[1]!.prefix, "A01a 未完整结束的流保留已见前缀，禁止成功及工具投递");
+
+    const limited = await replay(complete("max_tokens"));
+    const finished = await replay(complete("end_turn"));
+    // 注入 A01b：run-loop.ts 的 replyTruncated 改为 false。
+    verdict(limited.kind === "COMPLETED_WITH_LIMITS" && limited.gaps === 1 && finished.kind === "SUCCESS",
+      "A01b 已有正文的输出截断记录缺口，完整回复正常结束");
+
+    const empty = await replay([start, ...complete("end_turn").slice(-2)]);
+    const abnormal = [];
+    for (const reason of ["refusal", "pause_turn", "unrecognized"]) abnormal.push(await replay(complete(reason)));
+    const paused = await replay(toolEnd("pause_turn"));
+    const stopped = await replay(complete("stop_sequence"));
+    verdict(rejected(empty) && abnormal.every((r) => rejected(r) && r.prefix) && rejected(paused) && stopped.kind === "SUCCESS",
+      "A01c 传输闭合不能替代正文或完成原因，拒答和暂停保留原文，停止序列仍可正常收尾");
+
+    const conflict = [await replay(toolEnd("end_turn")), await replay(toolEnd("max_tokens"))];
+    const valid = await replay(toolEnd("tool_use"));
+    fact("结束 / 截断 / 合法工具的投递次数", [...conflict, valid].map((r) => r.attempts));
+    // 去掉 stopReason 与工具块的交叉校验，结束或截断的响应仍能投递工具。
+    verdict(conflict.every(rejected) && valid.kind === "SUCCESS" && valid.attempts === 1,
+      "A01d 只有工具停止原因能授权完整的工具块");
+
+    const misplaced = [start, ...complete("end_turn").slice(-2), ...prefix.slice(1), { type: "content_block_stop", index: 0 }];
+    const invalidId = [start, { type: "content_block_start", index: 0, content_block: { type: "tool_use", name: "list_dir" } },
+      ...toolEnd("tool_use").slice(2)];
+    // 迟到的用量不含任何块，不能依靠块关闭检查拦截它。
+    const lateUsage = [...complete("end_turn"), { type: "message_delta", usage: { output_tokens: 1 } }];
+    const late = await replay(lateUsage);
+    fact("结束时 / 结束后再次上报 / 实际计入", [finished.output, 1, late.output]);
+    const malformed = [await replay(misplaced), late, await replay(invalidId),
+      await replay([start, ...complete("end_turn")]),
+      await replay([start, prefix[1]!, prefix[1]!, ...complete("end_turn").slice(2)])];
+    // 去掉 stopped 检查，message_stop 之后追加用量仍会判成功。
+    verdict(late.output === finished.output && malformed.every(rejected), "A01e 终止后的内容、缺少身份的工具及重复开始事件不能通过");
+
+    const wrongUsage = [];
+    for (const output_tokens of [-1, "broken", 0.5]) {
+      wrongUsage.push(await replay([...partial.slice(0, -1),
+        { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens } },
+        { type: "message_stop" }]));
+    }
+    fact("负数、非数字、小数用量的预算和投递", JSON.stringify(wrongUsage));
+    // 取消 usage 校验会让负值抵扣预算、NaN 序列化为 null，并继续投递工具。
+    verdict(wrongUsage.every((r) => rejected(r) && r.input === 10 && r.output === 0),
+      "A09d 非法用量不能污染累计预算，保留已知有效字段且不执行本批工具");
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+async function frozen() {
+  section("A02–A03 · 恢复前检查工具契约，初始事实与任务同事务");
+  const original = fixture([done], { systemPrompt: "OLD" });
+  const id = await stopAt(original.runtime.start(original.makeRunSpec("原任务")), "RunStarted");
+  const { db: sharedDb, tools } = original;
+  const listTool = tools.find((t) => t.definition.name === list.name)!;
+  const variants: ToolSnapshot[][] = [
+    selected(write.name), [...tools, ...selected("stat")],
+    tools.map((t) => t === listTool ? { ...t, version: "changed" } : t),
+    tools.map((t) => t === listTool ? { ...t, definition: { ...t.definition, description: "changed" } } : t),
+  ];
+  const refused = [];
+  for (const variant of variants) {
+    const runId = await stopAt(original.runtime.start(original.makeRunSpec("工具契约")), "RunStarted");
+    const before = (await original.ports.transcript.readAll(runId)).length;
+    const c = fixture([done], { sharedDb, tools: variant });
+    const reason = await drive(c.runtime.resume(runId)).then(() => "", (e) =>
+      e instanceof ResumeToolsetMismatchError ? e.message : "");
+    refused.push(Boolean(reason && !c.model.turnsConsumed && !c.trace.events.length && (await c.ports.transcript.readAll(runId)).length === before));
+  }
+  fact("缺工具 / 新增 / 改版 / 同版异义", refused);
+  // 注入 A02a：assertToolContracts 将同名工具的比较条件改为 false。
+  verdict(refused.every(Boolean), "A02a 契约漂移拒绝恢复，事件、模型、记录均无新增");
+  const next = fixture([done], { sharedDb, tools: [...tools].reverse(), systemPrompt: "NEW" });
+  await drive(next.runtime.resume(id));
+  const request = next.model.requestBodies[0] as { system: unknown; tools: Array<{ name: string }> };
+  fact("实际提示与工具顺序", JSON.stringify([request.system, request.tools.map((t) => t.name)]));
+  // 注入 A02b：protocol.ts 发工具声明时反转 frame.toolSnapshots。
+  verdict(JSON.stringify(request.system).includes("OLD") && !JSON.stringify(request.system).includes("NEW") &&
+    request.tools.map((t) => t.name).join() === tools.map((t) => t.definition.name).join(),
+  "A02b 仅提示和工具顺序变化时仍按冻结帧发请求");
+
+  const observations = [];
+  for (const ask of [false, true]) {
+    const c = fixture();
+    let clock = 1000;
+    c.ports.clock.now = () => clock;
+    const spec = c.makeRunSpec("跨段任务", { entry: "EVAL", budgetOverrides: { totalWallClockMs: 5000 } });
+    if (ask) spec.budgetPolicy.onExhausted = "ASK_USER";
+    const run = await stopAt(c.runtime.start(spec), "RunStarted");
+    const initial = readRunFacts(await c.ports.transcript.readAll(run));
+    clock += 4000;
+    await stopAt(c.runtime.resume(run), "ResumeStarted");
+    clock += 6000;
+    const result = await drive(c.runtime.resume(run));
+    const tasks = (await c.ports.transcript.rebuildMessages(run)).filter((m) => m.origin === "USER");
+    observations.push([result.terminal.reason, initial?.budgetUsage.startedAt, tasks.length, c.model.turnsConsumed]);
+  }
+  fact("STOP 与 ASK_USER 的终态、起点、任务数、请求数", JSON.stringify(observations));
+  // 注入 A03：把 run-repository.ts 初始 pairedFacts 的 startedAt 改为 0。
+  verdict(JSON.stringify(observations) === JSON.stringify([
+    ["BUDGET_EXHAUSTED", 1000, 1, 0], ["BUDGET_REQUIRED", 1000, 1, 0],
+  ]), "A03 首事件与二次中断后，预算起点一致，超限时不调用模型");
+}
+
+async function invocationBoundary() {
+  section("A03、A09 · 消费完模型完成事件后立即退出");
+  const c = fixture([done, done]);
+  const id = await stopAt(c.runtime.start(c.makeRunSpec("一次请求", {
+    entry: "EVAL", budgetOverrides: { modelCalls: 1 },
+  })), "ModelInvocationCompleted");
+  const before = (await c.runtime.inspect(id))!;
+  const resumed = await drive(c.runtime.resume(id)).then((r) => r.terminal.reason, (err: unknown) => {
+    if (!(err instanceof Error) || !err.message.includes("已处于终态 COMPLETED")) throw err;
+    return "REFUSED";
+  });
+  const answer = (await c.ports.transcript.rebuildMessages(id)).at(-1);
+  fact("纯文本的状态、已用调用、恢复结果、实际调用", [before.status, before.budgetUsage.modelCalls, resumed, c.model.turnsConsumed]);
+  // 反例：把 ModelInvocationCompleted 提前到末条消息提交前，恢复会多调一次。
+  verdict(before.status === "COMPLETED" && before.budgetUsage.modelCalls === 1 &&
+    answer?.origin === "MODEL" && answer.content.some((part) => part.type === "text" && part.text === done.text) &&
+    resumed === "REFUSED" && c.model.turnsConsumed === 1,
+    "A03b 完成事件对外可见时，末条文本及用量已提交，拒绝再次调用");
+
+  const history = new RunHistory(c, { workspaceRoot: ws.root, traceDir: ws.root, modelAuditDir: ws.root }, new Map());
+  const settled = await history.detail(id);
+  fact("完成事件后没有 Trace 尾行时重读", settled?.outcome?.kind ?? "缺少结算");
+  // 删除配套事实里的终态结算，冷启动后只剩 COMPLETED，无法还原交付结果。
+  verdict(settled?.outcome?.kind === "SUCCESS" && settled.outcome.summary === done.text,
+    "A03e 运行已结束但进程未写 Trace 尾行时，仍能读出结算和摘要");
+
+  let calls = 0;
+  const tool = fixture([{ toolCalls: [list] }, done], {
+    portOverrides: { tools: { execute: async () => {
+      calls++;
+      return { ok: true, output: "fixture", sideEffectState: "NO_EFFECT" };
+    } } },
+  });
+  const run = await stopAt(tool.runtime.start(tool.makeRunSpec("恢复只读工具")), "ModelInvocationCompleted");
+  const usage = (await tool.runtime.inspect(run))!.budgetUsage;
+  const first = calls;
+  const end = await drive(tool.runtime.resume(run));
+  const messages = await tool.ports.transcript.rebuildMessages(run);
+  fact("工具轮调用、工具数、恢复前后执行数、未配对数", [usage.modelCalls, usage.toolCalls, first, calls,
+    findUnpairedToolUses(messages).length]);
+  // 反例：完成事件提前到 assistant 写入前，恢复取不到待配对工具。
+  verdict(usage.modelCalls === 1 && usage.toolCalls === 1 && first === 0 && calls === 1 &&
+    !findUnpairedToolUses(messages).length && end.terminal.reason === "COMPLETED",
+    "A03c 已受理的工具批保留预算和调用 ID，恢复只执行一次");
+
+  const exact = fakeProfile({ tokens: { countTokensAccuracy: "EXACT" } });
+  const model = new ScriptedModelPort([done, done], () => 5000, 0, makeUsage(10, 7));
+  const bad = fixture([], {
+    preparedEndpoint: { cfg, contextPolicy: DEFAULT_CONTEXT_POLICY, profile: exact, notices: [] },
+    modelPortOverride: model,
+  });
+  const failed = await stopAt(bad.runtime.start(bad.makeRunSpec("漂移", {
+    entry: "EVAL", budgetOverrides: { modelCalls: 1 },
+  })), "ModelInvocationCompleted");
+  const persisted = (await bad.runtime.inspect(failed))!.budgetUsage;
+  const after = await drive(bad.runtime.resume(failed));
+  fact("漂移用量与恢复", [persisted.modelCalls, persisted.inputTokens, persisted.outputTokens, after.terminal.reason]);
+  // 反例：异常响应未提交用量，恢复后模型次数变为 2。
+  verdict(persisted.modelCalls === 1 && persisted.inputTokens === 10 && persisted.outputTokens === 7 &&
+    after.terminal.reason === "BUDGET_EXHAUSTED" && model.turnsConsumed === 1,
+    "A09c 不可采纳的回复也消耗真实预算，恢复不能绕过调用上限");
+}
+
+async function crashWindows() {
+  section("二次复查 · 从 SQLite 写入故障和部分文件恢复");
+  const interrupted = fixture([{ toolCalls: [list], interrupted: true }, done]);
+  // 模拟第二条配对消息无法写入。单独提交第一条会让 resume 投递已取消的工具。
+  interrupted.db.exec(`CREATE TEMP TRIGGER reject_result BEFORE INSERT ON transcript_entries
+    WHEN NEW.kind = 'MESSAGE' AND json_extract(NEW.payload_json, '$.message.origin') = 'TOOL'
+    BEGIN SELECT RAISE(ABORT, 'fixture tool result'); END`);
+  const rejected = await drive(interrupted.runtime.start(interrupted.makeRunSpec("中断"))).then(
+    () => false, (e: unknown) => e instanceof Error && e.message.includes("fixture tool result"));
+  interrupted.db.exec("DROP TRIGGER reject_result");
+  const run = interrupted.trace.events[0]!.runId;
+  const orphans = findUnpairedToolUses(await interrupted.ports.transcript.rebuildMessages(run));
+  const after = await drive(interrupted.runtime.resume(run));
+  fact("写入失败 / 残留调用 / 恢复投递", [rejected, orphans.length, interrupted.trace.byType("AttemptStarted").length]);
+  verdict(rejected && !orphans.length && !interrupted.trace.byType("AttemptStarted").length &&
+    after.outcome?.kind === "SUCCESS", "A04b 流中断时工具调用及其未执行回执必须同事务提交");
+
+  const rows = [];
+  for (const declared of [true, false]) {
+    const first = "resume-" + declared + ".txt";
+    const input = { command: "fixture", outputs: first + "\nremaining.txt", ...(declared ? { artifact_path: first } : {}) };
+    const pool = makeFakePool();
+    const c = fixture([{ toolCalls: [{ name: "cloud_shell", input, toolCallId: "cloud" }, list] }, done], {
+      approvalDecider: async () => ({ approved: true }),
+      cloudSandbox: {
+        config: { baseUrl: "http://pool.invalid", requestTimeoutMs: 1000, waitTimeoutMs: 1000, trustUploadsToPool: false },
+        fetchImpl: pool.fetchImpl,
+      },
+    });
+    const id = await stopAt(c.runtime.start(c.makeRunSpec("部分写回")), "AttemptStarted");
+    writeFileSync(join(ws.root, first), "partial");
+    const next = await drive(c.runtime.resume(id));
+    rows.push([next.terminal.reason, next.events.filter((e) => e.type === "AttemptStarted").length,
+      findUnpairedToolUses(await c.ports.transcript.rebuildMessages(id)).length, pool.calls.length]);
+  }
+  fact("有无交付声明的恢复结果、后续执行、未配对、池请求", JSON.stringify(rows));
+  // observePost 返回 undefined 后改用普通 verify 会把“未知”错当成“未执行”。
+  verdict(rows.every((row) => row.join() === "RECOVERY_REQUIRED,0,0,0"),
+    "X04b 云命令只写回一部分时保持未知，补齐结果并阻止后续操作");
+}
+
+async function recovery() {
+  section("A04–A05 · 未知副作用和审批异常");
+  const rows = [];
+  for (const twice of [false, true]) {
+    const script = [{ toolCalls: [{ name: "run_shell", input: { command: "fake" }, toolCallId: "shell" }, write] }, done];
+    let calls = 0;
+    const c = fixture(script, {
+      tools: selected("run_shell", "write_file"), approvalDecider: async () => ({ approved: true }),
+      portOverrides: { tools: { execute: async () => {
+        calls++;
+        return { ok: true, output: "", sideEffectState: "NO_EFFECT" };
+      } } },
+    });
+    const id = await stopAt(c.runtime.start(c.makeRunSpec("中断")), "ActionBatchPlanned");
+    if (twice) {
+      for await (const event of c.runtime.resume(id)) {
+        if (event.type === "ResumeUnpairedToolUse" && event.payload.toolName === write.name) break;
+      }
+    }
+    const paused = await drive(c.runtime.resume(id));
+    const result = await drive(c.runtime.resume(id, { recoveryDecision: "CONTINUE" }));
+    const messages = await c.ports.transcript.rebuildMessages(id);
+    rows.push([calls, paused.terminal.reason, result.outcome?.kind, findUnpairedToolUses(messages).length,
+      (await c.runtime.inspect(id))!.unmetCauseCounts["BLOCKED"]]);
+  }
+  fact("恢复一次与二次的投递、暂停、结果、未配对、缺口", JSON.stringify(rows));
+  // 注入 A04：facade/index.ts 的 SKIPPED_BLOCKED 分支不再写入必需验证。
+  verdict(rows.every((row) => row.join() === "0,RECOVERY_REQUIRED,COMPLETED_WITH_LIMITS,0,1"),
+    "A04 后项始终不投递，人工继续后仍保留跳过必需操作的事实");
+
+  const closed = [];
+  for (const mode of ["error", "deny", "timeout", "cancel"]) {
+    let clock = 1000;
+    const approvalDecider: ApprovalDecider = async () => {
+      clock += 700;
+      if (mode === "error") throw new Error("通道异常");
+      if (mode === "deny") return { approved: false, decidedBy: "HUMAN" };
+      return new Promise(() => {});
+    };
+    const c = fixture([{ toolCalls: [write] }, done], { approvalDecider });
+    c.ports.clock.now = () => clock;
+    const spec = c.makeRunSpec("审批等待", { budgetOverrides: { turns: 1 } });
+    spec.budgetPolicy.onExhausted = "ASK_USER";
+    spec.agentSpec.approvalPolicy = { ...spec.agentSpec.approvalPolicy, approvalTimeoutMs: 20 };
+    const gen = c.runtime.start(spec);
+    let step = await gen.next();
+    while (!step.done) {
+      if (mode === "cancel" && step.value.type === "ApprovalRequested") c.runtime.cancel(step.value.runId);
+      step = await gen.next();
+    }
+    const id = c.trace.events[0]!.runId;
+    const state = (await c.runtime.inspect(id))!;
+    const next = state.budget.checkpoint && await drive(c.runtime.resume(id, {
+      budgetDecision: { decision: "EXTEND", checkpointId: state.budget.checkpoint.checkpointId },
+    }));
+    closed.push([state.status, c.trace.byType("ApprovalDecided").length, c.trace.byType("AttemptStarted").length,
+      state.budgetUsage.activeWallClockMs, Object.keys(state.unmetCauseCounts).join(), next?.outcome?.kind]);
+  }
+  fact("通道异常 / 拒绝 / 超时 / 取消", JSON.stringify(closed));
+  // 注入 A05：requestApproval 将通道异常的 category 改为 CANCELLED。
+  verdict(closed.every(([status, answers, attempts, active, cause, outcome], i) =>
+    status === (i === 3 ? "CANCELLED" : "BUDGET_REQUIRED") && answers === 1 && !attempts && active === 0 &&
+    cause === ["NO_APPROVAL", "USER_REJECTED", "NO_APPROVAL", "CANCELLED"][i] &&
+    outcome === ["COMPLETED_WITH_LIMITS", "USER_REJECTED", "COMPLETED_WITH_LIMITS", undefined][i]),
+  "A05 审批只收口一次，等待不扣时，错误和取消不归责于人");
+}
+
+async function repeated() {
+  section("A06 · 连续错误和更正后的请求");
+  const rows = [];
+  for (const which of ["unknown", "missing", "correction"]) {
+    const turns = Array.from({ length: 10 }, (_, i) => ({
+      toolCalls: [{ name: which === "missing" ? write.name : "unknown",
+        input: i % 2 ? { path: ".", n: 1 } : { n: 1, path: "." }, toolCallId: "id-" + i }],
+    }));
+    const c = fixture(which === "correction" ? [turns[0]!, { toolCalls: [list] }, done] : [...turns, done]);
+    const spec = c.makeRunSpec("长任务");
+    spec.budgetPolicy.mode = "UNLIMITED";
+    const r = await drive(c.runtime.start(spec));
+    const state = (await c.runtime.inspect(r.id))!;
+    rows.push([r.terminal.reason, state.consecutiveFailures, c.trace.byType("ProgressWarning").length,
+      c.trace.byType("AttemptStarted").length, c.model.turnsConsumed]);
+  }
+  fact("未知工具 / 缺参数 / 先错后改", JSON.stringify(rows));
+  // 注入 A06：从 anyFailed 中删除 rejectedInputs.length > 0。
+  verdict(rows.slice(0, 2).every((r) => r.join() === "NO_PROGRESS,3,1,0,3") &&
+    rows[2]![0] === "COMPLETED" && rows[2]![3] === 1,
+  "A06 变化的调用 ID、键序不影响判定，重复三次即停，更正后允许执行");
+}
+
+async function outcomes() {
+  section("A08–A10 · 缺口、真实计数和不可变快照");
+  const rejected: VerificationResult = {
+    id: "v", actionId: asId<ActionId>("a"), mode: "REOBSERVE", required: true,
+    status: "FAILED", detail: "拒绝", at: 0, unmetCause: "USER_REJECTED",
+  };
+  const broken: ArtifactCheckFact = {
+    artifactId: "art", logicalId: "out", role: "INTERMEDIATE", ok: false, checksRun: ["hash"], detail: "坏文件", at: 0,
+  };
+  const mixed = [[], [broken], [{ ...broken, role: "DELIVERABLE" as const }]].map((artifactChecks, i) =>
+    settleOutcome({
+      verifications: [rejected], artifactChecks, recoveryItems: i === 1 ? [] : [{ what: "外部操作", sideEffectState: "UNKNOWN" }],
+    }));
+  fact("拒+未知 / 拒+坏中间文件 / 三项含坏交付物", mixed.map((o) => o.kind + "/" + o.incompleteItems.length));
+  // 注入 A08：onlyRefused 删除 other.length === 0。
+  verdict(mixed.map((o) => o.kind + "/" + o.incompleteItems.length).join() ===
+    "COMPLETED_WITH_LIMITS/2,COMPLETED_WITH_LIMITS/2,FAILED/3", "A08 缺口不被总状态吞掉，不把其他失败归责于人");
+
+  const exact = fakeProfile({ tokens: { countTokensAccuracy: "EXACT" } });
+  const preparedEndpoint = { cfg, contextPolicy: DEFAULT_CONTEXT_POLICY, profile: exact, notices: [] };
+  const hard = fixture([], { preparedEndpoint, modelPortOverride: new ScriptedModelPort([done], () => 5000) });
+  const spec = hard.makeRunSpec("硬限");
+  spec.agentSpec.contextPolicy = {
+    ...DEFAULT_CONTEXT_POLICY, hardInputLimitTokens: 1000, softInputLimitTokens: 800, compactTargetTokens: 600,
+  };
+  const exhausted = await drive(hard.runtime.start(spec));
+  const event = hard.trace.byType("BudgetHardLimitReached")[0]?.payload;
+  fact("硬限事件", JSON.stringify(event));
+  // 注入 A09a：将硬限 used 改回 compiled.irreducibleTokens。
+  verdict(exhausted.terminal.reason === "CONTEXT_EXHAUSTED" && event?.used === 5005 && event.limit === 1000 &&
+    event.context?.source === "REMOTE" && event.context.baseTokens === 5 &&
+    event.context.reservedOutputTokens === DEFAULT_CONTEXT_POLICY.reservedOutputTokens,
+  "A09a 事件报告触发硬限的原始值、来源、底数与输出预留");
+  const usage = [];
+  for (const fallback of [false, true]) {
+    const modelPortOverride = new ScriptedModelPort([done], () => 5000, 0, makeUsage(10, 7));
+    if (fallback) modelPortOverride.countTokens = async () => undefined;
+    const c = fixture([], { preparedEndpoint, modelPortOverride });
+    const r = await drive(c.runtime.start(c.makeRunSpec("漂移")));
+    const v = (await c.runtime.inspect(r.id))!.budgetUsage;
+    usage.push([r.terminal.reason, v.modelCalls, v.inputTokens, v.outputTokens]);
+  }
+  fact("真实漂移与计数不可用", JSON.stringify(usage));
+  // 注入 A09b：移除 run-loop 漂移判定前的 state.budgetUsage 更新。
+  verdict(usage[0]!.join() === "MODEL_ERROR,1,10,7" && usage[1]!.join() === "COMPLETED,1,10,7",
+    "A09b 漂移退出保留调用与用量，本地估算不冒充远程计数");
+
+  const store = hard.ports.runs;
+  const duplicate = async (runId: RunId, changedId: boolean) => {
+    try {
+      const owner = await store.createRun({
+        runId, status: "RUNNING", now: Date.now(),
+        spec: { ...spec, id: changedId ? asId("second") : spec.id, input: { task: "另一个任务" } },
+      });
+      await owner.release(Date.now());
+      return false;
+    } catch (error) {
+      return /UNIQUE/.test(String(error));
+    }
+  };
+  const ids = [await duplicate(asId<RunId>("second"), false), await duplicate(exhausted.id, true)];
+  const original = await store.getRunSpec(exhausted.id);
+  const runs = await store.list();
+  fact("冲突被拒 / 原任务 / 任务数", [...ids, original?.input.task, runs.length]);
+  // 注入 A10：run_specs 插入改为 INSERT OR REPLACE。
+  verdict(ids.every(Boolean) && original?.input.task === spec.input.task && runs.length === 1 && runs[0]?.task === spec.input.task,
+    "A10 重复 Run 与 RunSpec 标识不覆盖原始记录");
+}
+
+async function boundaries() {
+  section("X03、T04 · 工具异常与图片元数据");
+  const marker = "Bearer SYNTHETIC_MARKER_ALPHA";
+  const observations = [];
+  for (const mode of ["returned", "thrown", "reported"]) {
+    const c = fixture([{ toolCalls: [list] }, done], {
+      portOverrides: { tools: { async execute() {
+        if (mode === "thrown") throw new Error(marker);
+        if (mode === "returned") return { ok: true, output: marker, sideEffectState: "NO_EFFECT" };
+        return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: makeError({
+          code: "FAKE_TOOL_ERROR", category: "INTERNAL", source: "TOOL_HANDLER", safeMessage: marker,
+          retryability: "NEVER", sideEffectState: "NO_EFFECT",
+        }) };
+      } } },
+    });
+    const result = await drive(c.runtime.start(c.makeRunSpec("脱敏")));
+    const all = JSON.stringify([result, await c.ports.transcript.readAll(result.id), c.model.requestBodies, c.trace.events]);
+    observations.push([mode, !all.includes(marker), c.model.turnsConsumed, all.includes("TOOL_THREW")]);
+  }
+  fact("路径、无原文、调用数、是否保留抛错代码", JSON.stringify(observations));
+  // 注入 X03：错误分支中用 outcome.error.safeMessage 原文替代 safeDetail。
+  verdict(observations.every(([, safe, calls]) => safe && calls === 2) && observations[1]![3] === true,
+    "X03 工具正文、抛错与返回错误均不把原文送入记录和下一次请求");
+
+  const c = fixture();
+  const png = solidPng(4, 3, 1);
+  const zero = png.slice();
+  zero.fill(0, 16, 20);
+  const malformed = new Uint8Array(24);
+  malformed.set(png.slice(0, 4));
+  const accept = async (content: Uint8Array, mediaType: string) => c.ports.resources.put({
+    kind: "image", content, mediaType, label: "fixture", redactionDisposition: "IMAGE_NOT_REDACTED_SENT_TO_MODEL",
+  }).then(() => true, () => false);
+  const rows = [await accept(malformed, "image/jpeg"), await accept(png, "image/jpeg"),
+    await accept(zero, "image/png"), await accept(png, "image/png")];
+  fact("伪头 / 声明不符 / 零宽 / 正常 PNG", rows);
+  // 注入 T04：imageDimensions 去除正尺寸条件。
+  verdict(rows.join() === "false,false,false,true", "T04 入库核对签名、媒体类型与非零尺寸");
+}
+
+await runVerify(async () => {
+  banner("Runtime 回归", "首轮、恢复和失败的可见事实是否一致");
+  await streams();
+  await frozen();
+  await invocationBoundary();
+  await crashWindows();
+  await recovery();
+  await repeated();
+  await outcomes();
+  await boundaries();
+}, () => {
+  for (const db of databases) if (db.isOpen) db.close();
+  ws.cleanup();
+});

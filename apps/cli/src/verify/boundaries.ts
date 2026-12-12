@@ -1,24 +1,8 @@
-/**
- * 边界 grep 的**唯一**一张表。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】它住在单独的文件里，所有验收脚本都从这里读同一份规则：
- *
- *   · `verify:tools` A 段 —— 机械跑完整张表；
- *   · `verify:ui` / `verify:mcp` / `verify:shell` —— 取指定规则做判别力或就地复核。
- *
- * 抄成两份的后果是「加了一条规则、只有一个脚本认识它」，而两个脚本都是绿的。
- * 这与 `parseEndpointArg` 搬进 compose 的理由是同一条。
- *
- * 【定】打印的条数一律由 `BOUNDARIES.length` 推出，**不写死**。
- * 这个表在阶段 3.5 之前就已经是「7 个条目被称作六条」——
- * 写死的数字不会随表增长，而一条「说自己有 6 条、实际扫了 7 条」的输出，
- * 会让人以为新加的那条没生效。
- * ══════════════════════════════════════════════════════════════════════
- */
-
+/** 统一边界检查。验收输出从 BOUNDARIES 取编号和数量。 */
 import { execFileSync } from "node:child_process";
-import { REPO_ROOT } from "../compose.js";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { REPO_ROOT } from "../paths.js";
 
 export interface Boundary {
   id: string;
@@ -52,17 +36,16 @@ export interface Boundary {
  */
 const lit = (...parts: string[]): string => parts.join("");
 
-/**
- * 边界表：编号继续单调增长；6b 按惯例算作第 6 条的同族。
- *
- * 阶段 3 把第 4 条推广、新增第 6 / 6b 条；阶段 3.5 新增第 7 条；
- * 阶段 4 新增第 8 / 9 / 10 条（Layer 1 与 Layer 2 的边界）；
- * 阶段 4 收口批新增第 11 条（内联 style 被自己的 CSP 丢弃）；
- * ADR-0011 新增第 12 条；2026-09-01 新增第 13 条（写死的顶栏高度）。
- *
- * 【定】条数一律由 `BOUNDARIES.length` 与最后一个 id 推出，别在散文里写死 ——
- * 这段说明本身就被改错过一次。
- */
+// 无清单的 Case 也可能通过 workspace 名称引入。由实际目录和清单推导。
+function caseImports(): string {
+  const root = join(REPO_ROOT, "cases");
+  const names = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map(({ name }) => {
+    const file = join(root, name, "package.json");
+    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).name as string : "@workagent/" + name;
+  });
+  return ["cases/", ...names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))].join("|");
+}
+
 export const BOUNDARIES: Boundary[] = [
   {
     id: "1",
@@ -109,7 +92,7 @@ export const BOUNDARIES: Boundary[] = [
   {
     id: "6b",
     desc: "阶段 3：通用工具不得依赖任何 Case 包",
-    pattern: "@workagent/micro-cases|cases/",
+    pattern: caseImports(),
     paths: ["tools"],
     allowed: [],
   },
@@ -342,13 +325,13 @@ export function grepBoundary(b: Boundary): string[] {
     raw = execFileSync(
       "grep",
       ["-rnE", "--exclude-dir=node_modules", "--exclude-dir=dist", b.pattern, ...b.paths],
-      { cwd: REPO_ROOT, encoding: "utf8" },
+      { cwd: REPO_ROOT, encoding: "utf8", stdio: "pipe" },
     );
   } catch (err) {
     // grep 无匹配时退出码 1，execFileSync 会抛。那是「干净」，不是错误。
-    const e = err as { status?: number; stdout?: string };
+    const e = err as { status?: number };
     if (e.status === 1) return [];
-    raw = e.stdout ?? "";
+    throw new Error(`边界 ${b.id} 扫描失败（${b.paths.join(", ")}）`, { cause: err });
   }
   return raw
     .split("\n")

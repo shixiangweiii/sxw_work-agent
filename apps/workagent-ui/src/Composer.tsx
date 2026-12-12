@@ -20,7 +20,7 @@ const modes = {
   CONFIRM: { name: "逐次确认", Icon: ShieldQuestion, help: "逐次询问需要审批的操作。" },
   AUTO: { name: "自动批准", Icon: Zap, help: "自动放行一般操作，要求逐次确认的操作仍需批准。" },
 };
-interface QueueItem { text: string; cursor: number; runId: string }
+interface QueueItem { text: string; interjectionId: string; runId: string }
 
 export function Composer({ state, task, last, active, choose, refresh, toast, busy, lock, scrollDown }: {
   state: UiStateResponse; task?: UiConversation; last?: UiRunDetail; active?: string;
@@ -47,7 +47,8 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   const resumable = !!task && !live && !["COMPLETED", "FAILED"].includes(task.status);
   const meetingMode = !task && meeting && !!service.meetingTask;
   const content = meetingMode ? service.meetingTask! : text;
-  const mode = modes[service.approvalModeId];
+  const elevated = live && active === service.elevatedRunId;
+  const mode = elevated ? modes.AUTO : modes[service.approvalModeId];
   const selected = service.modelOptions.find((option) => option.endpoint === modelChoice)!;
   const canSend = content.trim() && !sending && !busy && !otherLive && !resumable &&
     !(live && queued?.runId === active) && (live || selected.available);
@@ -66,8 +67,8 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   useEffect(() => {
     if (!queued || !last || queued.runId !== last.runId) return;
     if (last.timeline.some((e) => e.kind === "USER_MESSAGE" && e.origin === "INTERJECTION" &&
-        e.source.sequence > queued.cursor && e.text.endsWith(queued.text)) ||
-        last.earlierInterjections?.some((e) => e.sequence > queued.cursor && e.text.endsWith(queued.text))) {
+        e.interjectionId === queued.interjectionId) ||
+        last.earlierInterjectionIds?.includes(queued.interjectionId)) {
       sessionStorage.removeItem(key + ".pending");
       setQueued(null);
     }
@@ -103,8 +104,10 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
     scrollDown();
     try {
       if (live && active) {
-        const pending = { runId: active, cursor: last?.cursor ?? 0, text: message };
-        await api(runPath(active) + "/interject", { method: "POST", body: { text: message, activeWorkspaceId } });
+        const { interjectionId } = await api<{ interjectionId: string }>(runPath(active) + "/interject", {
+          method: "POST", body: { text: message, activeWorkspaceId },
+        });
+        const pending = { runId: active, interjectionId, text: message };
         setQueued(pending);
         sessionStorage.setItem(key + ".pending", JSON.stringify(pending));
         clearSentDraft();
@@ -149,8 +152,8 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
     }
   }
 
-  const approvalMenu = <Menu label="审批方式" trigger={<><mode.Icon /><span>{mode.name}</span><ChevronDown className="tiny" /></>}
-    align="left" above className={"tool approval " + service.approvalModeId} disabled={busy || otherLive}>
+  const approvalMenu = <Menu label="审批方式" trigger={<><mode.Icon /><span>{elevated ? "本次自动批准" : mode.name}</span><ChevronDown className="tiny" /></>}
+    align="left" above className={"tool approval " + (elevated ? "AUTO" : service.approvalModeId)} disabled={busy || otherLive}>
     <div className="menu-caption">当前项目的审批方式 · 更改后立即生效</div>
     {Object.entries(modes).map(([id, item]) =>
       <button key={id} onClick={() => void command("/api/approval-mode", { mode: id, activeWorkspaceId, expectedApprovalMode: service.approvalModeId })}>
@@ -216,7 +219,7 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
           {text.trim() && <button data-testid="send" className="icon submit" disabled={!canSend}
             title="发送补充说明" onClick={() => void send()}><MessageSquarePlus /></button>}
           <button className="icon submit" title="停止执行" aria-label="停止执行" data-testid="stop"
-            disabled={busy} onClick={() => void command(runPath(active!) + "/cancel")}><Square fill="currentColor" size={13} /></button>
+            disabled={busy} onClick={() => void command(runPath(active!) + "/cancel", { activeWorkspaceId })}><Square fill="currentColor" size={13} /></button>
         </> : <>
           <Menu label="选择模型" above className="tool model-picker" disabled={busy}
             trigger={<><span className="ellipsis">{currentModel}</span><ChevronDown className="tiny" /></>}>

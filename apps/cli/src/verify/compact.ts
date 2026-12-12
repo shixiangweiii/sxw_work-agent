@@ -52,7 +52,8 @@ import {
   openDb,
 } from "@workagent/store-sqlite";
 import { listDirSnapshot } from "@workagent/tools-common";
-import { compose, REPO_ROOT } from "../compose.js";
+import { compose } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import {
   ScriptedModelPort,
   banner,
@@ -550,6 +551,7 @@ async function main(): Promise<void> {
         compactTargetTokens: 1,
       },
       systemPrompt: FIXTURE_PROMPT,
+      toolSnapshots: [],
       fixedOverheadTokens: 0,
       timezone: "Asia/Shanghai",
       executionPrivilege: "SANDBOXED",
@@ -604,6 +606,7 @@ async function main(): Promise<void> {
       resources: persistentResources,
       policy: { ...POLICY, softInputLimitTokens: 1, compactTargetTokens: 1 },
       systemPrompt: FIXTURE_PROMPT,
+      toolSnapshots: [],
       fixedOverheadTokens: 0,
       timezone: "Asia/Shanghai",
       executionPrivilege: "SANDBOXED",
@@ -689,6 +692,7 @@ async function main(): Promise<void> {
         resources: reopenedResources,
         policy: { ...POLICY, softInputLimitTokens: 1, compactTargetTokens: 1 },
         systemPrompt: FIXTURE_PROMPT,
+        toolSnapshots: [],
         fixedOverheadTokens: 0,
         timezone: "Asia/Shanghai",
         executionPrivilege: "SANDBOXED",

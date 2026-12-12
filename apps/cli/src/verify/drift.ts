@@ -27,7 +27,9 @@ import {
 } from "@workagent/harness-runtime";
 import { createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
 import { fakeProfile, strictFakeProfile } from "@workagent/testkit";
-import { compose, REPO_ROOT, readEndpointConfig, loadEnv } from "../compose.js";
+import { compose } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
+import { readEndpointConfig, loadEnv } from "../endpoints.js";
 import {
   ScriptedModelPort,
   banner,
@@ -41,7 +43,7 @@ import {
 
 /** 走真实形状适配器把裸错误归一化 —— 与生产路径同一条链路。 */
 function classifyWith(profile: Parameters<typeof createAnthropicProtocol>[0]["profile"], err: unknown) {
-  return createAnthropicProtocol({ profile, tools: [], systemPrompt: "", maxOutputTokens: 1024 })
+  return createAnthropicProtocol({ profile })
     .classifyError(err);
 }
 

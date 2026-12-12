@@ -149,10 +149,15 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
           }
         }
       }
-      const sequence = this.allocate(runId, 0, pairedFacts ? 2 : 1);
+      const { pairedToolResult } = entry;
+      const count = 1 + Number(!!pairedToolResult) + Number(!!pairedFacts);
+      const sequence = this.allocate(runId, 0, count);
       committed = this.insert(entry, sequence);
-      if (!pairedFacts) return sequence;
-      const lastSequence = sequence + 1;
+      if (pairedToolResult) {
+        this.insert({ runId, kind: "MESSAGE", createdAt, message: pairedToolResult }, sequence + 1);
+      }
+      const lastSequence = sequence + count - 1;
+      if (!pairedFacts) return lastSequence;
       committed = this.insert(makeRunFactsEntry(runId, { ...pairedFacts, lastSequence }, createdAt), lastSequence);
       return lastSequence;
     };
@@ -207,12 +212,6 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
     return restoreFacts(rows.map(toEntry));
   }
 
-  async lastSequence(runId: RunId): Promise<number> {
-    const row = this.db
-      .prepare("SELECT MAX(sequence) AS m FROM transcript_entries WHERE run_id = ?")
-      .get(String(runId)) as { m: number | null } | undefined;
-    return Number(row?.m ?? 0);
-  }
 }
 
 /**

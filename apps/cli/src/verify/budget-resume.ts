@@ -388,7 +388,7 @@ async function boundaryCrashes() {
   const id = opened.value.runId;
   const initial = await rival.ports.transcript.rebuildMessages(id);
   fact("创建提交即互斥 / 首事件前落盘消息数", [blockedAtCreation, initial.length]);
-  // 注入 F1：start 不传 initialTask，创建事务不再持有执行权。
+  // 注入 F1：createRun 创建事务不再保存首条任务。
   verdict(blockedAtCreation && rival.model.turnsConsumed === 0 &&
     initial.length === 1 && initial[0]?.origin === "USER" && JSON.stringify(initial).includes("初始任务"),
   "F1 长任务第一段从创建提交就不能抢占，首事件时原始任务也已经持久化");

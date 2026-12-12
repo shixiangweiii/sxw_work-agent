@@ -1,6 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { REPO_ROOT, type ComposeOptions, type EndpointChoice } from "../../compose.js";
+import { REPO_ROOT } from "../../paths.js";
+import { type ComposeOptions } from "../../compose.js";
+import { type EndpointChoice } from "../../endpoints.js";
 import { ModelCatalog } from "../../../../workagent-service/src/model-catalog.js";
 
 /** 两个回环地址各有独立声明，走生产的 URL 校验、客户端和协议装配。 */

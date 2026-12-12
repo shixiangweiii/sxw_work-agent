@@ -42,6 +42,7 @@ export interface SettleInput {
   verifications: VerificationResult[];
   recoveryItems: RecoveryItem[];
   summary?: string;
+  replyTruncated?: boolean;
   /**
    * 第二层（Artifact 级）Verification 的事实（阶段 3 S8，§10.4）。
    *
@@ -56,105 +57,25 @@ export interface SettleInput {
 export function settleOutcome(input: SettleInput): RunOutcome {
   const art = splitArtifactChecks(input.artifactChecks ?? []);
   const gaps = completionGaps(input.completionSignals ?? [], input.artifactChecks ?? []);
-  const base = {
+  if (input.replyTruncated) {
+    gaps.push({ what: "模型回复被截断", why: "达到单次输出上限，仅保留已收到的正文。" });
+  }
+  // 先保留每个缺口，再决定总状态。提前按优先级返回会吞掉其他失败的依据。
+  const failed = input.verifications.filter((v) => v.required && v.status !== "PASSED");
+  const unknown = input.recoveryItems.map((item) => ({
+    what: item.what, why: `副作用状态 ${item.sideEffectState}，需要人工确认`, actionId: item.actionId,
+  }));
+  const other = [...art.failedDeliverables, ...art.failedOthers, ...unknown, ...gaps];
+  const incompleteItems = [...unmetRequired(input.verifications), ...other];
+  const onlyRefused = other.length === 0 && failed.length > 0 && failed.every((v) => v.unmetCause === "USER_REJECTED");
+  return {
+    kind: art.failedDeliverables.length ? "FAILED"
+      : !incompleteItems.length ? "SUCCESS"
+      : onlyRefused ? "USER_REJECTED" : "COMPLETED_WITH_LIMITS",
     summary: input.summary,
-    /**
-     * 阶段 1、2 恒空，阶段 3 接上（S8）。
-     *
-     * 【定】只列**检查通过**的。§17【定】「Deliverable 原则上必须 Verified」——
-     * 把一个检查失败的产物列进 `deliveredArtifactIds`，等于对外宣称交付了
-     * 一份坏东西。失败的那些走 incompleteItems，在那里说清楚坏在哪。
-     */
     deliveredArtifactIds: art.delivered,
     recoveryItems: input.recoveryItems,
-  };
-
-  /**
-   * ── 【定】核心交付物检查失败 → `FAILED`，先于其他一切判定 ──────────────
-   *
-   * §1.2 第 3 条。原版方案一律降级为 `COMPLETED_WITH_LIMITS`，那会让
-   * 「**交付物是坏的**」和「某个中间步骤有瑕疵」在 outcome 上不可区分 ——
-   * 而这两件事对用户的意义差着一个数量级：前者意味着这次 Run 白跑了。
-   *
-   * 排在 recoveryItems 之前是刻意的：一份坏掉的交付物是**已知的**失败，
-   * 而 recoveryItem 只是「有一步状态未知」。已知的坏消息优先于不确定的。
-   */
-  if (art.failedDeliverables.length > 0) {
-    return {
-      ...base,
-      kind: "FAILED",
-      incompleteItems: [...art.failedDeliverables, ...art.failedOthers],
-    };
-  }
-
-  // 副作用状态未知先于完成判定生效 —— 它是一个独立的非终态分支，
-  // 不需要一条 criterion 去表达。
-  if (input.recoveryItems.length > 0) {
-    return {
-      ...base,
-      kind: "COMPLETED_WITH_LIMITS",
-      incompleteItems: [
-        ...input.recoveryItems.map(
-          (r): IncompleteItem => ({
-            what: r.what,
-            why: `副作用状态 ${r.sideEffectState}，需要人工确认`,
-            actionId: r.actionId,
-          }),
-        ),
-        ...art.failedOthers,
-        ...gaps,
-      ],
-    };
-  }
-
-  const unmet = unmetRequired(input.verifications);
-
-  if (unmet.length === 0 && art.failedOthers.length === 0 && gaps.length === 0) {
-    return { ...base, kind: "SUCCESS", incompleteItems: [] };
-  }
-
-  /**
-   * 中间产物检查失败 → `COMPLETED_WITH_LIMITS` ＋ **具名** incompleteItems。
-   *
-   * 「具名」是关键：`what` 里要出现是哪个产物、`why` 里要出现坏在哪 ——
-   * 一条「有中间产物没通过检查」的记录，事后既查不到是哪个，也修不了。
-   */
-  if (unmet.length === 0) {
-    return { ...base, kind: "COMPLETED_WITH_LIMITS", incompleteItems: [...art.failedOthers, ...gaps] };
-  }
-
-  /**
-   * ── 决 2：`USER_REJECTED` 的语义边界 ─────────────────────────────────
-   *
-   * 【定】**仅当所有**未达成的必需项都是「用户拒绝」时，才判 USER_REJECTED。
-   *
-   * 为什么是「全部」而不是「存在」：批内 3 个 action、1 个被用户拒、
-   * 2 个因为工具挂了没做成 —— 判 USER_REJECTED 会把责任栽给用户，
-   * 而实际上就算他全批准，那个 Run 也做不成。混着的时候
-   * `COMPLETED_WITH_LIMITS` 才是诚实的：它不声称自己知道该怪谁。
-   *
-   * 【定】这个值域**不新增**成员。「模型声称做不了」不给独立 kind ——
-   * 那要判断模型的话语意图，会把结算从「只查事实表」拖回「读模型说了什么」。
-   *
-   * ADR-0019（2026-10-16）把不变量 12 的措辞改成：**结算依据来自事实表；模型的结构化声明
-   * 可以是事实，自然语言不是。** 于是：
-   *   · 总结里写「我没做到」—— 仍然不读，照旧只在 summary 里（ADR-0001 的代价没变）；
-   *   · 调 `declare_unmet` 结构化声明「用户明确要求的这一条没满足」—— 是一条在调用那一刻
-   *     记下的事实，经 completionGaps 降到 COMPLETED_WITH_LIMITS（只降不升，值域仍不新增）。
-   * 采纳依据是一次预注册的 live 实验：违约侧 4/5 声明、守约侧 0/5（ADR-0019「C 实验」）。
-   */
-  const causes = input.verifications
-    .filter((v) => v.required && v.status !== "PASSED")
-    .map((v) => v.unmetCause);
-  // 【定】有完成缺口时不判 USER_REJECTED：「没人接管」「没声明交付物」都不是用户拒绝的，
-  // 「全部是用户拒绝」这个前提因此不成立 —— 与上面「为什么是全部」同一条理由。
-  const allUserRejected =
-    causes.length > 0 && causes.every((c) => c === "USER_REJECTED") && gaps.length === 0;
-
-  return {
-    ...base,
-    kind: allUserRejected ? "USER_REJECTED" : "COMPLETED_WITH_LIMITS",
-    incompleteItems: [...unmet, ...art.failedOthers, ...gaps],
+    incompleteItems,
   };
 }
 

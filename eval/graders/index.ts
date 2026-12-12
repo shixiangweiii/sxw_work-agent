@@ -49,6 +49,8 @@ export interface Check {
   detail: string;
   /** 硬门槛：任务显式要求的东西。false 即整个 trial 失败。 */
   hard: boolean;
+  /** 无法从版式可靠还原关联时保留人工复核标记，不计为自动通过。 */
+  needsReview?: boolean;
 }
 
 export interface GraderResult {

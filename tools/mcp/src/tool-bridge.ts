@@ -180,36 +180,7 @@ export function bridgeTools(conn: McpConnection): BridgedTool[] {
   return conn.tools.map((t) => {
     const tier = tierOf(conn.config, t.name);
     const name = atlasToolName(conn.serverName, t.name);
-    /**
-     * ══════════════════════════════════════════════════════════════════════
-     * 【定】版本必须覆盖**会漂移的东西**，不能只用服务器自报的版本号。
-     *
-     * 原来是 `mcp-${conn.serverVersion}`。问题不在洁癖：`npx -y …@latest`
-     * 是这一批的示例配置，也是用户实际在用的写法，于是
-     * **「服务器版本号没变而 schema / description / 档位变了」是每次重启都可能
-     * 走到的常规路径**，不是理论边角。
-     *
-     * 它会怎么咬人：`resolverRef` 用这个 version 拼 key，冻结进 RunSpec。
-     *   · 版本变了 → resume 时注册表查不到 → `DeclarativeEffectResolver` **会抛**，
-     *     但报的是「装配错误，注册表里没有它」—— 指向完全错误的方向；
-     *   · 版本没变而 schema 变了 → 模型看到新 schema、Runtime 用旧 schema 校验、
-     *     handler 调当前实现，**静默错配**。
-     *
-     * 加上 digest 之后，后一种退化成前一种：至少变成一个**看得见**的失败。
-     *
-     * ⚠️ 【定】**facade 那一侧没有闸门，只有一条事实。** 这里此前写着
-     * 「`assertMcpToolsUnchanged`（facade 那道闸门）会在抛之前先说出人话」——
-     * 而全仓**没有**这个函数。真实的东西是 `resume()` 里那条
-     * `ResumeExternalToolsUnverifiable` 事件（带 `toolNames` 与 `drifted`）：
-     * 它**报告，不拦截**，理由写在 §18.3 里（Atlas 核对不了外部世界，
-     * 做不到就说出来，而不是假装验过）。
-     *
-     * 所以真正会拦下漂移的只有一处：`DeclarativeEffectResolver` 查不到
-     * `resolverRef` 时抛的那句「注册表里没有它」。它的措辞指向"装配错误"，
-     * 与真实成因（服务器换了 schema）差一层 —— 而上面那条事件正是补这一层的。
-     * 两者缺一不可，但它们**不是同一个东西**，别再把事件写成闸门。
-     * ══════════════════════════════════════════════════════════════════════
-     */
+    // 服务自报版本不一定随 schema 升级。恢复时核对工具契约，外部会话仍需重新观察。
     const identity = digest(
       JSON.stringify([t.name, t.description ?? "", t.inputSchema ?? {}, tier]),
     ).slice(0, 12);

@@ -18,6 +18,7 @@ import type {
   ContextFrame,
   ContextItem,
   ModelContent,
+  TokenCount,
 } from "../types/context.js";
 import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { RuntimeErrorRecord } from "../types/error.js";
@@ -93,6 +94,8 @@ export interface ModelInvocationResult {
   usage: ModelUsage;
   /** 中断时为 true。半截内容不进入后续 Context。 */
   interrupted: boolean;
+  /** 协议层发现响应不可采纳。保留原始用量与文本供审计，本轮的所有工具均不得投递。 */
+  replyIssue?: "MODEL_STREAM_INCOMPLETE" | "MODEL_EMPTY_REPLY" | "MODEL_UNEXPECTED_STOP" | "MODEL_INVALID_USAGE";
   /**
    * 没能转成 Action 的工具调用块数：块没闭合，或参数 JSON 不完整（§8.4 丢弃的那些）。
    *
@@ -142,12 +145,6 @@ export interface ModelProtocolPort {
   readonly profile: EndpointCapabilityProfile;
 }
 
-export interface TokenCount {
-  tokens: number;
-  /** EXACT 来自端点的 count_tokens；ESTIMATED 是本地估算。 */
-  accuracy: "EXACT" | "ESTIMATED";
-}
-
 export interface FrameValidation {
   ok: boolean;
   violations: string[];
@@ -156,6 +153,8 @@ export interface FrameValidation {
 /** 配套事实只用于写入。工具结果和本次结算的 RUN_META 必须在同一个事务内提交。 */
 export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & {
   pairedFacts?: ResumableRunFacts;
+  /** 流中断时的未执行回执，与包含工具调用的消息一起提交。 */
+  pairedToolResult?: ContextMessage;
   /** 与记录同事务提交。消费检查点还须锁定读到的最后序号，避免旧决策误用到下一次暂停。 */
   budgetTransition?: {
     from: RunStatus;
@@ -187,13 +186,6 @@ export interface TranscriptStorePort {
   readAll(runId: RunId): Promise<TranscriptEntry[]>;
   /** 仅供展示。略去已被更新快照取代的旧 compact 正文，恢复与审计始终读全量。 */
   readForInspection?(runId: RunId): Promise<TranscriptEntry[]>;
-  /**
-   * 最后一条**已落盘 transcript 条目**的序号。
-   *
-   * 注意它不是计数器的高水位 —— 事件也从同一条序列取号但不落 transcript，
-   * 所以计数器通常已经跑在这个值前面。要续号请用 nextSequence()。
-   */
-  lastSequence(runId: RunId): Promise<number>;
   /**
    * 【定】D-2：事件与 transcript 条目共用一条单调序列，这里是**唯一取号点**。
    *
@@ -236,9 +228,7 @@ export interface RunStorePort {
     spec: RunSpec;
     status: RunStatus;
     now: Timestamp;
-    /** 有执行策略的首段：任务消息与执行权必须和 Run 同时对其他连接可见。 */
-    initialTask?: ContextMessage;
-  }): Promise<RunSegment | void>;
+  }): Promise<RunSegment>;
   /** 读回**冻结的那一份**。取不到说明这个 Run 不存在，不要回退到当前配置。 */
   getRunSpec(runId: RunId): Promise<RunSpec | undefined>;
   getStatus(runId: RunId): Promise<RunStatus | undefined>;

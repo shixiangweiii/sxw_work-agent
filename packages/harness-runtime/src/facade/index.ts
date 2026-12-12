@@ -9,17 +9,14 @@ import type { RunEvent } from "../types/event.js";
 import type { Terminal } from "../types/loop.js";
 import { executionPrivilegeOf } from "../types/run.js";
 import type {
-  ArtifactCheckFact,
-  CompletionSignalFact,
   ExecutionPrivilege,
-  RecoveryItem,
   ResumableRunFacts,
   RunOutcome,
   RunSnapshot,
   RunSpec,
   RunStatus,
 } from "../types/run.js";
-import type { ActionBatchId, ActionId, ModelInvocationId, RunId } from "../types/ids.js";
+import type { ActionBatchId, ActionId, JsonValue, ModelInvocationId, RunId } from "../types/ids.js";
 import { asId, digest } from "../types/ids.js";
 import type { RunListItem, RunSegment, RuntimePorts, ToolExecutionContext } from "../ports/index.js";
 import { assertResumeEndpointMatches, freezeRunSpec } from "../model/capability/profile-loader.js";
@@ -38,12 +35,12 @@ import { applyDecision, budgetNotice, budgetSnapshot, BudgetDecisionConflict, re
 import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { ModelContent } from "../types/context.js";
 import { readProgressCheckpoint } from "../loop/progress-guard.js";
-import { runLoop, taskMessage } from "../loop/run-loop.js";
+import { runLoop } from "../loop/run-loop.js";
 import { settleWallOutcome } from "../verification/settle-outcome.js";
 import { RunInterrupts } from "../loop/interrupt/index.js";
 import {
   findUnpairedToolUses,
-  makeActionFactEntry,
+  initialRunFacts,
   makeRunFactsEntry,
   priorToolCallIds,
   readActionPreFingerprints,
@@ -52,7 +49,7 @@ import {
   rebuildFromEntries,
   type UnpairedToolUse,
 } from "../transcript/index.js";
-import { executeBatch } from "../action/settle-batch.js";
+import { copyEvidence, executeRunBatch } from "../loop/run-batch.js";
 import { ToolRegistry, validateAndNormalize } from "../tool-runtime/index.js";
 
 export interface HarnessRuntimeDeps {
@@ -67,31 +64,16 @@ export interface HarnessRuntimeDeps {
    * 是 Composition Root 的知识 —— Runtime 不该有办法自己去查。
    */
   currentEndpointProfile: EndpointCapabilityProfile;
-  /**
-   * 当前进程装配出来的工具面。
-   *
-   * 【定】与 `currentEndpointProfile` 同一个理由与同一条纪律：只用来**比对**
-   * 冻结在 RunSpec 里的那一份，**绝不用来顶替它**（§18.2 的分支判定读的
-   * 永远是冻结的那份）。「现在装了哪些工具」同样是 Composition Root 的知识。
-   *
-   * 当前唯一的消费者是 resume 时那条「外部工具核对不了」的事实
-   * （见 `ResumeExternalToolsUnverifiable`）。不传就只报「有外部工具」，
-   * 报不出「其中哪些漂移了」—— 少一半信息，但不会假装验过。
-   */
-  currentToolSnapshots?: ToolSnapshot[];
   /** 装配层检查本地工具能否按冻结契约恢复，必须在事件或状态落盘前完成。 */
-  assertResumeTools?: (frozen: readonly ToolSnapshot[], agent: RunSpec["agentSpec"]["agentSpecId"]) => void;
+  assertResumeTools: (frozen: readonly ToolSnapshot[], agent: RunSpec["agentSpec"]["agentSpecId"]) => void;
   /**
    * 当前进程装配出来的执行特权档位（ADR-0012）。
    *
-   * 【定】与 `currentEndpointProfile` / `currentToolSnapshots` 同一条纪律：
+   * 【定】与 `currentEndpointProfile` 同一条纪律：
    * **只用来比对冻结的那一份，绝不用来顶替它**。执行期读的永远是
    * `executionPrivilegeOf(spec.agentSpec)`；缺失或非法的盘上值会 fail-fast。
-   *
-   * 不传按 `SANDBOXED` 处置 —— 那是 `compose()` 的默认值，两处必须同向。
-   * 反向（不传按 UNRESTRICTED）会让一个忘了传的调用方悄悄拿到无沙箱执行。
    */
-  currentExecutionPrivilege?: ExecutionPrivilege;
+  currentExecutionPrivilege: ExecutionPrivilege;
 }
 
 export interface StartResult {
@@ -104,8 +86,28 @@ export interface StartResult {
   outcome?: RunOutcome;
 }
 
-/** §18.2 三条分支 ＋ 模型报出冻结工具表未声明的名字时的恢复分支。 */
-type ResumeBranch = "IDEMPOTENT_RETRY" | "OBSERVE_FIRST" | "RECOVERY_REQUIRED" | "UNKNOWN_TOOL";
+type ResumeBranch =
+  | "SKIPPED_BLOCKED"
+  | "IDEMPOTENT_RETRY"
+  | "OBSERVE_FIRST"
+  | "RECOVERY_REQUIRED"
+  | "UNKNOWN_TOOL";
+
+/** 同一份已提交证据必须得到同样的选择。上一项待核实时，不得重试任何后续调用。 */
+function recoveryBranch(def: ToolSnapshot["definition"] | undefined, facts: {
+  blocked: boolean;
+  canObserve: boolean;
+  hasFingerprint: boolean;
+  hasReceipt: boolean;
+}): ResumeBranch {
+  const { blocked, canObserve, hasFingerprint, hasReceipt } = facts;
+  if (blocked) return "SKIPPED_BLOCKED";
+  if (!def) return "UNKNOWN_TOOL";
+  if (def.pauseOnUncertainEffect) return hasReceipt && canObserve ? "OBSERVE_FIRST" : "RECOVERY_REQUIRED";
+  if (def.idempotency.isReadOnly || def.idempotency.isIdempotent) return "IDEMPOTENT_RETRY";
+  if (canObserve && (!def.recoveryObservation.requiresPreFingerprint || hasFingerprint)) return "OBSERVE_FIRST";
+  return "RECOVERY_REQUIRED";
+}
 
 export interface ResumeOptions {
   /** 预算同意只授权额度；与工具审批及未知副作用核实完全分离。 */
@@ -143,37 +145,16 @@ export class HarnessRuntime {
     const runId = asId<RunId>(this.deps.ports.ids.next("run"));
     const interrupts = new RunInterrupts();
 
-    /**
-     * 【定】M-4：进 RunSpec 的是**深冻结**的那一份。
-     *
-     * 阶段 1 只冻了 `endpointProfile`，`toolSnapshots` 与各 policy 还是活对象。
-     * 跨进程之后这条不能再含糊：盘上那份是快照，内存那份若还能改，
-     * §18.3 的「声明是否仍与冻结版一致」就变成了自己跟自己比。
-     */
-    /**
-     * ── 【定】start 也要过 privilege 闸门（二次评审 P2-1）─────────────────
-     *
-     * `resume` 有这道闸门而 `start` 没有，于是 Facade 的公开不变量
-     * 「RunSpec 冻结的那一档 == 本进程装配的那一档」**只在恢复路径上成立**。
-     * 而 `ShellEffectResolver` 拿的是**装配期**的档位、Policy 与工具拿的是
-     * **冻结**的那一份 —— 两者分叉时，同一个 Action 会被两处用不同档位判定。
-     *
-     * 当前 CLI / Web 的 `makeRunSpec()` 恰好保持一致，所以这条今天不会触发。
-     * 但「今天恰好一致」不是不变量：任何一个自己拼 RunSpec 的调用方
-     * （验收脚本、将来的 Layer 2 批处理）都能悄悄把它破坏掉。
-     * 【定】排在 `createRun` **之前** —— 不合格的 Run 不该在库里留下任何痕迹。
-     */
+    // 工具解析器和执行器都须匹配冻结的执行特权。校验失败不创建任何记录。
     assertResumeExecutionPrivilegeMatches(
       executionPrivilegeOf(spec.agentSpec),
-      this.deps.currentExecutionPrivilege ?? "SANDBOXED",
+      this.deps.currentExecutionPrivilege,
     );
     const frozen = freezeRunSpec(spec);
     const budget = readBudgetState(frozen);
-    const initialTask = frozen.budgetPolicy ? taskMessage(frozen.input.task) : undefined;
     const segment = await this.deps.ports.runs.createRun({
       runId,
       spec: frozen,
-      initialTask,
       status: "RUNNING",
       now: this.deps.ports.clock.now(),
     });
@@ -185,47 +166,32 @@ export class HarnessRuntime {
         runId,
         spec: frozen,
         budget,
-        initialTask,
         ports: this.deps.ports,
         interrupts,
         approvalDecider: this.deps.approvalDecider,
         workspaceRoot: this.deps.workspaceRoot,
       });
 
-      let r = await gen.next();
-      while (!r.done) {
-        await this.trackWaitStatus(runId, r.value);
-        yield r.value;
-        r = await gen.next();
-      }
-      // 已在循环里完成原子提交的状态不能在通知消费者后重复写入。
-      if (!r.value.statusCommitted) await this.setStatus(runId, terminalToStatus(r.value.terminal));
-      return r.value;
+      return yield* this.driveLoop(runId, gen);
     } finally {
       this.running.delete(String(runId));
       this.interruptsByRun.delete(String(runId));
-      await segment?.release(this.deps.ports.clock.now());
+      await segment.release(this.deps.ports.clock.now());
     }
   }
 
-  /**
-   * 把「循环正在等谁」如实反映到 `runs.status` 上（阶段 3 S10）。
-   *
-   * ── 为什么这件事必须做 ────────────────────────────────────────────────
-   *
-   * `WAITING_FOR_INTERACTION` 从阶段 1 起就在 `RunStatus` 的值域里，
-   * 而**全仓只出现在类型定义中** —— 没有任何代码写入过它。
-   * 于是「进程崩在等人的那一刻」在盘上表现为 `RUNNING`，
-   * 与「崩在调模型的那一刻」完全不可区分，resume 也就无从做不同的处置。
-   *
-   * 【定】状态在这里写，不在 runLoop 里写：`runs` 是 Facade 的职责边界
-   * （`runLoop` 拿到的是 ports，但生命周期语义归 Facade —— `start` /
-   * `resume` 的终态映射也都在这一层）。
-   *
-   * 【定】写失败不得打断 Run。状态是**投影**，不是恢复来源（恢复走
-   * transcript）—— 为了一次投影写入失败而中止一个正在等人的 Run，
-   * 代价与收益完全不成比例。
-   */
+  /** 启动与恢复共享等待投影。循环已随末条回复或检查点提交的状态不可二次写入。 */
+  private async *driveLoop(runId: RunId, gen: ReturnType<typeof runLoop>): AsyncGenerator<RunEvent, StartResult> {
+    let step = await gen.next();
+    while (!step.done) {
+      await this.trackWaitStatus(runId, step.value);
+      yield step.value;
+      step = await gen.next();
+    }
+    if (!step.value.statusCommitted) await this.setStatus(runId, terminalToStatus(step.value.terminal));
+    return step.value;
+  }
+
   private async trackWaitStatus(runId: RunId, e: RunEvent): Promise<void> {
     const next: RunStatus | undefined =
       e.type === "InteractionRequested"
@@ -239,7 +205,7 @@ export class HarnessRuntime {
     try {
       await this.setStatus(runId, next);
     } catch {
-      /* 投影写失败不打断 Run，见上 */
+      /* 等待事件仍写入 Trace，审批结果与后续预算提交继续按实际状态校验。 */
     }
   }
 
@@ -247,28 +213,8 @@ export class HarnessRuntime {
     await this.deps.ports.runs.setStatus(runId, status, this.deps.ports.clock.now());
   }
 
-  /**
-   * resume()（V05 §18.4、D-24）。
-   *
-   * = 读 transcript → 重建 messages ＋ 读回累计事实 → 按 §18.2 处置末尾的未配对
-   *   tool_use → 从下一轮迭代继续（或停在 RECOVERY_REQUIRED）。
-   *
-   * 【定】这里**没有**「不重复已证明完成的副作用」这一步。
-   * 消息级恢复下，「工具跑没跑」在 transcript 上不可区分 ——
-   * 只能靠 idempotency 声明与 Observation 逼近。这是选择消息级恢复的直接代价。
-   */
-  async *resume(runId: RunId, opts: ResumeOptions = {}): AsyncGenerator<RunEvent, StartResult> {
-    const key = String(runId);
-    /**
-     * 【定】读回**冻结的那一份** RunSpec，不是重新 compose 一份。
-     *
-     * 下面 §18.2 的三条分支判定完全依赖 `spec.agentSpec.toolSnapshots`：
-     * 用今天的工具声明去判一条昨天的 transcript，改一次 `append_log` 的
-     * verification 就会让同一条记录走进不同分支，**而盘上看不出来**。
-     *
-     * 取不到就抛，**不回退到当前配置** —— 「读不到就用现在的」是这条
-     * 不变量最容易被顺手写出来的破法。
-     */
+  /** 所有恢复校验都在取得执行权、写事件及发起外部操作前完成。 */
+  private async checkResume(runId: RunId, opts: ResumeOptions) {
     const spec = await this.deps.ports.runs.getRunSpec(runId);
     if (!spec) {
       throw new Error(
@@ -279,53 +225,19 @@ export class HarnessRuntime {
       );
     }
 
-    /**
-     * §18.3【定】：端点一致性闸门。**必须在做任何事之前**。
-     *
-     * 排在生命周期闸门前面是刻意的：换了端点之后，连「这个 Run 现在是什么状态」
-     * 都该被怀疑。让它在最早的地方失败，错误信息才指得准。
-     */
     assertResumeEndpointMatches(
       { model: spec.agentSpec.model, profile: spec.endpointProfile },
       this.deps.currentEndpointProfile,
     );
 
-    /**
-     * §18.3 的第二维：**workspace 身份**（S4-5）。
-     *
-     * 与端点闸门并排、同样排在生命周期闸门之前 —— 换了执行条件之后，
-     * 连「这个 Run 现在是什么状态」都该被怀疑。不一致就抛，没有第三档。
-     */
     assertResumeWorkspaceMatches(spec.workspace, this.deps.workspaceRoot);
 
-    /**
-     * §18.3 的第三维：**执行特权档位**（ADR-0012）。
-     *
-     * 与前两道并排、同样排在生命周期闸门之前。它守的是「那些副作用当时
-     * 有没有边界」—— 两个方向的后果见 `assertResumeExecutionPrivilegeMatches`。
-     *
-     * 【定】它同时是 `ShellEffectResolver` 那个构造期档位的正确性前提：
-     * resolver 拿的是**当前进程**装配的档位，policy 与工具拿的是**冻结**的
-     * 那一档。这道闸门保证两者必然相等 —— 少了它，同一个 Action
-     * 会被两处用不同的档位判定，而那种分叉在绿灯下看不出来。
-     */
     assertResumeExecutionPrivilegeMatches(
       executionPrivilegeOf(spec.agentSpec),
-      this.deps.currentExecutionPrivilege ?? "SANDBOXED",
+      this.deps.currentExecutionPrivilege,
     );
 
-    /**
-     * 【定】生命周期闸门。
-     *
-     * COMPLETED / FAILED 是终态，重跑它们会把已经结算过的副作用再做一遍 ——
-     * 带真实写操作时就是重复副作用。CANCELLED 与 RECOVERY_REQUIRED 不在此列：
-     * V05 §10 明确「没有 PAUSED，cancel() 后稍后 resume()」就是支持的路径。
-     */
-    /**
-     * 【定】`getRunSpec` 已经返回了，状态行就必须在 —— 两者在
-     * `createRun()` 里是**同一个事务**写下的。读不到说明库被外部改坏了，
-     * 那是一个要立刻说出来的事实，不是一个可以用默认值糊过去的缺省。
-     */
+    // 可恢复的取消和等待仍需服从原权限。已成功或失败的任务不可重复投递。
     const current = await this.deps.ports.runs.getStatus(runId);
     if (!current) {
       throw new Error(
@@ -344,10 +256,7 @@ export class HarnessRuntime {
           `重跑终态 Run 会重复已经结算过的副作用。`,
       );
     }
-    if (this.running.has(key)) {
-      throw new Error(`Run ${runId} 已有一个循环在执行，拒绝并发 resume（一个 Run 只有一个循环）。`);
-    }
-    this.deps.assertResumeTools?.(spec.agentSpec.toolSnapshots, spec.agentSpec.agentSpecId);
+    this.deps.assertResumeTools(spec.agentSpec.toolSnapshots, spec.agentSpec.agentSpecId);
     /**
      * 【定】RECOVERY_REQUIRED 必须拿到一个显式决策才能离开。
      *
@@ -364,6 +273,16 @@ export class HarnessRuntime {
       );
     }
 
+    return { spec, current };
+  }
+
+  async *resume(runId: RunId, opts: ResumeOptions = {}): AsyncGenerator<RunEvent, StartResult> {
+    const { spec, current } = await this.checkResume(runId, opts);
+    const key = String(runId);
+    // 本地检查和占用之间不能有 await。另一进程的并发恢复由存储事务仲裁。
+    if (this.running.has(key)) {
+      throw new Error(`Run ${runId} 已有一个循环在执行，拒绝并发 resume（一个 Run 只有一个循环）。`);
+    }
     const ports = this.deps.ports;
     const interrupts = new RunInterrupts();
     this.interruptsByRun.set(key, interrupts);
@@ -380,24 +299,15 @@ export class HarnessRuntime {
         throw new BudgetDecisionConflict("检查点与当前状态不一致，请重新读取任务");
       }
 
-      // 【定】§18.4：保留已完成副作用**和预算使用**。事实从 transcript 读回，
-      // 不从零重建 —— 否则反复 crash + resume 就能绕开所有预算硬墙。
       const priorFacts = readRunFacts(entries);
-      const verifications: VerificationResult[] = [...(priorFacts?.verifications ?? [])];
-      const recoveryItems: RecoveryItem[] = [...(priorFacts?.recoveryItems ?? [])];
-      // 阶段 3 S8：第二层事实同样要接着累计，否则上一段验过的产物在结算时蒸发。
-      const artifactChecks: ArtifactCheckFact[] = [...(priorFacts?.artifactChecks ?? [])];
-      // ADR-0019 B：完成信号同理 —— 少了这一行，崩溃前那次没人接的接管会在恢复后蒸发。
-      const completionSignals: CompletionSignalFact[] = [...(priorFacts?.completionSignals ?? [])];
-
-      /**
-       * D-2：取号走 store 的分配器，与 runLoop 同一条序列。
-       *
-       * 起点取「transcript 末尾」与「上次记下的高水位」的较大者。
-       * 只看 transcript 末尾会重发上一段事件已经用掉的号 —— 事件不落 transcript，
-       * 它在 transcript 上留不下痕迹，但在 Trace 里留得下。
-       */
-      let lastSequence = Math.max(lastSeq, priorFacts?.lastSequence ?? 0);
+      if (!priorFacts) throw new Error("缺少初始运行事实，无法确认已用预算");
+      const evidence = copyEvidence(priorFacts);
+      const { verifications, recoveryItems, artifactChecks, completionSignals } = evidence;
+      const branchCounts = { ...priorFacts.resumeBranchCounts };
+      let lastSequence = Math.max(lastSeq, priorFacts.lastSequence);
+      const snapshotFacts = (): ResumableRunFacts => ({
+        ...priorFacts, ...evidence, resumeBranchCounts: branchCounts, lastSequence,
+      });
       const emit = async <T extends RunEvent["type"]>(
         type: T,
         payload: Extract<RunEvent, { type: T }>["payload"],
@@ -428,7 +338,7 @@ export class HarnessRuntime {
       };
 
       if (current === "BUDGET_REQUIRED") {
-        if (!priorFacts || !opts.budgetDecision || findUnpairedToolUses(messages).length ||
+        if (!opts.budgetDecision || findUnpairedToolUses(messages).length ||
             recoveryItems.some((item) => item.blocksRun)) {
           throw new BudgetDecisionConflict("预算暂停缺少已配对的安全检查点，拒绝继续");
         }
@@ -458,7 +368,7 @@ export class HarnessRuntime {
           if (decision.decision === "UNLIMITED") yield await emit("BudgetModeChanged", decision);
           yield await emit("BudgetExecutionResumed", { checkpointId: decision.checkpointId, revision: decision.revision });
         }
-      } else if (spec.budgetPolicy || budget.decisions.length) {
+      } else {
         // 首次执行和未追加过额度的普通恢复也可能仍在另一个进程中运行。
         segment = await ports.transcript.beginBudgetSegment({
           runId, kind: "RUN_META", createdAt: ports.clock.now(), meta: { metaKind: "BUDGET_SEGMENT_RESUMED" },
@@ -486,61 +396,13 @@ export class HarnessRuntime {
         rebuiltMessages: messages.length,
       });
 
-      /**
-       * §18.3 里 Atlas **做不到**的那一维：外部工具的世界还是不是原来那个。
-       *
-       * 【定】做不到就说出来，不许默不作声。理由见
-       * `ResumeExternalToolsUnverifiable` 的类型注释：放行了却没验过的闸门如果不说话，
-       * 与「验过并通过」在事后完全不可区分。
-       *
-       * 【定】判别式是工具自己的**声明**（`stateOutsideTranscript`），不是名字。
-       *
-       * 这里此前退到了工具名前缀 `mcp__`（理由：RunSpec 里存的是声明、不含 scope，
-       * 而当时没有一个声明能表达这件事）。ADR-0013 加 computer use 时它当场漏掉了
-       * 第二类 —— 屏幕状态同样活在 transcript 之外，名字却不以 `mcp__` 开头。
-       * 一条按名字识别的规则，覆盖面只到写它那天见过的名字为止。
-       */
-      const externalFrozen = spec.agentSpec.toolSnapshots.filter(
-        (t) => t.definition.stateOutsideTranscript === true,
-      );
-      if (externalFrozen.length > 0) {
-        /**
-         * 【定】名字不能叫 `current` —— 那会**遮蔽**外层那个
-         * `const current: RunStatus`（生命周期闸门读回来的状态行），
-         * 而两者的类型毫不相干。块作用域让它今天不出错，
-         * 但下面几十行里还在用外层那个 `current` 判 `WAITING_FOR_INTERACTION`
-         * 与 `RECOVERY_REQUIRED`：一个读代码的人得先分清哪个 `current`
-         * 才敢动这一段。
-         */
-        const currentVersionOf = new Map(
-          (this.deps.currentToolSnapshots ?? []).map((t) => [t.definition.name, t.version]),
-        );
-        const drifted = externalFrozen
-          .filter((t) => currentVersionOf.get(t.definition.name) !== t.version)
-          .map((t) => t.definition.name);
-        yield await emit("ResumeExternalToolsUnverifiable", {
-          toolNames: externalFrozen.map((t) => t.definition.name),
-          drifted,
-        });
-      }
+      // 本地工具契约一致也不能保证外部世界仍在同一状态。
+      const external = spec.agentSpec.toolSnapshots
+        .filter(({ definition }) => definition.stateOutsideTranscript)
+        .map(({ definition }) => definition.name);
+      if (external.length) yield await emit("ResumeExternalToolsUnverifiable", { toolNames: external });
 
-      /**
-       * ── S10 ③：上次崩在「等人」那一刻 ──────────────────────────────────
-       *
-       * 【定】`WAITING_FOR_INTERACTION` 不得成为一个**未定义的崩溃窗口**。
-       *
-       * 阶段 2 已经把 RunStatus 落库，但 resume 对这个状态**没有任何处理分支**
-       * —— 它会一路走到主循环，然后**直接调模型**。那意味着：
-       * 人被请求去做的那件事没有做，而模型收到的上下文里
-       * 那次 `request_handoff` 是一个没有结果的调用，它只能瞎猜。
-       *
-       * 正确的处置是重新发起接管：`request_handoff` 声明了只读＋幂等，
-       * 所以下面 §18.2 的**分支一**会真的把它重新执行一遍 ——
-       * 而「重新执行 request_handoff」的语义恰恰就是「重新打印引导、重新等」。
-       *
-       * 也就是说这里不需要一条特殊路径，只需要**让它可见**：
-       * 发一条事件，让 Trace 上能读出「这次 resume 是从等人的状态回来的」。
-       */
+      // 等待中退出，按原来的幂等声明重发接管请求。
       if (current === "WAITING_FOR_INTERACTION") {
         yield await emit("InteractionResumed", {
           pendingToolUses: findUnpairedToolUses(messages).map((u) => u.toolName),
@@ -569,37 +431,8 @@ export class HarnessRuntime {
               (opts.recoveryNote ? `理由：${opts.recoveryNote}` : "未附理由。"),
           });
 
-          /**
-           * 【定】这条也是真正的终止，必须发 `LoopTerminated`（U-4）。
-           *
-           * U-4 修的是 runLoop 的 `finish()`，但 Run 不止从那里结束 ——
-           * ABORT 决策直接在 facade 里收尾，绕过了整个主循环。漏掉这里的话，
-           * §19.2「Trace 里能直接读出走了哪条路径」对**恢复被中止**这条路径
-           * 仍然不成立，而这恰恰是最需要事后复盘的一种终止。
-           *
-           * 顺序同 run-loop：先 emit 再落事实（D-2）—— 反过来会让落盘的
-           * lastSequence 停在事件号之前，下次取号撞上已经发出去的号。
-           */
           yield await emit("LoopTerminated", { terminal, outcome });
-
-          await ports.transcript.append(
-            makeRunFactsEntry(
-              runId,
-              {
-                turnCount: priorFacts?.turnCount ?? 0,
-                consecutiveFailures: priorFacts?.consecutiveFailures ?? 0,
-                budgetUsage: priorFacts?.budgetUsage ?? emptyBudget(ports.clock.now()),
-                budgetWarnings: priorFacts?.budgetWarnings, retries: priorFacts?.retries,
-                verifications,
-                recoveryItems,
-                artifactChecks,
-                completionSignals,
-                lastSequence,
-                resumeBranchCounts: priorFacts?.resumeBranchCounts ?? {},
-              },
-              ports.clock.now(),
-            ),
-          );
+          await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), ports.clock.now()));
           await this.setStatus(runId, "CANCELLED");
           return { terminal, outcome };
         }
@@ -611,84 +444,47 @@ export class HarnessRuntime {
 
       // ── §18.2 的三条分支
       const unpaired = findUnpairedToolUses(messages);
-      const registry = new Map<string, ToolSnapshot>(
-        spec.agentSpec.toolSnapshots.map((t) => [t.definition.name, t]),
-      );
+      const registry = new ToolRegistry(spec.agentSpec.toolSnapshots);
       const turn = messages[messages.length - 1]?.turn ?? 0;
 
-      let blocked = recoveryItems.some((item) => item.blocksRun);
-      let suspendFollowing = blocked;
-      /** 阶段 2 的测量装置：本次 resume 各分支命中次数，累加到历史值上。 */
-      const branchCounts: Record<string, number> = { ...(priorFacts?.resumeBranchCounts ?? {}) };
-
-      /**
-       * 决 6：执行前指纹的索引。分支二的**真正判据**在这里，不在工具声明里。
-       */
+      const blocked = () => recoveryItems.some((item) => item.blocksRun);
       const preFingerprints = readActionPreFingerprints(entries);
-
       const receipts = readReceipts(entries);
-      const snapshotFacts = (): ResumableRunFacts => ({
-        resumeBranchCounts: branchCounts, turnCount: priorFacts?.turnCount ?? turn,
-        consecutiveFailures: priorFacts?.consecutiveFailures ?? 0,
-        budgetUsage: priorFacts?.budgetUsage ?? emptyBudget(ports.clock.now()),
-        budgetWarnings: priorFacts?.budgetWarnings, retries: priorFacts?.retries,
-        verifications, recoveryItems, artifactChecks, completionSignals, lastSequence,
-      });
       for (const u of unpaired) {
-        if (suspendFollowing) {
-          await appendAndPush([recoveryResult(u, "RECOVERY_REQUIRED")], turn);
-          continue;
-        }
         const def = registry.get(u.toolName)?.definition;
         const pre = preFingerprints.get(u.toolCallId);
         const receipt = receipts.get(u.toolCallId);
-        /**
-         * ── §18.2 三条分支的判定（决 6 之后）────────────────────────────
-         *
-         * 变的是第三行。阶段 1 用 `def.verification.mode !== "NONE"`，
-         * 那问的是「**执行后**能不能验」，被拿来回答「**崩溃后**能不能观察」。
-         * 两者真的不同：`append_log` 执行后验不了（不知道该有几行），
-         * 但崩溃后能不能观察，取决于**这次执行前有没有留下指纹**。
-         *
-         * 现在的判据是 Action 级事实（`ACTION_FACT` 里有没有这条 toolCallId
-         * 的前置指纹）＋ Verifier 有没有 `observePost` 能力。于是：
-         *
-         *   · 同一个工具，拍了指纹 → 分支二；没拍 → 分支三；
-         *   · 「拍不拍」由 Runtime 侧的 Verifier 决定，故障注入可以逐次控制。
-         *
-         * 这就是决 6 要的：把分流的旋钮从被测对象身上挪到测量装置这边。
-         * 在此之前，阶段 2 的研究问题（有多少次 resume 落进第三条分支）
-         * 是拿被测对象身上的一个静态字段去测它自己。
-         */
-        const canObserve =
-          !!def?.recoveryObservation &&
-          typeof ports.verification.observePost === "function" &&
-          (!def.recoveryObservation.requiresPreFingerprint || pre !== undefined || receipt !== undefined);
-
-        const branch: ResumeBranch = !def
-          ? "UNKNOWN_TOOL"
-          : def.idempotency.isReadOnly || def.idempotency.isIdempotent
-            ? "IDEMPOTENT_RETRY"
-            : canObserve
-              ? "OBSERVE_FIRST"
-              : "RECOVERY_REQUIRED";
-
+        const branch = recoveryBranch(def, {
+          blocked: blocked(), canObserve: typeof ports.verification.observePost === "function",
+          hasFingerprint: pre !== undefined, hasReceipt: receipt !== undefined,
+        });
         branchCounts[branch] = (branchCounts[branch] ?? 0) + 1;
         yield await emit("ResumeUnpairedToolUse", {
-          toolCallId: u.toolCallId,
-          toolName: u.toolName,
-          branch,
-          // 把「为什么是这条分支」一并写进 Trace：光有分支名，
-          // 事后分不清是工具本来就不可观察，还是这次没拍到指纹。
-          hasPreFingerprint: pre !== undefined,
+          toolCallId: u.toolCallId, toolName: u.toolName, branch, hasPreFingerprint: pre !== undefined,
         });
+
+        if (branch === "SKIPPED_BLOCKED") {
+          const reason = `前项副作用待核实，本段未重新投递 ${u.toolName}，上次执行结果未知`;
+          if (def?.verification.requiredForSuccess) {
+            const actionId = asId<ActionId>(ports.ids.next("act"));
+            verifications.push({
+              id: "ver_" + actionId, actionId, mode: def.verification.mode, required: true,
+              status: "SKIPPED", unmetCause: "BLOCKED", detail: reason, at: ports.clock.now(),
+            });
+          }
+          await appendAndPush([{
+            type: "tool_result", toolCallId: u.toolCallId, isError: true,
+            content: JSON.stringify({ status: branch, reason, sideEffectState: "UNKNOWN" }),
+          }], turn);
+          continue;
+        }
 
         // 已提交的外部写只能按原回执核验。没有回执时，消息本身无法证明请求是否已发出。
         if (def?.pauseOnUncertainEffect) {
-          const observed = receipt && await this.observe(
+          const observed = branch === "OBSERVE_FIRST" && receipt ? await this.observe(
             runId, def, u, interrupts.signal, spec.agentSpec.timezone,
             executionPrivilegeOf(spec.agentSpec), receipt,
-          );
+          ) : undefined;
           let result: ModelContent;
           if (receipt && observed?.verification.status === "PASSED") {
             verifications.push({ ...observed.verification, required: def.verification.requiredForSuccess });
@@ -699,8 +495,6 @@ export class HarnessRuntime {
               }),
             };
           } else {
-            blocked = true;
-            suspendFollowing = true;
             const what = observed?.verification.detail ||
               (receipt ? "待核实的外部回执 " + receipt.externalId : u.toolName + " 缺少可核实的回执");
             const actionId = observed?.verification.actionId ?? asId<ActionId>(ports.ids.next("act"));
@@ -716,53 +510,18 @@ export class HarnessRuntime {
         }
         // ── 分支一：幂等或只读 → 真的重新执行一遍
         if (branch === "IDEMPOTENT_RETRY") {
-          const batchGen = executeBatch([{ toolCallId: u.toolCallId, name: u.toolName, input: u.input }], {
-            runId,
-            invocationId: asId<ModelInvocationId>(ports.ids.next("inv")),
-            registry: new ToolRegistry(spec.agentSpec.toolSnapshots),
-            tools: ports.tools,
-            effects: ports.effects,
-            redaction: ports.redaction,
-            verification: ports.verification,
-            approvalDecider: this.deps.approvalDecider,
-            approvalPolicy: spec.agentSpec.approvalPolicy,
-            timezone: spec.agentSpec.timezone,
-            executionPrivilege: executionPrivilegeOf(spec.agentSpec),
-            recordActionFact: async (fact) => {
-              lastSequence = await ports.transcript.append(makeActionFactEntry(runId, fact));
+          const batch = yield* executeRunBatch(
+            [{ toolCallId: u.toolCallId, name: u.toolName, input: u.input }],
+            asId<ModelInvocationId>(ports.ids.next("inv")), {
+              runId, spec, ports, registry, evidence, lastSequence,
+              signal: interrupts.signal, approvalDecider: this.deps.approvalDecider, workspaceRoot: this.deps.workspaceRoot,
+              onEvent: async (event) => {
+                lastSequence = event.sequence;
+                await this.trackWaitStatus(runId, event);
+              },
             },
-            ids: ports.ids,
-            now: () => ports.clock.now(),
-            signal: interrupts.signal,
-            workspaceRoot: this.deps.workspaceRoot,
-            // 【定】恢复路径也要外置。少了这两行，分支一重跑一个
-            // `read_file` 会把几百 KB 原样灌进恢复后的第一帧 ——
-            // 而恢复恰恰是上下文最紧张的时候（历史全都还在）。
-            resources: ports.resources,
-            inlineResultLimitTokens: spec.agentSpec.contextPolicy.inlineToolResultLimitTokens,
-            inlineResultsPerBatchLimitTokens:
-              spec.agentSpec.contextPolicy.inlineToolResultsPerBatchLimitTokens,
-            artifacts: ports.artifacts,
-            artifactChecks: ports.artifactChecks,
-          });
-          let br = await batchGen.next();
-          while (!br.done) {
-            // 与 emit() 同一个分配器 —— executeBatch 带的是占位号 0（D-2）。
-            lastSequence = await ports.transcript.nextSequence(runId, lastSequence);
-            const withSeq = { ...br.value, sequence: lastSequence } as RunEvent;
-            ports.trace.emit(withSeq);
-            // 分支一重跑 request_handoff 时又会进入等待 —— 状态要跟着走，
-            // 否则「resume 之后再崩一次」会退回到那个未定义的窗口。
-            await this.trackWaitStatus(runId, withSeq);
-            yield withSeq;
-            br = await batchGen.next();
-          }
-          verifications.push(...br.value.verifications);
-          recoveryItems.push(...br.value.recoveryItems);
-          artifactChecks.push(...br.value.artifactChecks);
-          completionSignals.push(...br.value.completionSignals);
-          // executeBatch 保证 results 恰好一条，且 toolCallId 与请求一致（不变量 8）。
-          await appendAndPush(br.value.results, turn);
+          );
+          await appendAndPush(batch.results, turn);
           continue;
         }
 
@@ -779,19 +538,6 @@ export class HarnessRuntime {
           );
           if (observed) {
             verifications.push(observed.verification);
-            if (observed.verification.status === "SKIPPED") {
-              // 观察给不出结论 —— 这与「观察后确认没做」是两回事，
-              // 不得当成未执行继续推进，降级到第三条分支。
-              blocked = true;
-              recoveryItems.push({
-                what: `${u.toolName} → 观察未能得出结论`,
-                blocksRun: true,
-                sideEffectState: "UNKNOWN",
-                toolCallId: u.toolCallId,
-              });
-              await appendAndPush([recoveryResult(u, branch)], turn);
-              continue;
-            }
             const applied = observed.verification.status === "PASSED";
             await appendAndPush(
               [
@@ -813,7 +559,6 @@ export class HarnessRuntime {
             continue;
           }
           // 观察本身失败（抛异常 / 入参已不合 schema）→ 落第三条分支
-          blocked = true;
           recoveryItems.push({
             what: `${u.toolName} → 无法观察`,
             blocksRun: true,
@@ -825,7 +570,6 @@ export class HarnessRuntime {
         }
 
         // ── 分支三：非幂等且不可观察 → 交用户决定
-        blocked = true;
         recoveryItems.push({
           blocksRun: true,
           what: `${u.toolName} → ${branch === "UNKNOWN_TOOL" ? "冻结工具表未声明该工具" : "非幂等且不可观察"}`,
@@ -839,7 +583,7 @@ export class HarnessRuntime {
 
       const facts = snapshotFacts();
 
-      if (blocked) {
+      if (blocked()) {
         /**
          * 【定】RECOVERY_REQUIRED 必须真的停住。
          *
@@ -883,14 +627,7 @@ export class HarnessRuntime {
         resumeFrom: facts,
       });
 
-      let r = await gen.next();
-      while (!r.done) {
-        await this.trackWaitStatus(runId, r.value);
-        yield r.value;
-        r = await gen.next();
-      }
-      if (!r.value.statusCommitted) await this.setStatus(runId, terminalToStatus(r.value.terminal));
-      return r.value;
+      return yield* this.driveLoop(runId, gen);
     } finally {
       this.running.delete(key);
       this.interruptsByRun.delete(key);
@@ -898,16 +635,7 @@ export class HarnessRuntime {
     }
   }
 
-  /**
-   * §18.2 分支二的实际动作：**真的去读外部世界**。
-   *
-   * 之前这条分支只是合成一条 UNKNOWN 结果继续跑 —— 那恰好是它要防的双写：
-   * 模型看到 UNKNOWN，多半会认为写入失败而再写一次。
-   *
-   * 传给 Verifier 的 outcome 是 `sideEffectState: "UNKNOWN"`，这是事实：
-   * 崩溃点在 transcript 上就是不可区分的窗口 A/B。Verifier 据此决定去观察，
-   * 而不是按「工具已明确失败」跳过。
-   */
+  /** 只依赖工具对外部状态的独立观察。观察失败或没有结论时暂停核实。 */
   private async observe(
     runId: RunId,
     def: ToolSnapshot["definition"],
@@ -937,13 +665,9 @@ export class HarnessRuntime {
         batchIndex: 0,
         toolCallId: u.toolCallId,
         toolName: u.toolName,
-        rawInput: u.input,
-        stage: "PREPARED",
         normalizedInput: validation.normalized,
         inputDigest: digest(JSON.stringify(validation.normalized)),
         resolvedEffect,
-        createdAt: now,
-        preparedAt: now,
       };
       // 恢复回读同样可能遇到进程卡住或网络超时，沿用冻结的工具时限。
       const stepMs = def.timeoutPolicy.timeoutMs;
@@ -954,69 +678,28 @@ export class HarnessRuntime {
         timezone,
         executionPrivilege,
       };
-      /**
-       * 决 6：优先走 `observePost` —— 它和执行前那次 `observePre` 是**同一个
-       * 实现**，比的是同一个量。
-       *
-       * 【定】下面那条 `verify()` 不是「兼容旧 Verifier」，是**观察给不出结论时
-       * 的如实降级**：`observePost` 返回 undefined 就意味着这次比不出来
-       * （见 CommonVerifier 里 `edit_file` 缺前置指纹那一支）。
-       * 它比的是「内容 == 计划内容」，对 append 这类相对操作本来就给不出结论，
-       * 那时结果会是 SKIPPED，调用方据此落进第三条分支。
-       */
-      const post = this.deps.ports.verification.observePost;
-      if (post && def.recoveryObservation) {
-        /**
-         * `preFingerprint` 可以是 undefined —— 对 `requiresPreFingerprint: false`
-         * 的工具（覆盖写）而言，「目标内容 == 计划内容」是**绝对**判据，
-         * 不需要起始状态。要不要前置指纹由 Verifier 自己判断，
-         * Runtime 只负责把有的东西递过去。
-         */
-        const r = await post.call(
-          this.deps.ports.verification,
-          action,
-          ctx,
-          preFingerprint as never,
-        );
-        if (r) {
-          return {
-            verification: {
-              id: `ver_${actionId}`,
-              actionId,
-              at: now,
-              mode: "REOBSERVE",
-              /**
-               * 【定】`required: false`。
-               *
-               * 这一条不是「这个 Action 的验证」，是「崩溃后对外部世界的一次
-               * 观察」—— 决 6 要拆开的正是这两者。标成 required 的话，
-               * 一次「观察到没发生」会作为失败的 required Verification 永久
-               * 留在事实表里，即便模型随后补做成功也翻不了案，Run 会被判成
-               * COMPLETED_WITH_LIMITS。批 1 的 verify:persistence 实测到过
-               * 这个现象（两份产物都正确落盘，outcome 却是有限完成）。
-               */
-              required: false,
-              status: r.applied ? "PASSED" : "FAILED",
-              detail: r.detail,
-            },
-          };
-        }
-      }
-
-      const verification = await this.deps.ports.verification.verify(
-        action,
-        { ok: false, output: "", sideEffectState: "UNKNOWN" },
-        ctx,
-      );
-      return { verification };
+      // 崩溃后没有正常工具结果。观察不出结论时必须保持未知，不能拿空结果跑普通核验。
+      const observed = await this.deps.ports.verification.observePost?.(action, ctx, (preFingerprint ?? null) as JsonValue);
+      if (!observed) return undefined;
+      return {
+        verification: {
+          id: `ver_${actionId}`, actionId, at: now, mode: "REOBSERVE",
+          required: def.verification.requiredForSuccess,
+          status: observed.applied ? "PASSED" : "FAILED", detail: observed.detail,
+        },
+      };
     } catch {
       // 观察本身失败时不得假装观察过。调用方会把它降级到第三条分支。
       return undefined;
     }
   }
 
-  interject(runId: RunId, content: string): void {
-    this.interruptsByRun.get(String(runId))?.interjections.push(content);
+  interject(runId: RunId, content: string): string | undefined {
+    const run = this.interruptsByRun.get(String(runId));
+    if (!run || run.aborted) return;
+    const id = this.deps.ports.ids.next("interjection");
+    run.interjections.push({ id, content });
+    return id;
   }
 
   cancel(runId: RunId, reason?: string): void {
@@ -1042,7 +725,7 @@ export class HarnessRuntime {
     const facts = readRunFacts(entries);
     const messages = rebuildFromEntries(entries);
     const status = (await ports.runs.getStatus(runId))!;
-    const budgetUsage = facts?.budgetUsage ?? emptyBudget(spec.createdAt);
+    const budgetUsage = facts?.budgetUsage ?? initialRunFacts(spec.createdAt).budgetUsage;
     const consecutiveFailures = facts?.consecutiveFailures ?? 0;
     const inspectedAt = ports.clock.now();
     const budgetAt = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED"
@@ -1055,8 +738,6 @@ export class HarnessRuntime {
       status,
       turnCount: facts?.turnCount ?? 0,
       consecutiveFailures,
-      // 没有 RUN_META（Run 刚建、一轮都没跑完）时如实回落到空预算，
-      // 但 startedAt 用 spec 的创建时刻 —— 那个是真的。
       budgetUsage,
       budget: budgetSnapshot(readBudgetState(spec, entries), { budgetUsage, consecutiveFailures }, budgetAt),
       messageCount: messages.length,
@@ -1086,19 +767,6 @@ function recoveryResult(u: UnpairedToolUse, branch: ResumeBranch): ModelContent 
       sideEffectState: "UNKNOWN",
     }),
     isError: true,
-  };
-}
-
-function emptyBudget(startedAt: number): ResumableRunFacts["budgetUsage"] {
-  return {
-    turns: 0,
-    modelCalls: 0,
-    toolCalls: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    billedInputTokens: 0,
-    activeWallClockMs: 0,
-    startedAt,
   };
 }
 

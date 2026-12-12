@@ -11,7 +11,8 @@ import {
   asId,
   freezeRunSpec,
   type AgentSpecSnapshot,
-  type ContextMessage,
+  initialRunFacts,
+  taskMessage,
   type RunId,
   type RunListItem,
   type RunSegment,
@@ -21,7 +22,7 @@ import {
   type RunStorePort,
   type Timestamp,
 } from "@workagent/harness-runtime";
-import { inTransaction, type Db } from "./db.js";
+import type { Db } from "./db.js";
 import { SqliteTranscriptStore } from "./transcript-store.js";
 
 export class SqliteRunStore implements RunStorePort {
@@ -39,8 +40,7 @@ export class SqliteRunStore implements RunStorePort {
     spec: RunSpec;
     status: RunStatus;
     now: Timestamp;
-    initialTask?: ContextMessage;
-  }): Promise<RunSegment | void> {
+  }): Promise<RunSegment> {
     const { runId, spec, status, now } = input;
     const agentJson = JSON.stringify(spec.agentSpec);
     const agentHash = sha256(agentJson);
@@ -60,28 +60,25 @@ export class SqliteRunStore implements RunStorePort {
 
       this.db
         .prepare(
-          `INSERT OR REPLACE INTO run_specs (run_spec_id, agent_spec_content_hash, spec_json)
+          `INSERT INTO run_specs (run_spec_id, agent_spec_content_hash, spec_json)
            VALUES (?, ?, ?)`,
         )
         .run(String(spec.id), agentHash, specJson);
 
       this.db
         .prepare(
-          `INSERT OR REPLACE INTO runs
+          `INSERT INTO runs
              (run_id, run_spec_id, task, status, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
         .run(String(runId), String(spec.id), spec.input.task, status, now, now);
     };
-    if (input.initialTask) {
-      // 在同一写事务里创建执行、保存首条用户消息、取得执行权。否则另一个进程
-      // 能在 createRun 返回前把刚创建的 RUNNING 当作崩溃任务接管。
-      return new SqliteTranscriptStore(this.db).beginBudgetSegment({
-        runId, kind: "MESSAGE", message: input.initialTask, createdAt: now,
-        budgetTransition: { from: status, to: status, expectedSequence: 0 },
-      }, insert);
-    }
-    inTransaction(this.db, insert);
+    // 任务、初始用量与执行权必须一起可见。首次事件后即使退出，另一进程也有完整恢复起点。
+    return new SqliteTranscriptStore(this.db).beginBudgetSegment({
+      runId, kind: "MESSAGE", message: taskMessage(spec.input.task), createdAt: now,
+      pairedFacts: initialRunFacts(spec.createdAt),
+      budgetTransition: { from: status, to: status, expectedSequence: 0 },
+    }, insert);
   }
 
   /**

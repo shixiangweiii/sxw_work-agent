@@ -24,7 +24,7 @@ export interface RunSegmentOptions {
   tracePath?: string;
   /** 各段使用同一份显式选择的测量工具。 */
   measurementTools?: readonly string[];
-  /** `"ToolAttemptStarted#2"`：第 2 个该类型事件到达时 SIGKILL。 */
+  /** `"AttemptStarted#2"`：第 2 个该类型事件到达时 SIGKILL。 */
   killAt?: string;
   recoveryDecision?: "CONTINUE" | "ABORT";
   /** 脚本化模型从第几轮开始。恢复段必须传，见 ScriptedModelPort 的说明。 */

@@ -1,4 +1,5 @@
 /** 使用临时项目、真实 HTTP 和 SQLite。模型替身记录发送给 Provider 的最终协议体。 */
+import { webCommand } from "./fixtures/web-command.js";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -6,7 +7,8 @@ import { asId, freezeWorkspace, type AgentSpecId, type RunEvent, type RunId, typ
 import { openDb, SqliteRunStore } from "@workagent/store-sqlite";
 import { startService, type RunningService } from "../../../workagent-service/src/server.js";
 import type { UiRunDetail, UiStateResponse, UiWorkspace } from "../../../web-api.js";
-import { DEFAULT_TOOLS, MEETING_AGENT, workspaceStorage } from "../compose.js";
+import { DEFAULT_TOOLS, MEETING_AGENT } from "../compose.js";
+import { workspaceStorage } from "../paths.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
 import { closeServer, startFakeProvider } from "./fixtures/fake-provider.js";
@@ -56,7 +58,7 @@ async function http<T = unknown>(path: string, body?: unknown, method = body ? "
   const res = await fetch(new URL("/api" + path, service.url), {
     method,
     headers: { Authorization: "Bearer " + service.token, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: body ? JSON.stringify(webCommand(service, "/api" + path, body)) : undefined,
   });
   return { status: res.status, data: await res.json() as T };
 }
@@ -87,7 +89,7 @@ async function seedOlderCases(runId: string) {
     const store = new SqliteRunStore(db);
     const spec = (await store.getRunSpec(asId<RunId>(runId)))!;
     for (const id of ["meeting", "recovery", "foreign", ...Array.from({ length: 51 }, (_, i) => "cli" + i)]) {
-      await store.createRun({
+      const segment = await store.createRun({
         runId: asId<RunId>("run_" + id),
         now: Date.now(),
         status: id === "recovery" ? "RECOVERY_REQUIRED" : "COMPLETED",
@@ -99,6 +101,7 @@ async function seedOlderCases(runId: string) {
           agentSpec: id === "meeting" ? { ...spec.agentSpec, agentSpecId: asId<AgentSpecId>(MEETING_AGENT) } : spec.agentSpec,
         },
       });
+      await segment.release(Date.now());
     }
   } finally {
     db.close();
@@ -141,7 +144,7 @@ async function verifyCompiledHistory(id: string) {
     const events = (await http<{ lines: RunEvent[] }>("/runs/" + rid + "/trace")).data.lines;
     const frames = events.filter((e) => e.type === "ContextFrameCompiled").map((e) => e.payload);
     const sources = held.history?.map((h) => h.runId) ?? [];
-    const entries = await service.host.transcriptEntries(rid);
+    const entries = await service.host.history.transcriptEntries(rid);
     const boundaries = entries.filter((e) => e.kind === "COMPACT_BOUNDARY").length;
     fact("压缩边界 / 执行状态", [boundaries, held.status, cancelled.status, completed.status]);
     fact("各帧不可信项 / 历史来源", [frames.map((f) => f.trust.untrustedItems).join("→"), sources.length]);
@@ -171,7 +174,7 @@ async function verifyCompiledHistory(id: string) {
     };
     const counts = provider.countBodies;
     const calls = provider.messageBodies;
-    const audit = await service.host.modelInvocationAudit(rid, frames.at(-1)!.invocationId);
+    const audit = await service.host.history.modelInvocationAudit(rid, frames.at(-1)!.invocationId);
     fact("计数请求 / 模型请求 / 恢复后审计", [counts.length, calls.length, audit?.state]);
     // 注入 D2：run-loop.ts 恢复时给编译器传空 history，恢复后的真实请求不再含历史块。
     verdict(calls.length === 5 && counts.length >= calls.length && [...counts, ...calls].every(valid) &&
@@ -207,7 +210,7 @@ async function verifyTabConflicts(id: string) {
   const old = { activeWorkspaceId, expectedApprovalMode: before.service.approvalModeId };
   const turns = model.turnsConsumed;
   const changed = await mode("CONFIRM", "AUTO");
-  const stale = await http("/runs", { ...old, task: "旧标签页的请求", approvalMode: "DEFAULT" });
+  const stale = await http("/runs", { ...old, task: "旧标签页的请求" });
   const staleToggle = await mode("CONFIRM", "DEFAULT");
   const invalid = await mode("AUTOO", "DEFAULT");
   const after = await state();
@@ -263,7 +266,7 @@ async function verifyTabConflicts(id: string) {
   verdict(archived.status === 409 && visibility?.archived === true && visibility.status === "CANCELLED" &&
     accepted.status === 200 && replay.status === 409 && second?.runId === rid && second.pendingId !== first?.pendingId &&
     !service.host.isRunElevated(rid) && final.status === "COMPLETED",
-  "E4 归档对话必须先取消归档，恢复后旧卡片不能批准新操作，原有不传期望值的请求仍可使用");
+  "E4 归档对话必须先取消归档，恢复后旧卡片不能批准新操作");
 }
 
 /** 模拟 CLI 显式共用数据库。连 Trace 与审计目录也指向原项目，避免“恰好没有文件”的假绿。 */
@@ -349,7 +352,7 @@ await runVerify(async () => {
   "A2 新执行包含同一对话的用户、插话、回复和产物引用，原文保持独立，未携带无关对话和旧工具参数");
   fact("首轮单次提权 / 追问仍待审批", service.host.isRunElevated(first.runId) + " / " + approval?.runId);
   // 注入 A3：RunHost 将 isElevated(runId) 改为任一 Run 提权即放行。
-  verdict(!!pending && service.host.isRunElevated(first.runId) &&
+  verdict(!!pending && !service.host.isRunElevated(first.runId) &&
     approval?.runId === follow.runId && approval.kind === "APPROVAL" &&
     !service.host.isRunElevated(follow.runId) && detail.status === "COMPLETED",
   "A3 上次执行批准的本次免打扰不延续到追问");

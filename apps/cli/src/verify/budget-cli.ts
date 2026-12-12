@@ -8,7 +8,7 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { readBudgetState, readRunFacts } from "@workagent/harness-runtime";
 import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
-import { REPO_ROOT, workspaceStorage } from "../compose.js";
+import { REPO_ROOT, workspaceStorage } from "../paths.js";
 import { closeServer, startFakeProvider, type FakeProvider } from "./fixtures/fake-provider.js";
 import { banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 

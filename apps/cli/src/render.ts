@@ -306,9 +306,7 @@ export function renderEvent(e: RunEvent): void {
     case "ResumeExternalToolsUnverifiable":
       console.log(
         `${tag("外部工具状态未核验", RED)} ${e.payload.toolNames.join(", ") || "（无）"}` +
-          (e.payload.drifted.length > 0
-            ? `\n  当前装配缺失或已漂移：${e.payload.drifted.join(", ")}`
-            : "\n  工具声明未漂移，但外部会话身份与状态仍无法核对。"),
+          "\n  工具声明未漂移，但外部会话身份与状态仍无法核对。",
       );
       break;
 

@@ -1,25 +1,4 @@
-/**
- * Budget 判定（V05 §16）。
- *
- * 【定】墙钟拆分：maxActiveWallClockMs 只累计 RUNNING 且有在途步骤的时间；
- * WAITING_* 不累计 —— 等审批等一小时不该把预算耗光。
- *
- * ── R-1：阶段 1 的判定只覆盖三条轴 ──────────────────────────────────────
- *
- * 主循环原先内联判 `maxTurns` / `elapsed` / `maxConsecutiveFailures` 三项，
- * 而 `RunBudgets` 声明了 10 个字段。`maxModelCalls`（默认 40）、`maxToolCalls`
- * （100）、两条 token 轴、`maxTotalWallClockMs`、`softLimitRatio` 与
- * `handoffReserveTokens` **全部有声明、无读取点**。
- *
- * 不变量 11 是「预算不得由模型决定忽略」。在此之前模型确实绕不过 turns，
- * 但可以在一轮里发起任意多次工具调用、烧任意多 token。阶段 1 的两个工具
- * 跑不出那个量级，所以没被发现 —— 这是「用例太小掩盖了缺口」，
- * 不是「没问题」。
- *
- * 判定收进纯函数，主循环只消费结果：这样每条轴都能被单独注入验证
- * （`verify:budget` 就是逐轴撞墙），而不是散在循环里靠读代码确认。
- */
-
+/** 同批读取全部预算轴。任何硬限优先于所有软限，等待时间只计入总墙钟。 */
 import type { ContextBudgetPolicy } from "../types/context.js";
 import type { BudgetUsage, RunBudgets } from "../types/run.js";
 import type { RunBudgetPolicy } from "./policy.js";
@@ -43,19 +22,7 @@ export const DEFAULT_CONTEXT_POLICY: ContextBudgetPolicy = {
   liveImagePruneStep: 3,
 };
 
-/**
- * ── R-1 只修了一半，补齐的那一半也值得记 ──────────────────────────────────
- *
- * R-1 当初的症状是部分预算轴有声明、无读取点。读取点后来统一接入
- * `checkBudgets`；两条 token 轴也已有生产默认值。`maxTotalWallClockMs`
- * 仍刻意不设默认值，因为它跨关机累计，隔夜 resume 不应立刻撞墙。
- *
- * 代价是实测的：2026-08-28 办公任务实跑的题 1 单次 run 烧掉 420,784 billed input token
- * 与 46,563 output token，八条轴一条都没拦。
- *
- * 【定】`handoffReserveTokens` 已删。它是同一批里**唯一没被补上读取点**的那条，
- * 而上面这段话读起来像是全都补齐了 —— 一个自称已修复的缺口比一个登记着的缺口更贵。
- */
+/** 独立 Eval 和验收基线。日常入口在应用层选择偏好和本次覆盖。 */
 export const DEFAULT_BUDGETS: RunBudgets = {
   maxTurns: 20,
   maxActiveWallClockMs: 10 * 60_000,
@@ -106,7 +73,6 @@ export type BudgetAxis =
   | "consecutiveFailures";
 
 export type BudgetVerdict =
-  | { kind: "OK" }
   | { kind: "SOFT"; axis: BudgetAxis; used: number; limit: number; ratio: number }
   | { kind: "HARD"; axis: BudgetAxis; used: number; limit: number };
 
@@ -119,22 +85,8 @@ export interface CheckBudgetsInput {
   now: number;
 }
 
-/**
- * 纯函数判定。主循环只消费结果，不自己比数。
- *
- * 【定】HARD 优先于 SOFT：同一轮里既超软限又超硬限时，报硬限。
- * 反过来会让「先提醒再停」变成「只提醒不停」。
- *
- * 【定】`activeWallClockMs` 读的是 **usage 里的累计值**，不是 `now - startedAt`。
- * 这是 R-2 的落点 —— 后者会把等审批的时间、以及跨进程 resume 之间关机的
- * 那一整夜都算进来。`startedAt` 只服务 `maxTotalWallClockMs` 这条独立的轴。
- */
-export function checkBudgets(input: CheckBudgetsInput): BudgetVerdict {
-  return budgetVerdicts(input)[0] ?? { kind: "OK" };
-}
-
 /** 同一批可能跨过多条轴。返回全部硬限，否则返回全部软限，不让先提醒过的轴遮住后面的轴。 */
-export function budgetVerdicts(input: CheckBudgetsInput): Exclude<BudgetVerdict, { kind: "OK" }>[] {
+export function budgetVerdicts(input: CheckBudgetsInput): BudgetVerdict[] {
   const ratio = input.budgets.softLimitRatio;
   const axes = readBudgetAxes(input);
   const hard: Extract<BudgetVerdict, { kind: "HARD" }>[] = [];
@@ -153,26 +105,7 @@ export function budgetVerdicts(input: CheckBudgetsInput): Exclude<BudgetVerdict,
 /** 一条轴的读数。`limit` 缺席 = 这条轴未设限（`maxTotalWallClockMs` 默认就是）。 */
 export interface BudgetAxisReading {
   axis: BudgetAxis;
-  /**
-   * 这条轴的限额写在 `RunBudgets` 的哪个字段上。
-   *
-   * ══════════════════════════════════════════════════════════════════════
-   * 【定】它必须住在**这张表里**，不许在别处另建一份 axis → field 的映射。
-   *
-   * 起因是「预算轴做成真参数」那一批：CLI 的 `--max-turns`、
-   * `POST /api/runs` 的请求体、界面的输入框，三处都要按 axis id 索引，
-   * 然后写回 `RunBudgets` 的字段。最自然的写法是在 compose 里补一张
-   * `Record<BudgetAxis, keyof RunBudgets>` —— 而那就是**第二份**。
-   *
-   * 第二份的后果本仓记过不止一次（`artifactKindOf` / 边界表 / Composition
-   * Root）：两处对同一件事给出不同答案，而**两边都是绿的**。
-   * 这里尤其毒：轴名与字段名只差一个 `max` 前缀，抄错一条要等到
-   * 「我明明调大了这条轴，它还是在原来的数字上撞墙」才会被发现。
-   *
-   * 上面 line 202 那条【定】已经拍板「轴名、读数、限额名三者同名」——
-   * 这一列只是把那句话变成机器读得懂的形态。
-   * ══════════════════════════════════════════════════════════════════════
-   */
+  /** 唯一的 axis → RunBudgets 字段映射，覆盖参数和界面沿用。 */
   field: keyof RunBudgets;
   used: number;
   limit?: number;
@@ -180,32 +113,7 @@ export interface BudgetAxisReading {
   unit: "count" | "ms" | "token";
 }
 
-/**
- * 八条轴的当前读数。**`checkBudgets` 自己就跑在它上面**（唯一的表）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * ── 它为什么在阶段 4 才出现 ────────────────────────────────────────────
- *
- * 在此之前这张表只以「撞墙时报一条」的形态对外：`BudgetSoftLimitReached` /
- * `BudgetHardLimitReached` 各带一条轴。也就是说**没撞墙的轴在外面完全不可见** ——
- * 而白盒界面要显示的恰恰是「八条轴现在各自离墙有多远」。
- *
- * 阶段 4 的研究问题是「Runtime 一行不改能不能投影出白盒界面」。这里是**唯一
- * 答不上来的一处**，如实记在这儿：不是事件流缺一个字段，是这张
- * `axis → [used, limit]` 的对应表本身是 Runtime 知识，且从来没有对外形态。
- *
- * ── 为什么不让 Layer 2 自己拼这张表 ────────────────────────────────────
- *
- * 【定】因为它拼不对，而且**错了不会有任何征兆**。
- *
- * 「哪条轴读哪个字段、配哪个限额」是 Runtime 知识：`billedInputTokens`
- * 含缓存读写两项，只读 `inputTokens` 在命中时低估达 85%
- * （办公任务实跑 14/14 个 run 因此打出 1482% 假漂移）。
- *
- * 【定】所以提出来的是**读数**，不是判定：`checkBudgets` 仍然是唯一的判官，
- * Layer 2 拿到的是它用的同一张表。§5.2「合法状态迁移不由 UI 拥有」不因此松动。
- * ══════════════════════════════════════════════════════════════════════
- */
+/** total 含等待和离线时间，active 由执行段累计。计费输入包含缓存读写。 */
 export function readBudgetAxes(input: CheckBudgetsInput): BudgetAxisReading[] {
   const { usage, budgets, consecutiveFailures, now, policy } = input;
   const axes: BudgetAxisReading[] = [

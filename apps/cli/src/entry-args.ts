@@ -1,4 +1,4 @@
-import { BUDGET_VALUE_FLAGS, budgetFlagHelp } from "./compose.js";
+import { BUDGET_VALUE_FLAGS, budgetFlagHelp } from "./execution-policy.js";
 
 /** start 和 resume 都能使用的运行配置。预算只在新 Run 生效。 */
 export const RUN_VALUE_FLAGS = [

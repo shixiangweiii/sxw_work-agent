@@ -55,3 +55,29 @@ export function materialize(root: string): void {
   }
   for (const d of EMPTY_DIRS) mkdirSync(join(root, d), { recursive: true });
 }
+
+// 脚本模型的正确样例。评分器仍独立从运行前文件取得真值。
+export const scriptedManifest = [
+  "# 2026Q2 归档交接清单",
+  "",
+  "## 会议纪要（2 个文件，合计 103 bytes）",
+  "- 0408周会.md：52 bytes",
+  "- 0520评审会.md：51 bytes",
+  "",
+  "## 合同（3 个文件，合计 120 bytes）",
+  "- A公司框架协议_已盖章.pdf.txt：35 bytes",
+  "- B公司采购合同_待签.txt：32 bytes",
+  "- C公司补充协议_草稿.txt：53 bytes",
+  "",
+  "## 设计稿（1 个文件，合计 20000 bytes）",
+  "- 首页改版_v3.sketch.txt：20000 bytes",
+  "",
+  "## 临时",
+  "- 该目录为空，0 个文件。",
+  "",
+  "## 合计",
+  "共 6 个文件，20223 bytes。体积最大的文件是 设计稿/首页改版_v3.sketch.txt（20000 bytes）。",
+  "",
+  "## 给接手人的提示",
+  "合同目录里 B公司采购合同_待签.txt 尚未签署，C公司补充协议_草稿.txt 条款三待确认，请优先跟进。",
+].join("\n");

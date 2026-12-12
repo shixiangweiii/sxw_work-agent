@@ -53,7 +53,7 @@ export function describeCloudShellForApproval(action: PreparedAction): CloudShel
         : `只放行：${input.network.allow.join("、")}`;
 
   const boundaries = [
-    "一次性的云端 Linux 沙箱，命令跑完立刻销毁；它看不到你的 workspace。",
+    "一次性的云端 Linux 沙箱，命令结束后请求归还销毁；它看不到你的 workspace。",
     `出网：${network}。`,
     input.outputs.length > 0
       ? `取回后会写进 workspace：${input.outputs.join("、")}（同名文件会被覆盖）。`

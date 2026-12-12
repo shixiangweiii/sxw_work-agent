@@ -54,7 +54,10 @@ import { approveExcept } from "@workagent/testkit";
 import { HelperDriver, parseComputerFlags, type ComputerApprovalView } from "@workagent/tools-computer";
 import { PendingHub } from "../../../workagent-service/src/human-channels.js";
 import type { UiPending } from "../../../web-api.js";
-import { COMPUTER_USE_PROMPT, REPO_ROOT, autoGrantVerdict, compose, type Composed } from "../compose.js";
+import { COMPUTER_USE_PROMPT } from "../system-prompts.js";
+import { REPO_ROOT } from "../paths.js";
+import { autoGrantVerdict } from "../execution-policy.js";
+import { compose, type Composed } from "../compose.js";
 import { BOUNDARIES, grepBoundary } from "./boundaries.js";
 import {
   ScriptedModelPort,
@@ -510,7 +513,9 @@ async function main(): Promise<void> {
       estimatedTokens: qwenImgTokens(),
     };
     const frameWithImage = {
+      toolSnapshots: [], reservedOutputTokens: 1000,
       items: [
+        { kind: "SYSTEM_INSTRUCTION", content: { type: "text", text: "夹具" } },
         { kind: "USER_MESSAGE", content: { type: "text", text: "看图" } },
         {
           kind: "MODEL_TOOL_CALL",
@@ -540,7 +545,7 @@ async function main(): Promise<void> {
       liveImages: { [img.ref]: img },
     } as unknown as ContextFrame;
     const protoFor = (profile: EndpointCapabilityProfile): unknown =>
-      createAnthropicProtocol({ profile, tools: [], systemPrompt: "夹具", maxOutputTokens: 1000 })
+      createAnthropicProtocol({ profile })
         .buildRequest(frameWithImage).body;
     const gateOff = imagesInToolResults(protoFor(withoutVision(QWEN))).length;
     const gateOn = imagesInToolResults(protoFor(QWEN)).length;
@@ -1100,8 +1105,7 @@ async function main(): Promise<void> {
     verdict(
       unverifiable?.type === "ResumeExternalToolsUnverifiable" &&
         unverifiable.payload.toolNames.includes("screenshot") &&
-        unverifiable.payload.toolNames.includes("computer") &&
-        unverifiable.payload.drifted.length === 0,
+        unverifiable.payload.toolNames.includes("computer"),
       "用过 GUI 工具的 Run，resume 时说出「这些工具的外部状态我核对不了」；同一份配置下判定为没有漂移",
     );
     verdict(
@@ -1118,15 +1122,16 @@ async function main(): Promise<void> {
     const r2 = await startAndCancel("TextEdit");
     r2.c.composed.db.close();
     const c3 = rig({ ws: ws.root, driver: new FakeGuiDriver(), script: [END], dbPath, apps: "Calculator" });
-    const ev3: RunEvent[] = [];
-    await drain(c3.composed.runtime.resume(r2.runId as RunId), (e) => ev3.push(e));
+    const before = (await c3.composed.ports.transcript.readAll(r2.runId as RunId)).length;
+    const error = await drain(c3.composed.runtime.resume(r2.runId as RunId), () => {})
+      .then(() => "", (e: Error) => e.message);
+    const after = (await c3.composed.ports.transcript.readAll(r2.runId as RunId)).length;
     c3.composed.db.close();
-    const u3 = ev3.find((e) => e.type === "ResumeExternalToolsUnverifiable");
-    const drifted = u3?.type === "ResumeExternalToolsUnverifiable" ? u3.payload.drifted : [];
-    fact("白名单 TextEdit → Calculator 之后的漂移", JSON.stringify(drifted));
+    fact("白名单 TextEdit → Calculator 之后的漂移", error);
+    // 注入：移除 compose 中对同名工具契约改变的检查。
     verdict(
-      drifted.includes("screenshot") && drifted.includes("computer"),
-      "白名单变了，resume 点名两个工具的身份已变 —— 旧 Run 接着点下去的不再是当初授权的那个应用",
+      error.includes("screenshot") && error.includes("computer") && before === after,
+      "白名单变化时，恢复在新增记录前拒绝，并点名两个身份改变的工具",
     );
   }
 

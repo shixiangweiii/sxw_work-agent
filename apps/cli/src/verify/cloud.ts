@@ -21,7 +21,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PreparedAction, RunId, ToolExecutionContext } from "@workagent/harness-runtime";
 import { asId, evaluatePolicy, TRUSTED_PERSONAL, validateAndNormalize } from "@workagent/harness-runtime";
@@ -39,7 +39,7 @@ import {
   renderCloudShellApproval,
   verifyEgress,
 } from "@workagent/tools-cloud-sandbox";
-import { autoGrantVerdict } from "../compose.js";
+import { autoGrantVerdict } from "../execution-policy.js";
 import { banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 import { makeFakePool, type FakePool, type FakePoolOptions } from "./fixtures/fake-sandbox-pool.js";
 
@@ -72,7 +72,6 @@ function actionFor(raw: Record<string, unknown>): PreparedAction {
     toolVersion: cloudShellDefinition.version,
     normalizedInput: v.normalized ?? {},
     resolvedEffect: new CloudShellEffectResolver().resolve(v.normalized ?? {}, "/tmp"),
-    stage: "PREPARED",
   } as unknown as PreparedAction;
 }
 
@@ -141,6 +140,33 @@ async function serviceBanner(args: string[]): Promise<string> {
   return out;
 }
 
+// FC 的 scripts/lease_contract_sample.py 在本地通过 ASGI 取样，不依赖真实服务器。
+async function replayLeaseContract(root: string) {
+  const samples = JSON.parse(readFileSync(new URL("./fixtures/lease-contract.json", import.meta.url), "utf8")) as Record<string, { status: number; body: unknown }>;
+  const replay = (command: string, release: string) => {
+    const pool = makeFakePool();
+    pool.fetchImpl = async (url, init) => {
+      const key = init?.method === "DELETE" ? release : String(url).endsWith("/commands") ? command :
+        command === "queueFull" ? "queueFull" : "acquire";
+      const sample = samples[key]!;
+      return Response.json(sample.body, { status: sample.status });
+    };
+    return handlerFor(pool).execute(actionFor({ command: "fixture" }), ctxFor(root));
+  };
+  const ok = await replay("command", "releaseDone");
+  const timeout = await replay("timeout", "releasePending");
+  const inactive = await replay("inactive", "releaseDone");
+  const queued = await replay("queueFull", "releaseDone");
+  const result = JSON.parse(ok.output || "{}");
+  const partial = JSON.parse(timeout.output || "{}");
+  fact("FC 响应回放", [result.cleanup, partial.cleanup, inactive.sideEffectState, queued.error?.code]);
+  // 反例：将样本 releasePending 的 destroyed 改为 true，归还和实际销毁会混在一起。
+  verdict(ok.ok && result.stdout === "ran: fixture\n" && result.cleanup === "DESTROYED" &&
+    !timeout.ok && timeout.sideEffectState === "UNKNOWN" && partial.stdout === "partial\n" &&
+    partial.cleanup === "RELEASED" && !inactive.ok && !JSON.stringify(inactive).includes("lease-fixture") &&
+    queued.error?.code === "TOOL_CLOUD_NO_SANDBOX", "真实 FC 路由样本涵盖成功、排队、超时、失效和两种清理结果");
+}
+
 async function main(): Promise<void> {
   banner(
     "verify:cloud —— 云沙箱执行（ADR-0016）",
@@ -148,11 +174,12 @@ async function main(): Promise<void> {
   );
   ws = tempWorkspace();
   const root = ws.root;
+  await replayLeaseContract(root);
   writeFileSync(join(root, "data.csv"), "a,b\n1,2\n");
   writeFileSync(join(root, ".env"), "SECRET=hunter2\n");
 
   // ════════════════════════════════ A. 入参与作用域
-  section("A. 入参解析与 Effect —— 断网是默认，认不出的档位按断网处理");
+  section("A. 入参解析与 Effect —— 默认断网，域名列表由池端进一步校验");
   for (const [raw] of [
     [undefined, "none"],
     ["", "none"],
@@ -271,6 +298,14 @@ async function main(): Promise<void> {
       "现在是具名拒绝 ＋ NO_EFFECT ＋ 一台沙箱都不借",
   );
 
+  // 去掉读取前的文件大小边界，这个稀疏文件就会被读入并上传。
+  const oversizedInput = join(root, "oversize");
+  writeFileSync(oversizedInput, "");
+  truncateSync(oversizedInput, 48 * 1024 * 1024 + 1);
+  const rejected = await run({ command: "x", inputs: "oversize" }, root);
+  verdict(rejected.outcome.error?.code === "TOOL_CLOUD_UPLOAD_TOO_LARGE" && !rejected.pool.calls.length,
+    "超大输入在借用前被拒绝");
+
   const c3 = await run({ command: "x", outputs: "../escape.txt" }, root);
   verdict(
     !c3.outcome.ok && c3.outcome.error?.code === "TOOL_PATH_ESCAPE" && c3.pool.calls.length === 0,
@@ -283,20 +318,115 @@ async function main(): Promise<void> {
   fact("429 队列满", `state=${d1.outcome.sideEffectState} code=${d1.outcome.error?.code}`);
   const d1b = await run({ command: "x" }, root, { acquireStatus: 504 });
   fact("504 等待超时", `state=${d1b.outcome.sideEffectState}`);
-  // ⚠️ 上面两条走的是**借用**路径，而那里兜底本来就是 NOT_STARTED ——
-  //    分支与兜底互相遮蔽，单测它们摘掉整个分类逻辑也不会红（注入实测确认过）。
-  //    承重的是下面这条：429 落在**命令**路径上，那里兜底是 UNKNOWN，
-  //    只有 NOT_ACQUIRED 这一支能把它拉回 NOT_STARTED。
-  const d1cmd = await run({ command: "x" }, root, { commandStatus: 429 });
-  fact("命令路径上的 429", `state=${d1cmd.outcome.sideEffectState}`);
-  verdict(
-    d1.outcome.sideEffectState === "NOT_STARTED" &&
-      d1b.outcome.sideEffectState === "NOT_STARTED" &&
-      d1.outcome.error?.retryability === "SAME_INPUT_BACKOFF" &&
-      d1cmd.outcome.sideEffectState === "NOT_STARTED",
-    "池子**真的回了一个 HTTP 响应**说「没有沙箱给你」(429/503/504) = 命令确定没跑 = NOT_STARTED，可退避重试。" +
-      "判别力由命令路径上那一条承担（见上面的注释）",
-  );
+  verdict([d1, d1b].every(({ outcome }) =>
+    outcome.sideEffectState === "NOT_STARTED" && outcome.error?.code === "TOOL_CLOUD_NO_SANDBOX" &&
+    outcome.error.retryability === "SAME_INPUT_BACKOFF"), "借用排队失败时可以退避");
+
+  // 把 429、503、504 恢复成全路径 NOT_ACQUIRED，或把错误体拼回 safeMessage，本项必红。
+  const ambiguous = await Promise.all([429, 503, 504, 409].map((commandStatus) =>
+    run({ command: "x" }, root, { commandStatus })));
+  fact("命令已发后的 HTTP 错误", ambiguous.map(({ outcome }) => outcome.sideEffectState).join(" / "));
+  verdict(ambiguous.every(({ outcome }) => outcome.sideEffectState === "UNKNOWN" &&
+    outcome.error?.retryability === "NEVER" && !JSON.stringify(outcome).includes("lease-1")),
+  "命令阶段缺少执行证据时不自动重跑，错误正文不暴露租约");
+
+  // 注入：只核对尚未过期、不核对可用时长时，短租约也会发出命令。
+  const shortPool = makeFakePool();
+  const normal = shortPool.fetchImpl;
+  shortPool.fetchImpl = async (url, init) => {
+    const r = await normal(url, init);
+    if (!String(url).endsWith("/leases")) return r;
+    return Response.json({ ...(await r.json() as Record<string, unknown>), expires_at: Date.now() / 1000 + 2 });
+  };
+  const short = await handlerFor(shortPool).execute(actionFor({ command: "x", timeout_ms: 60_000 }), ctxFor(root));
+  verdict(!short.ok && !shortPool.calls.some((c) => c.path.endsWith("/commands")) &&
+    !shortPool.openLeases.size, "剩余租期短于请求的命令超时时，不投递并归还");
+  // 小数毫秒直接传给 AbortSignal.timeout 会在投递前抛 RangeError。
+  const fraction = await run({ command: "x", timeout_ms: 1000.5 }, root);
+  verdict(fraction.outcome.ok && fraction.pool.calls.some((c) =>
+    c.path.endsWith("/commands") && (c.body as { timeout_s: number }).timeout_s === 1),
+  "小数毫秒统一截为整数，审批面与执行共用解析结果");
+  // 只检查 0.0.0.0/0 不存在，会使空的 open 回显也被当成已验证。
+  const noPolicy = await run({ command: "x", network: "open" }, root, { echoOverride: {} });
+  const normalPolicy = await run({ command: "x", network: "open" }, root);
+  verdict(normalPolicy.outcome.ok && noPolicy.outcome.error?.code === "TOOL_CLOUD_EGRESS_UNVERIFIED",
+    "开放公网仍要核对平台拒绝规则，缺少回显不投递命令");
+  // 只看 acquire 的 200 会把已过期租约交给 command。
+  const expired = await run({ command: "x" }, root, { expired: true });
+  verdict(!expired.outcome.ok && !expired.pool.calls.some((c) => c.path.endsWith("/commands")) &&
+    expired.pool.openLeases.size === 0, "过期租约不执行，仍请求归还");
+
+  // 去掉归还结果判定或让 finally 吞掉异常，会把三种状态混成同一条提示。
+  const cleanups = await Promise.all(([undefined, "pending", "lost"] as const).map(async (cleanup) => {
+    const { outcome } = await run({ command: "x" }, root, { cleanup });
+    return outcome.ok && JSON.parse(outcome.output).cleanup;
+  }));
+  fact("销毁已确认 / 待重试 / 归还响应丢失", cleanups);
+  verdict(cleanups.join() === "DESTROYED,RELEASED,UNCONFIRMED", "命令成功与资源回收结果分别报告");
+
+  const invalidReceipts = [];
+  for (const phase of ["deadline", "state", "destroyed"]) {
+    const pool = makeFakePool();
+    const send = pool.fetchImpl;
+    pool.fetchImpl = async (url, init) => {
+      const result = await send(url, init);
+      if (phase === "deadline" && String(url).endsWith("/leases")) {
+        return Response.json({ ...await result.json() as object, hard_deadline: Date.now() / 1000 - 1 });
+      }
+      if (init?.method !== "DELETE" || phase === "deadline") return result;
+      const body = await result.json() as Record<string, unknown>;
+      if (phase === "state") body.state = ["RELEASED"];
+      else delete body.destroyed;
+      return Response.json(body);
+    };
+    const result = await handlerFor(pool).execute(actionFor({ command: "x" }), ctxFor(root));
+    invalidReceipts.push([pool.calls.filter((c) => c.path.endsWith("/commands")).length,
+      JSON.parse(result.output).cleanup, pool.openLeases.size]);
+  }
+  fact("硬截止已到 / 状态类型错误 / 缺销毁标识", JSON.stringify(invalidReceipts));
+  // 仅采信 expires_at 会在硬截止之后继续执行。
+  verdict(invalidReceipts[0]?.join() === "0,DESTROYED,0", "借用期限与硬截止同时约束命令投递");
+  // 恢复 String(state) 的宽松比较时，数组也能给出已销毁的结论。
+  verdict(invalidReceipts.slice(1).every((row) => row.join() === "1,UNCONFIRMED,0"),
+    "归还回执需匹配终态字符串和布尔销毁标识");
+
+  writeFileSync(join(root, "source.txt"), "fixture");
+  symlinkSync("source.txt", join(root, "linked.txt"));
+  linkSync(join(root, "source.txt"), join(root, "second-link.txt"));
+  const aliases = await Promise.all(["linked.txt", "second-link.txt"].map((inputs) => run({ inputs, command: "x" }, root)));
+  // 去掉打开后单链接检查时会继续借用和上传。
+  verdict(aliases.every(({ pool, outcome }) => !pool.calls.length && !outcome.ok &&
+    outcome.sideEffectState === "NO_EFFECT"), "只上传单链接普通文件，拒绝时不占用沙箱");
+  // 去掉命令前或写回前的取消检查，下面至少一个时序将继续产生副作用。
+  for (const boundary of ["lease", "upload", "command", "download"]) {
+    const pool = makeFakePool();
+    const controller = new AbortController();
+    const target = "cancel-" + boundary + ".txt";
+    pool.files.set("/home/user/workspace/" + target, Buffer.from("fixture"));
+    const send = pool.fetchImpl;
+    let signalPassed = false;
+    let released = false;
+    pool.fetchImpl = async (url, init) => {
+      const response = await send(url, init);
+      const phase = init?.method === "DELETE" ? "release" : init?.method === "GET" ? "download" :
+        init?.method === "PUT" ? "upload" : String(url).endsWith("/commands") ? "command" : "lease";
+      if (phase === boundary) {
+        controller.abort();
+        signalPassed = init?.signal?.aborted === true;
+      }
+      if (phase === "release") released = init?.signal?.aborted === false;
+      return response;
+    };
+    const result = await handlerFor(pool).execute(
+      actionFor({ command: "x", inputs: "data.csv", outputs: target }),
+      { ...ctxFor(root), signal: controller.signal },
+    );
+    const count = ["lease", "upload", "command", "download"].indexOf(boundary) + 2;
+    fact("取消发生于 " + boundary, pool.calls.map((c) => c.method).join(",") + " " + result.sideEffectState);
+    verdict(signalPassed && released && !result.ok && !existsSync(join(root, target)) &&
+      pool.calls.length === count && pool.openLeases.size === 0,
+    "取消后没有新增投递或写回，归还使用独立超时 · " + boundary);
+  }
 
   const d1c = await run({ command: "x" }, root, { commandUnreachable: true });
   fact("命令路径上连不上", `state=${d1c.outcome.sideEffectState}`);
@@ -368,10 +498,19 @@ async function main(): Promise<void> {
     "崩溃后比对：outputs 变了 → 那次执行确实把文件带回来了（§18.2 分支二的全部意义）",
   );
 
+  // 改回 changed.length > 0 就认整批成功时，此处会翻红。
+  const multi = actionFor({ command: "x", outputs: "first.txt\nsecond.txt" });
+  const pre = await ver.observePre(multi, ctxFor(root));
+  writeFileSync(join(root, "first.txt"), "first");
+  const incomplete = await ver.observePost(multi, ctxFor(root), pre?.fingerprint);
+  writeFileSync(join(root, "second.txt"), "second");
+  const complete = await ver.observePost(multi, ctxFor(root), pre?.fingerprint);
+  verdict(!!pre && incomplete === undefined && complete?.applied === true, "仅部分输出落地时必须暂停核实");
+
   const vres = await ver.verify(actionFor({ command: "x" }), { ok: true, output: "", sideEffectState: "APPLIED" }, ctxFor(root));
   verdict(
     vres.status === "SKIPPED",
-    "verify 一律 SKIPPED，不冒充核实过 —— 沙箱已销毁，再跑一条命令去「确认」上一条是模型的观察，不是独立证据",
+    "没有声明交付物时跳过核验，不能重放命令来证明它已执行",
   );
 
   // ════════════════════════════════ F. 产物
@@ -409,6 +548,18 @@ async function main(): Promise<void> {
     "写错的 role 按 DELIVERABLE 处理（run_shell 1.1.1 的同款）；取不回来的 outputs **不登记**，并如实说出来",
   );
 
+  // 把 verifier 恢复成恒 SKIPPED 时，丢失的交付文件不再形成必需缺口。
+  const lost = await ver.verify(actionFor({ command: "m", outputs: "nope.json", artifact_path: "nope.json" }),
+    f3, ctxFor(root));
+  verdict(!f3.ok && lost.required && lost.status === "FAILED", "声明的交付物未取回不能仅用提示代替失败事实");
+  const large = makeFakePool();
+  const request = large.fetchImpl;
+  large.fetchImpl = (url, init) => init?.method !== "GET" ? request(url, init)
+    : Promise.resolve(new Response("small", { headers: { "content-length": "999999999" } }));
+  // 只在 arrayBuffer 后检查实际字节数，则会错误登记超限响应。
+  const oversized = await handlerFor(large).execute(
+    actionFor({ command: "x", outputs: "big.txt", artifact_path: "big.txt" }), ctxFor(root));
+  verdict(!oversized.ok && !existsSync(join(root, "big.txt")), "超过接收上限的响应不写回文件");
   // ════════════════════════════════ G. 审批面
   section("G. 审批面：人要看见哪些文件离开本机、跑什么、有没有网");
   const view = describeCloudShellForApproval(
@@ -449,7 +600,7 @@ async function main(): Promise<void> {
   fact("policy", pv.decision);
   verdict(
     pv.decision === "REQUIRE_APPROVAL",
-    "v1 **照常逐次问**（ADR-0016 决定 5）。auto-grant 是研究问题，要单独的 ADR —— 不在这一批里悄悄放开",
+    "Policy 要求进入审批流程。是否有限自动放行由下一节的宿主判定决定。",
   );
 
   // ════════════════════════════════ I. 自动放行（ADR-0017）

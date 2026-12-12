@@ -47,6 +47,17 @@ async function verify() {
     metadata(projected[2]).cycleLength === 2 && metadata(projected[3]).category === "TIMEOUT" &&
     !JSON.stringify(projected).includes(canary),
     "无结算的中断段标为未完成，压缩和短循环带数值，错误仅带分类，三者都不传原文");
+  const segmentResult = (types: string[]) => metadata(langfuseBatch(types.map((type, i) => ({
+    ...events[0], type, sequence: i + 1, payload: { outcome: { kind: "SUCCESS" } },
+  })) as RunEvent[], "fixture").batch[0]).result;
+  const endings = [
+    segmentResult(["RunStarted", "BudgetHardLimitReached", "BudgetCheckpointSaved", "BudgetExtensionRequested"]),
+    segmentResult(["ResumeStarted", "BudgetExtensionGranted", "LoopTerminated"]),
+    segmentResult(["RunStarted", "BudgetHardLimitReached"]),
+  ];
+  fact("暂停 / 追加后结束 / 异常中断", endings);
+  // 去掉 BudgetCheckpointSaved 对结果的赋值，正常暂停就会混入缺尾中断。
+  verdict(endings.join() === "BUDGET_REQUIRED,SUCCESS,INCOMPLETE", "检查点暂停与正常终态、缺尾中断有不同归因");
   const file = join(ws.root, "project.env");
   const config = (host: string) => writeFileSync(file,
     "LANGFUSE_PUBLIC_KEY=pk\nLANGFUSE_SECRET_KEY=sk\nLANGFUSE_BASE_URL=http://" + host);
@@ -178,9 +189,11 @@ async function verifyEntrypoints(canary: string) {
         if (!response.ok) throw Error("回环服务返回 HTTP " + response.status);
         return await response.json() as { runId: string; pending: { pendingId: string }[]; status: string };
       };
-      id = (await api("runs", { task: canary })).runId;
+      const state = await api("state") as unknown as import("../../../web-api.js").UiStateResponse;
+      const scope = { activeWorkspaceId: state.activeWorkspaceId, expectedApprovalMode: state.service.approvalModeId };
+      id = (await api("runs", { ...scope, expectedBudgetVersion: state.service.budgetVersion, task: canary })).runId;
       const card = await until(async () => (await api("state")).pending[0]);
-      await api("pending/" + card.pendingId, { kind: "APPROVAL", approved: true });
+      await api("pending/" + card.pendingId, { ...scope, runId: id, kind: "APPROVAL", approved: true });
       await until(async () => (await api("runs/" + id)).status === "RECOVERY_REQUIRED" || undefined);
     } finally {
       web.kill("SIGTERM");
