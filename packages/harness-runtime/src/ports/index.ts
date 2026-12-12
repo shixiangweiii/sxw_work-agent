@@ -23,7 +23,7 @@ import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { RuntimeErrorRecord } from "../types/error.js";
 import type { RunEvent } from "../types/event.js";
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
-import type { ExecutionPrivilege, ModelUsage, RunSpec, RunStatus } from "../types/run.js";
+import type { ExecutionPrivilege, ModelUsage, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
 import type {
   EffectResolutionDescriptor,
   ExecutionAttempt,
@@ -153,6 +153,9 @@ export interface FrameValidation {
   violations: string[];
 }
 
+/** 配套事实只用于写入。工具结果和本次结算的 RUN_META 必须在同一个事务内提交。 */
+export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & { pairedFacts?: ResumableRunFacts };
+
 /**
  * TranscriptStorePort —— 消息追加与重建。
  *
@@ -160,7 +163,8 @@ export interface FrameValidation {
  * append 是 async 且必须 await 完成才允许更新内存 —— 接口形态本身强制这条。
  */
 export interface TranscriptStorePort {
-  append(entry: Omit<TranscriptEntry, "sequence">): Promise<number>;
+  /** 返回最后一条已提交记录的序号，含可选的配套事实。 */
+  append(entry: TranscriptAppend): Promise<number>;
   /** 从最后一个 COMPACT_BOUNDARY 的原子 summary + kept snapshot 接续重建。 */
   rebuildMessages(runId: RunId): Promise<ContextMessage[]>;
   readAll(runId: RunId): Promise<TranscriptEntry[]>;

@@ -21,7 +21,7 @@ import type { Continue, LoopState, Terminal } from "../types/loop.js";
 import { nextState } from "../types/loop.js";
 import { executionPrivilegeOf } from "../types/run.js";
 import type { RunSpec } from "../types/run.js";
-import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
+import type { ContextMessage } from "../types/transcript.js";
 import type { ModelContent } from "../types/context.js";
 import type { RunId } from "../types/ids.js";
 import type { RuntimePorts } from "../ports/index.js";
@@ -79,7 +79,7 @@ export async function* runLoop(
    * 于是第二段的事件 1..n 与第一段的事件 1..m 在 Trace 里无法定序。
    * 取号点收敛到 store 之后，两段自然接得上（见 ports 里 nextSequence 的说明）。
    *
-   * 【定】lastSequence 要跟着更新 —— persistFacts() 靠它落高水位。
+   * 【定】lastSequence 要跟着更新 —— snapshotFacts() 靠它落高水位。
    */
   let lastSequence = deps.resumeFrom?.lastSequence ?? 0;
   const emit = async <T extends RunEvent["type"]>(
@@ -100,22 +100,16 @@ export async function* runLoop(
     messages: ContextMessage[],
     message: ContextMessage,
     checkpoint?: ProgressCheckpoint,
+    pairedFacts?: ResumableRunFacts,
   ): Promise<ContextMessage[]> => {
-    const entry: Omit<TranscriptEntry, "sequence"> = {
+    lastSequence = await ports.transcript.append({
       runId,
       kind: "MESSAGE",
       message,
       ...(checkpoint ? { meta: { progress: checkpoint } } : {}),
+      pairedFacts,
       createdAt: now(),
-    };
-    // append 内部也从同一个分配器取号（D-2），把它记回来，
-    // lastSequence 才不只是「最后一个事件号」。
-    //
-    // 注意它是**下界而非精确高水位**：persistFacts() 自己那次 append 就没有回写
-    // （回写也没用，facts 的内容在 append 之前就得定下来，构不成自指）。
-    // 这不影响正确性 —— resume 侧取 `max(transcript 末尾号, facts.lastSequence)`，
-    // 前者恰好覆盖了这里漏掉的那一个。
-    lastSequence = await ports.transcript.append(entry);
+    });
     return [...messages, message];
   };
 
@@ -232,48 +226,20 @@ export async function* runLoop(
     transition: undefined,
   };
 
-  /**
-   * 把「无法从消息序列反推的累计量」落到 transcript 上。
-   *
-   * 【定】每个出口与每轮边界都要写一次。只留在内存里的话，进程一死就归零，
-   * 反复 crash + resume 就能无限绕过 maxTurns 与墙钟（不变量 11 被架空）。
-   *
-   * 【定】调用顺序：**先把这一步的事件 emit 完，再调它**（D-2）。
-   * 反过来的话，RUN_META 拿到号 N、随后的事件拿到 N＋1，而落盘的
-   * facts.lastSequence 停在 N−1；下次 resume 从 max(N, N−1)＝N 续起，
-   * 再发一个事件又是 N＋1 —— 与崩溃前那个撞号。事件不落 transcript，
-   * 没有任何东西会替你发现这次重号。
-   */
-  const persistFacts = async (checkpoint: Pick<LoopState, "turnCount" | "budgetUsage"> = state): Promise<void> => {
-    const facts: ResumableRunFacts = {
-      turnCount: checkpoint.turnCount,
-      consecutiveFailures: state.consecutiveFailures,
-      budgetUsage: checkpoint.budgetUsage,
-      verifications,
-      recoveryItems,
-      artifactChecks,
-      completionSignals,
-      // D-2：事件不落 transcript，高水位只能显式存。见 ResumableRunFacts 的说明。
-      lastSequence,
-      /**
-       * 【定】必须**原样带过来**，哪怕这一轮循环跟恢复分支毫无关系。
-       *
-       * `readRunFacts()` 读的是**最后一条** RUN_META。而这里每轮边界都写一条。
-       * 漏掉这个字段的后果不是「这一条没有」，是**整个 Run 的分支计数被抹掉** ——
-       * `resume()` 在 facade 里刚记下的三条分支命中，下一轮循环写 RUN_META 时
-       * 就没了。阶段 2 的研究问题（有多少次 resume 落进最坏那条分支）
-       * 因此在盘上根本无法回答，而 RUN_META 里明明「有这个字段」。
-       *
-       * 这与批 1 那个 `lastSequence` 是同一个形状的错误：**累计量落在一条会被
-       * 整体覆盖的记录里，就必须每次都完整重写，漏一个字段等于删一个字段。**
-       * 由二次评审的 P1-2 顺藤摸出来（当时以为只是「Eval 没有出口」）。
-       */
-      ...(deps.resumeFrom?.resumeBranchCounts
-        ? { resumeBranchCounts: deps.resumeFrom.resumeBranchCounts }
-        : {}),
-    };
-    await ports.transcript.append(makeRunFactsEntry(runId, facts, now()));
-  };
+  // 主循环、取消、阻塞和终态都保留同一组累计事实，包括恢复分支计数。
+  const snapshotFacts = (
+    checkpoint: Pick<LoopState, "turnCount" | "budgetUsage" | "consecutiveFailures"> = state,
+  ): ResumableRunFacts => ({
+    turnCount: checkpoint.turnCount,
+    consecutiveFailures: checkpoint.consecutiveFailures,
+    budgetUsage: checkpoint.budgetUsage,
+    verifications,
+    recoveryItems,
+    artifactChecks,
+    completionSignals,
+    lastSequence,
+    ...(deps.resumeFrom?.resumeBranchCounts ? { resumeBranchCounts: deps.resumeFrom.resumeBranchCounts } : {}),
+  });
 
   // 首次启动才写入任务消息；resume() 时它已经在 transcript 里。
   if (!deps.initialMessages) {
@@ -325,9 +291,8 @@ export async function* runLoop(
         ? settleOutcome(settleInput)
         : settleWallOutcome(wallKind(terminal), settleInput);
 
-    // 【定】emit 在 persistFacts 之前 —— 见 persistFacts 的顺序说明（D-2）。
     yield await emit("LoopTerminated", { terminal, outcome });
-    await persistFacts();
+    await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     return { terminal, outcome };
   }
 
@@ -1023,12 +988,18 @@ export async function* runLoop(
     // 空文本不覆盖上一轮 —— 纯 tool_call 的回合没有正文，但那一轮之前说过的话
     // 仍然是目前对「发生了什么」最好的描述。
     lastAssistantText = textOf(invocation.content) ?? lastAssistantText;
+    const batchCheckpoint = {
+      turnCount: state.turnCount + 1,
+      consecutiveFailures: state.consecutiveFailures,
+      budgetUsage: { ...usageAfter, turns: state.turnCount + 1, toolCalls: usageAfter.toolCalls + invocation.toolCalls.length },
+    };
+    // 未配对时恢复也应扣除已经用掉的模型和工具预算，不能在配对之前多领一轮。
     let messages = await appendAndPush(state.messages, {
       role: "assistant",
       origin: "MODEL",
-      turn: state.turnCount + 1,
+      turn: batchCheckpoint.turnCount,
       content: invocation.content,
-    });
+    }, undefined, invocation.toolCalls.length ? snapshotFacts(batchCheckpoint) : undefined);
 
     // ── ③ 模型不再请求工具 → 结算 outcome，退出
     if (invocation.toolCalls.length === 0) {
@@ -1054,14 +1025,6 @@ export async function* runLoop(
     }
 
     // ── ④ 执行 ActionBatch
-    const batchCheckpoint = {
-      turnCount: state.turnCount + 1,
-      budgetUsage: { ...usageAfter, turns: state.turnCount + 1, toolCalls: usageAfter.toolCalls + invocation.toolCalls.length },
-    };
-    if (invocation.toolCalls.some((c) => registry.get(c.name)?.definition.pauseOnUncertainEffect)) {
-      // 在不可自动重试的写操作发出前记账。即使进程在回执落盘前后退出，也不能再领一轮预算。
-      await persistFacts(batchCheckpoint);
-    }
     let batchOutcome: BatchOutcome;
     const batchGen = executeBatch(
       invocation.toolCalls.map((c) => ({ toolCallId: c.toolCallId, name: c.name, input: c.input })),
@@ -1159,34 +1122,6 @@ export async function* runLoop(
     artifactChecks.push(...batchOutcome.artifactChecks);
     completionSignals.push(...batchOutcome.completionSignals);
 
-    // 【定】不变量 8 的落盘点：results 恰好 calls.length 条。
-    // 在配对之前保存未知写入和进展决策所在轮的账目。否则恢复时会看到已配对的结果，
-    // 却跳过人工核对，或从同一批已经花过的预算里再领一轮。
-    const mustRecover = batchOutcome.recoveryItems.some((item) => item.blocksRun);
-    // 中断批与待人工核实的批不计为已完成的重复，优先处置真实副作用。
-    const checkpoint = mustRecover || batchOutcome.aborted ? undefined : progress.observeBatch(batchOutcome, registry);
-    if (mustRecover || checkpoint?.pending) await persistFacts(batchCheckpoint);
-    messages = await appendAndPush(messages, {
-      role: "user",
-      origin: "TOOL",
-      turn: batchCheckpoint.turnCount,
-      content: batchOutcome.results,
-    }, checkpoint);
-
-    if (mustRecover) {
-      yield await emit("RecoveryRequired", { items: recoveryItems.length });
-      return { terminal: { reason: "RECOVERY_REQUIRED", recoveryItems } };
-    }
-    if (batchOutcome.aborted) {
-      state = { ...state, messages, budgetUsage: usageAfter };
-      return yield* finish({ reason: "ABORTED_TOOLS" });
-    }
-
-    if (checkpoint?.pending && checkpoint.pending.repeats >= NO_PROGRESS_THRESHOLD) {
-      state = { ...state, messages, ...batchCheckpoint };
-      return yield* stopForNoProgress(checkpoint.pending);
-    }
-
     /**
      * 【定】「观察已过期」的拒绝不算失败（ADR-0014）。
      *
@@ -1223,29 +1158,49 @@ export async function* runLoop(
       (v) => v.required && v.status === "PASSED",
     );
 
+    // 工具结果一旦配对，恢复就不会再次执行这一批。此时拒批、验证、预算和
+    // 阻塞必须已经与结果一起持久化，避免丢失事实后把未完成任务结算为成功。
+    const mustRecover = batchOutcome.recoveryItems.some((item) => item.blocksRun);
+    const checkpoint = mustRecover || batchOutcome.aborted ? undefined : progress.observeBatch(batchOutcome, registry);
+    const settled = {
+      turnCount: batchCheckpoint.turnCount,
+      consecutiveFailures: anyRequiredPassed ? 0 : anyFailed ? state.consecutiveFailures + 1 : state.consecutiveFailures,
+      budgetUsage: { ...batchCheckpoint.budgetUsage, activeWallClockMs: activeNow() },
+    };
+    messages = await appendAndPush(messages, {
+      role: "user",
+      origin: "TOOL",
+      turn: settled.turnCount,
+      content: batchOutcome.results,
+    }, checkpoint, snapshotFacts(settled));
+
+    if (mustRecover) {
+      yield await emit("RecoveryRequired", { items: recoveryItems.length });
+      return { terminal: { reason: "RECOVERY_REQUIRED", recoveryItems } };
+    }
+    if (batchOutcome.aborted) {
+      state = { ...state, messages, ...settled };
+      return yield* finish({ reason: "ABORTED_TOOLS" });
+    }
+
+    if (checkpoint?.pending && checkpoint.pending.repeats >= NO_PROGRESS_THRESHOLD) {
+      state = { ...state, messages, ...settled };
+      return yield* stopForNoProgress(checkpoint.pending);
+    }
+
     // ── ⑤ 构造下一轮完整状态，显式写明原因（循环纪律第 1、2 条）
     state = nextState(
       state,
       {
         messages,
-        ...batchCheckpoint,
-        // consecutiveFailures 归零条件：任一 Action 成功且其 required Verification 通过
-        consecutiveFailures: anyRequiredPassed
-          ? 0
-          : anyFailed
-            ? state.consecutiveFailures + 1
-            : state.consecutiveFailures,
+        ...settled,
         modelErrorRetries: 0,
         outputLimitRecoveries: 0,
         maxOutputTokensOverride: undefined,
       },
       { reason: "NEXT_TURN" },
     );
-    // 【定】轮边界也要落一次事实。进程死在下一轮的模型调用里时，
-    // resume 读回的是这一轮结束时的预算，而不是整个 Run 的起点。
-    // 【定】emit 在前、persistFacts 在后 —— 见 persistFacts 的顺序说明（D-2）。
     yield await emit("LoopContinued", { transition: state.transition as Continue });
-    await persistFacts();
   }
 }
 

@@ -93,6 +93,8 @@ async function main(): Promise<void> {
     "中途丢弃 LoopState，从 transcript 重建后继续，结果与不中断一致？",
   );
 
+  if (process.argv.includes("--atomic")) return verifyAtomicPairing();
+
   // ═══════════════════════════════════════════════ A. 基线：不中断跑完
   section("A. 基线：不中断跑完");
   const baseline = await runOnce({ interruptAfterMessages: 0 });
@@ -320,6 +322,8 @@ async function main(): Promise<void> {
         `与 ${trSeq.length} 个条目号之间零重号`
       : `序号有问题：${dupes.length > 0 ? `重号 ${dupes.join(", ")}` : "事件号在 resume 后回退了"}`,
   );
+
+  await verifyAtomicPairing();
 
   // ═══════════════════════════════════════════ D. 代价的正面陈述
   section("D. 这个取舍的代价（不是缺陷，是选择）");
@@ -713,6 +717,74 @@ function resultStatusOf(messages: ContextMessage[], toolCallId: string): string 
     }
   }
   return undefined;
+}
+
+/** 逐个关闭并重开数据库，不依赖原 runtime 里的累计事实。 */
+async function verifyAtomicPairing(): Promise<void> {
+  section("C3. 工具结果与结算一起提交。配对后退出、第二行写失败、恢复中再退出");
+  const calls = {
+    denied: { name: "write_file", input: { path: "report.md", content: "结果", artifact_role: "DELIVERABLE" } },
+    gap: { name: "declare_unmet", input: { requirement: "外部核验", status: "NOT_DONE", why: "缺证明" } },
+    unknown: { name: "append_log", input: { path: "audit.log", line: "一次" } },
+  };
+  const rows = [];
+  for (const where of ["denied", "gap", "rollback", "unknown"] as const) {
+    const ws = tempWorkspace();
+    const connect = (modelPortOverride: ScriptedModelPort) => compose({
+      workspaceRoot: ws.root, tools: [...DEFAULT_TOOLS, appendLogSnapshot], modelPortOverride,
+      approvalDecider: async () => ({ approved: false, decidedBy: "HUMAN" }), trace: new CollectingTraceSink(),
+    });
+    const call = calls[where === "rollback" ? "denied" : where];
+    let id: RunId | undefined;
+    let rolledBack = false;
+    try {
+      const first = connect(new ScriptedModelPort([{ toolCalls: [{ ...call, toolCallId: "one" }] }]));
+      try {
+        for await (const event of first.runtime.start(first.makeRunSpec("保留外部操作事实"))) {
+          id = event.runId;
+          if (where === "unknown" && event.type === "ActionBatchPlanned") break;
+          if (where === "rollback" && event.type === "ActionBatchSettled") {
+            first.db.exec(`CREATE TEMP TRIGGER refuse_facts BEFORE INSERT ON transcript_entries
+              WHEN NEW.kind='RUN_META' BEGIN SELECT RAISE(ABORT, 'reject-second-row'); END`);
+          }
+          if (event.type === "LoopContinued") break;
+        }
+      } catch (err) {
+        if (where !== "rollback" || !String(err).includes("reject-second-row")) throw err;
+        rolledBack = true;
+      } finally {
+        first.db.close();
+      }
+      if (!id) throw new Error("未启动验收 Run");
+      if (where === "unknown") {
+        const middle = connect(new ScriptedModelPort([]));
+        try {
+          // 恢复已补 result，但还没把 runs.status 投影成 RECOVERY_REQUIRED。
+          for await (const event of middle.runtime.resume(id)) if (event.type === "RecoveryRequired") break;
+        } finally { middle.db.close(); }
+      }
+      const model = new ScriptedModelPort([{ toolCalls: [], text: "已完成。" }]);
+      const second = connect(model);
+      try {
+        const unpaired = findUnpairedToolUses(await second.ports.transcript.rebuildMessages(id)).length;
+        const usage = readRunFacts(await second.ports.transcript.readAll(id))?.budgetUsage;
+        const gen = second.runtime.resume(id);
+        let step = await gen.next();
+        while (!step.done) step = await gen.next();
+        const row = [where, rolledBack, unpaired, usage?.turns, usage?.modelCalls, usage?.toolCalls,
+          step.value.outcome?.kind ?? step.value.terminal.reason, model.turnsConsumed].join("/");
+        rows.push(row);
+      } finally { second.db.close(); }
+    } finally { ws.cleanup(); }
+  }
+  fact("退出点 / 注入失败 / 未配对数 / 轮次 / 模型 / 工具 / 结算 / 续跑模型调用", rows.join(" · "));
+  // 依次去掉主循环结果的配套事实、SQLite append 事务、恢复时结果的配套事实，各使本判据翻红。
+  verdict(rows.join(",") === [
+    "denied/false/0/1/1/1/USER_REJECTED/1",
+    "gap/false/0/1/1/1/COMPLETED_WITH_LIMITS/1",
+    "rollback/true/1/1/1/1/USER_REJECTED/1",
+    "unknown/false/0/1/1/1/RECOVERY_REQUIRED/0",
+  ].join(","), "拒批与未满足声明均保留，第二行写失败不会留下孤立配对，恢复再崩仍需人工核实");
 }
 
 void runVerify(main);

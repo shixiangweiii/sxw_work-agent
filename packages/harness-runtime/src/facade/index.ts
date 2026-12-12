@@ -395,10 +395,11 @@ export class HarnessRuntime {
       /** 循环纪律第 3 条：先落盘，再更新内存数组。resume 路径同样适用。 */
       const appendAndPush = async (content: ModelContent[], turn: number): Promise<void> => {
         const message: ContextMessage = { role: "user", origin: "TOOL", turn, content };
-        await ports.transcript.append({
+        lastSequence = await ports.transcript.append({
           runId,
           kind: "MESSAGE",
           message,
+          pairedFacts: snapshotFacts(),
           createdAt: ports.clock.now(),
         });
         messages.push(message);
@@ -632,7 +633,6 @@ export class HarnessRuntime {
             });
             result = recoveryResult(u, "RECOVERY_REQUIRED");
           }
-          await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), ports.clock.now()));
           await appendAndPush([result], turn);
           continue;
         }
@@ -707,6 +707,7 @@ export class HarnessRuntime {
               blocked = true;
               recoveryItems.push({
                 what: `${u.toolName} → 观察未能得出结论`,
+                blocksRun: true,
                 sideEffectState: "UNKNOWN",
                 toolCallId: u.toolCallId,
               });
@@ -737,6 +738,7 @@ export class HarnessRuntime {
           blocked = true;
           recoveryItems.push({
             what: `${u.toolName} → 无法观察`,
+            blocksRun: true,
             sideEffectState: "UNKNOWN",
             toolCallId: u.toolCallId,
           });
@@ -747,6 +749,7 @@ export class HarnessRuntime {
         // ── 分支三：非幂等且不可观察 → 交用户决定
         blocked = true;
         recoveryItems.push({
+          blocksRun: true,
           what: `${u.toolName} → ${branch === "UNKNOWN_TOOL" ? "冻结工具表未声明该工具" : "非幂等且不可观察"}`,
           sideEffectState: "UNKNOWN",
           toolCallId: u.toolCallId,

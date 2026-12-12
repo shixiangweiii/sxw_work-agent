@@ -2,7 +2,7 @@
  * TranscriptStorePort 的 SQLite 实现（阶段 2）。
  *
  * Compact boundary 的 payload 同时保存 summary 与 kept snapshot，使 Context
- * 替换在一条 SQLite INSERT 中原子提交；其余消息仍沿用逐条 append。
+ * 替换在一条 SQLite INSERT 中原子提交。已配对的工具结果与累计事实一起落盘。
  *
  * 这也是 R-4（Port 异常收敛，2026-08-25 提前做掉）的兑现场合：
  * in-memory → SQLite 就是「换 Port 实现」，异常口径先收敛过，
@@ -10,7 +10,9 @@
  */
 
 import {
+  makeRunFactsEntry,
   rebuildFromEntries,
+  type TranscriptAppend,
   type ContextMessage,
   type RunId,
   type TranscriptEntry,
@@ -51,44 +53,44 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
    *   - `atLeast`：调用方（resume）拿到的更高的已知下界。
    */
   async nextSequence(runId: RunId, atLeast = 0): Promise<number> {
-    const key = String(runId);
-
-    return inTransaction(this.db, () => {
-      const cur = this.db
-        .prepare("SELECT high_water FROM sequence_counters WHERE run_id = ?")
-        .get(key) as { high_water: number } | undefined;
-      const onDisk = this.db
-        .prepare("SELECT MAX(sequence) AS m FROM transcript_entries WHERE run_id = ?")
-        .get(key) as { m: number | null } | undefined;
-
-      const next =
-        Math.max(Number(cur?.high_water ?? 0), Number(onDisk?.m ?? 0), atLeast) + 1;
-
-      this.db
-        .prepare(
-          `INSERT INTO sequence_counters (run_id, high_water) VALUES (?, ?)
-             ON CONFLICT(run_id) DO UPDATE SET high_water = excluded.high_water`,
-        )
-        .run(key, next);
-
-      return next;
-    });
+    return inTransaction(this.db, () => this.allocate(runId, atLeast));
   }
 
-  /**
-   * 【定】不变量 5：消息先落盘再进内存 messages。
-   *
-   * 这里的「落盘」必须是真的 —— `append()` 返回时已经 COMMIT（node:sqlite
-   * 的单条 INSERT 是自动提交的）。调用方 await 它完成才允许更新自己的
-   * messages 数组，接口形态本身强制这条。
-   *
-   * 取号与写入**不**包在同一个事务里，两个理由：
-   *   · `nextSequence()` 自己已经是一个事务，嵌套 BEGIN 在 SQLite 里直接报错；
-   *   · 取到号却没写成，留下的只是一个空洞 —— 而空洞本来就是这条序列的
-   *     正常形态（事件取号但不落 transcript）。把它当异常处理反而不对。
-   */
-  async append(entry: Omit<TranscriptEntry, "sequence">): Promise<number> {
-    const sequence = await this.nextSequence(entry.runId);
+  /** 调用方已打开事务，一次为整组记录预留连续序号。 */
+  private allocate(runId: RunId, atLeast = 0, count = 1): number {
+    const key = String(runId);
+    const cur = this.db
+      .prepare("SELECT high_water FROM sequence_counters WHERE run_id = ?")
+      .get(key) as { high_water: number } | undefined;
+    const onDisk = this.db
+      .prepare("SELECT MAX(sequence) AS m FROM transcript_entries WHERE run_id = ?")
+      .get(key) as { m: number | null } | undefined;
+    const next = Math.max(Number(cur?.high_water ?? 0), Number(onDisk?.m ?? 0), atLeast) + 1;
+
+    this.db
+      .prepare(
+        `INSERT INTO sequence_counters (run_id, high_water) VALUES (?, ?)
+           ON CONFLICT(run_id) DO UPDATE SET high_water = excluded.high_water`,
+      )
+      .run(key, next + count - 1);
+    return next;
+  }
+
+  async append(entry: TranscriptAppend): Promise<number> {
+    // 只提交结果会让恢复错过拒批事实。只提交结算则会在下一次重放时重复累计。
+    const write = () => {
+      const { pairedFacts, runId, createdAt } = entry;
+      const sequence = this.allocate(runId, 0, pairedFacts ? 2 : 1);
+      this.insert(entry, sequence);
+      if (!pairedFacts) return sequence;
+      const lastSequence = sequence + 1;
+      this.insert(makeRunFactsEntry(runId, { ...pairedFacts, lastSequence }, createdAt), lastSequence);
+      return lastSequence;
+    };
+    return inTransaction(this.db, write);
+  }
+
+  private insert(entry: Omit<TranscriptEntry, "sequence">, sequence: number): void {
     const payload = JSON.stringify({
       message: entry.message,
       compactSummary: entry.compactSummary,
@@ -103,8 +105,6 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(String(entry.runId), sequence, entry.kind, payload, entry.createdAt);
-
-    return sequence;
   }
 
   async rebuildMessages(runId: RunId): Promise<ContextMessage[]> {
