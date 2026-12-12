@@ -1026,6 +1026,8 @@ async function main(): Promise<void> {
         finishedAt: new Date().toISOString(),
       });
       console.log(`trace     : ${fileSink.filePath}`);
+      const traceId = await fileSink.published;
+      if (traceId) console.log("Langfuse  " + traceId);
     }
   } finally {
     // compose、resume 与运行中任一异常都必须经过这里；readline 与 MCP

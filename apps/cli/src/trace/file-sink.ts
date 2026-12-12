@@ -25,6 +25,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { publishSegment } from "./langfuse.js";
 import type { ExecutionPrivilege, RunEvent, TraceSinkPort } from "@workagent/harness-runtime";
 
 export interface TraceHeader {
@@ -64,6 +65,9 @@ export class FileTraceSink implements TraceSinkPort {
   private eventCount = 0;
   private resolvedPath: string | undefined;
   private segmentIndex = 0;
+  private readonly exportEvents: RunEvent[] = [];
+  private exportModel = "";
+  published?: Promise<string | undefined>;
 
   /**
    * header 是个 thunk，不是值 —— 两个先后顺序逼出来的：
@@ -108,13 +112,18 @@ export class FileTraceSink implements TraceSinkPort {
         this.segmentIndex = 0;
       }
 
+      const header = this.header();
+      this.exportModel = header.modelId;
       this.write({
         kind: "header",
-        ...this.header(),
+        ...header,
         runId: String(event.runId),
         segmentIndex: this.segmentIndex,
       });
       this.headerWritten = true;
+    }
+    if (process.env.WORKAGENT_LANGFUSE === "1" && event.type !== "ModelStreamDelta") {
+      this.exportEvents.push(event);
     }
     this.eventCount += 1;
     this.write({ kind: "event", ...event });
@@ -130,6 +139,7 @@ export class FileTraceSink implements TraceSinkPort {
     // 一个事件都没发出过（比如 resume 前就抛了）时没有文件，也就没有 footer 可写。
     if (!this.resolvedPath) return;
     this.write({ kind: "footer", segmentIndex: this.segmentIndex, eventCount: this.eventCount, ...footer });
+    if (this.exportEvents.length) this.published = publishSegment(this.exportEvents.splice(0), this.exportModel);
   }
 
   private write(obj: unknown): void {
