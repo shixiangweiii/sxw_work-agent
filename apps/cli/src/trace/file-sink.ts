@@ -25,7 +25,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { publishSegment } from "./langfuse.js";
+import { createSegment } from "./langfuse.js";
 import type { ExecutionPrivilege, RunEvent, TraceSinkPort } from "@workagent/harness-runtime";
 
 export interface TraceHeader {
@@ -65,8 +65,7 @@ export class FileTraceSink implements TraceSinkPort {
   private eventCount = 0;
   private resolvedPath: string | undefined;
   private segmentIndex = 0;
-  private readonly exportEvents: RunEvent[] = [];
-  private exportModel = "";
+  private segment?: ReturnType<typeof createSegment>;
   published?: Promise<string | undefined>;
 
   /**
@@ -113,7 +112,7 @@ export class FileTraceSink implements TraceSinkPort {
       }
 
       const header = this.header();
-      this.exportModel = header.modelId;
+      if (process.env.WORKAGENT_LANGFUSE === "1") this.segment = createSegment(event, header.modelId);
       this.write({
         kind: "header",
         ...header,
@@ -122,11 +121,16 @@ export class FileTraceSink implements TraceSinkPort {
       });
       this.headerWritten = true;
     }
-    if (process.env.WORKAGENT_LANGFUSE === "1" && event.type !== "ModelStreamDelta") {
-      this.exportEvents.push(event);
-    }
     this.eventCount += 1;
     this.write({ kind: "event", ...event });
+    if (this.segment) {
+      try {
+        this.segment.record(event);
+      } catch {
+        this.segment = undefined;
+        console.warn("Langfuse 事件投影失败，本段只保留本地轨迹。");
+      }
+    }
   }
 
   /**
@@ -139,7 +143,10 @@ export class FileTraceSink implements TraceSinkPort {
     // 一个事件都没发出过（比如 resume 前就抛了）时没有文件，也就没有 footer 可写。
     if (!this.resolvedPath) return;
     this.write({ kind: "footer", segmentIndex: this.segmentIndex, eventCount: this.eventCount, ...footer });
-    if (this.exportEvents.length) this.published = publishSegment(this.exportEvents.splice(0), this.exportModel);
+    if (this.segment) {
+      this.published = this.segment.publish();
+      this.segment = undefined;
+    }
   }
 
   private write(obj: unknown): void {
