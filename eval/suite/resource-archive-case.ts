@@ -40,13 +40,20 @@ import {
   type GraderResult,
 } from "../graders/index.js";
 
+// 目录页也会转成 Markdown。用下载调用区分来源，文件名与 ref 必须从压缩后的索引取回。
+const sourceRequests = new Map<string, string>(
+  [...RESOURCE_ARCHIVE_URLS.documents, ...RESOURCE_ARCHIVE_URLS.binaries].map(
+    (url, index) => [`resource_${index}`, url],
+  ),
+);
+
 class ResourceArchiveModel implements ModelPort {
   private phase = 0;
   private filler = 0;
   private materialized = false;
   private readonly readIndexes = new Set<string>();
   private readonly discoveredIndexes = new Set<string>();
-  private readonly sourceRefs = new Map<string, string>();
+  private readonly sourceRefs = new Map<string, { filename: string; ref: string }>();
 
   async *invoke(
     request: ModelRequest,
@@ -60,11 +67,9 @@ class ResourceArchiveModel implements ModelPort {
       });
       this.phase = 1;
     } else if (this.phase === 1) {
-      [...RESOURCE_ARCHIVE_URLS.documents, ...RESOURCE_ARCHIVE_URLS.binaries].forEach(
-        (url, index) => {
-          calls.push({ toolCallId: `resource_${index}`, name: "fetch_url", input: { url } });
-        },
-      );
+      for (const [toolCallId, url] of sourceRequests) {
+        calls.push({ toolCallId, name: "fetch_url", input: { url } });
+      }
       this.phase = 2;
     } else if (!this.materialized) {
       this.collectIndexEntries(request.body);
@@ -74,17 +79,9 @@ class ResourceArchiveModel implements ModelPort {
           ...this.discoveredIndexes,
         ]),
       ].filter((ref) => !this.readIndexes.has(ref));
-      if (newIndexes.length > 0) {
-        newIndexes.forEach((ref, index) => {
-          this.readIndexes.add(ref);
-          calls.push({
-            toolCallId: `read_index_${this.readIndexes.size}_${index}`,
-            name: "read_resource",
-            input: { ref },
-          });
-        });
-      } else if (this.sourceRefs.size >= 6) {
-        for (const [filename, ref] of this.sourceRefs) {
+      // 读索引本身会触发下一次 Compact。收齐就落盘，否则可能追着新索引直到耗尽轮次。
+      if ([...sourceRequests.keys()].every((id) => this.sourceRefs.has(id))) {
+        for (const { filename, ref } of this.sourceRefs.values()) {
           calls.push({
             toolCallId: `materialize_${filename}`,
             name: "materialize_resource",
@@ -98,6 +95,15 @@ class ResourceArchiveModel implements ModelPort {
           });
         }
         this.materialized = true;
+      } else if (newIndexes.length > 0) {
+        newIndexes.forEach((ref, index) => {
+          this.readIndexes.add(ref);
+          calls.push({
+            toolCallId: `read_index_${this.readIndexes.size}_${index}`,
+            name: "read_resource",
+            input: { ref },
+          });
+        });
       } else {
         calls.push({
           toolCallId: `filler_${this.filler}`,
@@ -144,6 +150,7 @@ class ResourceArchiveModel implements ModelPort {
           type?: string;
           priorRecoveryIndexRefs?: string[];
           entries?: Array<{
+            toolCallId: string;
             resourceRefs?: Array<{ ref?: string; suggestedFilename?: string }>;
           }>;
         };
@@ -152,13 +159,17 @@ class ResourceArchiveModel implements ModelPort {
           this.discoveredIndexes.add(ref);
         }
         for (const entry of index.entries ?? []) {
+          if (!sourceRequests.has(entry.toolCallId)) continue;
           for (const resource of entry.resourceRefs ?? []) {
             if (
               resource.ref &&
               resource.suggestedFilename &&
               /\.(?:md|png)$/.test(resource.suggestedFilename)
             ) {
-              this.sourceRefs.set(resource.suggestedFilename, resource.ref);
+              this.sourceRefs.set(entry.toolCallId, {
+                filename: resource.suggestedFilename,
+                ref: resource.ref,
+              });
             }
           }
         }
@@ -234,7 +245,7 @@ export async function runSyntheticResourceArchiveCase(): Promise<GraderResult> {
       diff: diffManifests(before, after),
       task: RESOURCE_ARCHIVE_TASK,
       traceEvents: trace.events as unknown as Array<Record<string, unknown>>,
-      artifactRecords,
+      artifactRecords: artifactRecords.filter((artifact) => artifact.role === "DELIVERABLE"),
     });
   } finally {
     composed.db.close();

@@ -44,6 +44,7 @@ import {
   SqliteResourceStore,
   openDb,
 } from "@workagent/store-sqlite";
+import { runSyntheticResourceArchiveCase } from "../../../../eval/suite/resource-archive-case.js";
 import { compose } from "../compose.js";
 import {
   ScriptedModelPort,
@@ -440,6 +441,16 @@ async function main(): Promise<void> {
         oversizedBody.content === "" &&
         cancelled,
       "HTML 转换后的 Resource 使用 Markdown MIME/文件名；未知长度响应越过 8 MiB 时立即 cancel 且不产生引用",
+    );
+
+    section("H. 强制 Compact 后从恢复索引找回正文与附件，交给独立 grader 核对");
+    const archive = await runSyntheticResourceArchiveCase();
+    for (const item of archive.checks) {
+      fact(item.name, `${item.ok ? "通过" : "失败"} · ${item.detail}`);
+    }
+    verdict(
+      archive.total === 11 && archive.hardPassed,
+      `合成归档 ${archive.passed}/${archive.total}，恢复后只交付四份正文与两张图片，链接可解析且来源与字节一致`,
     );
   } finally {
     db.close();

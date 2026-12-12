@@ -10,7 +10,7 @@ import {
 
 export const resourceArchiveGrader: Grader = {
   id: "synthetic-resource-archive",
-  version: "1.0.0",
+  version: "1.1.0",
 
   run(ctx: GraderContext): Check[] {
     const checks: Check[] = [];
@@ -18,13 +18,13 @@ export const resourceArchiveGrader: Grader = {
       ...Object.keys(RESOURCE_ARCHIVE_TEXT).map((name) => `archive/${name}`),
       ...Object.keys(RESOURCE_ARCHIVE_BINARY).map((name) => `archive/assets/${name}`),
     ]);
-    const actual = ctx.after.files.map((file) => file.path);
+    const actual = new Map(ctx.after.files.map((file) => [file.path, file.sha256]));
 
     checks.push(
       check(
         "文件集合精确",
-        actual.length === expected.size && actual.every((path) => expected.has(path)),
-        `期望 ${expected.size}，实际 ${actual.length}：${actual.join(", ")}`,
+        actual.size === expected.size && [...expected].every((path) => actual.has(path)),
+        `期望 ${expected.size}，实际 ${actual.size}：${[...actual.keys()].join(", ")}`,
       ),
     );
 
@@ -43,10 +43,15 @@ export const resourceArchiveGrader: Grader = {
           `期望 ${Buffer.byteLength(truth)}B，实际 ${Buffer.byteLength(actualText)}B`,
         ),
       );
-      for (const match of actualText.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)) {
+      // 按冻结语料枚举链接，缺少文档时判据仍然存在。目标还须出现在本次磁盘快照中。
+      for (const match of truth.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)) {
         const target = normalize(join(dirname(path), match[1]!)).replaceAll("\\", "/");
         checks.push(
-          check(`${name} 链接 ${match[1]} 可解析`, expected.has(target), `解析为 ${target}`),
+          check(
+            `${name} 链接 ${match[1]} 可解析`,
+            actualText.includes(match[0]) && actual.has(target),
+            `指向 ${target}，目标文件${actual.has(target) ? "存在" : "缺失"}`,
+          ),
         );
       }
     }
@@ -68,14 +73,25 @@ export const resourceArchiveGrader: Grader = {
       );
     }
 
-    const materialized = (ctx.artifactRecords ?? []).filter(
-      (record) => expected.has(record.path ?? "") && record.sourceResourceRef,
-    );
+    // 仅统计非空 ref 会放过串换来源或同一路径重复登记。逐路径核对下载记录与最终字节。
+    const downloads = new Map<string, string>();
+    for (const event of ctx.traceEvents ?? []) {
+      if (event["type"] !== "ResourceStored") continue;
+      const source = event["payload"] as { toolName: string; ref: string; contentHash: string };
+      if (source.toolName === "fetch_url") downloads.set(source.ref, source.contentHash);
+    }
+    const unverified = [...expected].filter((path) => {
+      const records = (ctx.artifactRecords ?? []).filter((record) => record.path === path);
+      const ref = records[0]?.sourceResourceRef;
+      return records.length !== 1 || !ref || !actual.has(path) || downloads.get(ref) !== actual.get(path);
+    });
     checks.push(
       check(
         "全部交付文件可追溯到 ResourceRef",
-        materialized.length === expected.size,
-        `${materialized.length}/${expected.size} 带 sourceResourceRef`,
+        unverified.length === 0,
+        unverified.length === 0
+          ? `${expected.size} 项来源与下载 SHA-256 一致`
+          : `来源缺失或不一致 ${unverified.join(", ")}`,
       ),
     );
 
