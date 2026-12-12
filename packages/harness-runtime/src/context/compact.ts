@@ -108,6 +108,7 @@ export function compactMessages(
 
   // 第一条 user 消息 = 当前目标，永不丢弃
   const firstUser = working.findIndex((m) => isUserInput(m));
+  const plan = latestPlan(working);
 
   /**
    * 最近两轮完整保留 —— 未完成 Action 与错误恢复状态都在这里（§11.6）。
@@ -141,6 +142,7 @@ export function compactMessages(
    */
   const selfProtected = (m: ContextMessage, idx: number): boolean =>
     idx === firstUser ||
+    (idx === plan?.index && !plan.replacement) ||
     recentTurns.has(m.turn) ||
     isUserInput(m) ||
     (reasoningProtected && m.content.some((c) => c.type === "reasoning"));
@@ -165,10 +167,15 @@ export function compactMessages(
     for (const i of unit) {
       dropIdx.add(i);
       total -= estimate(working[i]!);
+      if (plan?.index === i && plan.replacement) total += estimate(plan.replacement);
     }
   }
 
-  const kept = working.filter((_, i) => !dropIdx.has(i));
+  // 整组移出时只保留检查点。若直接保护工具结果，会连带钉住同批的大文件和推理。
+  const kept = working.flatMap((m, i) => {
+    if (!dropIdx.has(i)) return [m];
+    return plan?.index === i && plan.replacement ? [plan.replacement] : [];
+  });
   const droppedCount = dropIdx.size;
   const freedTokens = before - estimateAll(kept);
 
@@ -225,6 +232,33 @@ export function compactMessages(
         ),
     },
   };
+}
+
+/** 倒序找最后一次成功更新。保持工具来源，避免模型写的计划升格为用户授权或系统事实。 */
+function latestPlan(messages: ContextMessage[]): { index: number; replacement?: ContextMessage } | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (message.origin !== "TOOL") continue;
+    for (let i = message.content.length - 1; i >= 0; i--) {
+      const block = message.content[i]!;
+      if (block.type === "text" && block.retainedPlan) return { index };
+      if (block.type !== "tool_result" || block.isError || !block.planCheckpoint) continue;
+      return {
+        index,
+        replacement: {
+          role: "user",
+          origin: "TOOL",
+          turn: message.turn,
+          content: [{
+            type: "text",
+            retainedPlan: true,
+            text: "[模型计划，仅供续做，权限和完成情况须独立核实]\n" + block.planCheckpoint,
+          }],
+        },
+      };
+    }
+  }
+  return undefined;
 }
 
 /**

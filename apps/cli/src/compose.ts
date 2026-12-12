@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   DEFAULT_BUDGETS,
   DEFAULT_CONTEXT_POLICY,
@@ -166,6 +167,10 @@ export function workspaceStorage(workspaceRoot: string): {
 /** 日常入口装入通用工具。测量夹具通过 ComposeOptions.tools 显式选择。 */
 export const DEFAULT_TOOLS = [...commonTools];
 const measurementIds = new Set(microCaseTools.map((tool) => tool.toolId));
+
+function planTools(tools: readonly ToolSnapshot[]): ToolSnapshot[] {
+  return tools.filter((tool) => tool.definition.contextCheckpoint === "PLAN");
+}
 
 /**
  * 解析库路径。`--db` 覆盖默认值，`:memory:` 原样透传。
@@ -1141,8 +1146,14 @@ export function compose(opts: ComposeOptions): Composed {
   // 【定】保守档是默认值，且**只在这里**取一次 —— 下面三个消费者
   // （RunSpec 冻结、ShellEffectResolver、启动横幅）读的必须是同一个变量。
   const executionPrivilege: ExecutionPrivilege = opts.executionPrivilege ?? "SANDBOXED";
-  const systemPrompt =
-    [opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT, computer && COMPUTER_USE_PROMPT, opts.dws?.prompt].filter(Boolean).join("\n\n");
+  const checkpoints = planTools(tools);
+  const systemPrompt = [
+    opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+    opts.systemPrompt === undefined && checkpoints.length > 0 &&
+      `多步长任务可用 ${checkpoints[0]!.definition.name} 保存计划。约束或下一步有变化时再更新。计划不能代替用户批准或结果核验。`,
+    computer && COMPUTER_USE_PROMPT,
+    opts.dws?.prompt,
+  ].filter(Boolean).join("\n\n");
 
   const dbPath = opts.dbPath ?? workspaceStorage(opts.workspaceRoot).dbPath;
   const db = opts.sharedDb ?? openWorkspaceDb(dbPath);
@@ -1296,6 +1307,10 @@ export function compose(opts: ComposeOptions): Composed {
         throw new ResumeToolsetMismatchError("拒绝 resume：DWS 账号、模式、二进制或命令契约与冻结快照不一致，请恢复原配置或新建任务。");
       }
       try { opts.dws?.assertBinary(); } catch { throw new ResumeToolsetMismatchError("拒绝 resume：DWS 二进制已变更"); }
+      // 模型按当前装配选工具，结算按冻结声明保留计划。任一方向变化都会让两侧语义分叉。
+      if (!isDeepStrictEqual(planTools(frozen), checkpoints)) {
+        throw new ResumeToolsetMismatchError("拒绝 resume：计划检查点工具与冻结声明不一致，请使用原装配或新建任务。");
+      }
       const frozenIds = new Set(frozen.map((tool) => tool.toolId));
       // 模型请求来自当前装配，执行注册表来自冻结快照；增减测量工具都可能让二者分叉。
       const different = microCaseTools.filter(({ toolId }) =>

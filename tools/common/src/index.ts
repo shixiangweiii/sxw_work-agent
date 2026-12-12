@@ -59,6 +59,7 @@ import {
 } from "./mech/request-handoff.js";
 import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/ask-user.js";
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
+import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
 import { resolveToolPath } from "./fs/fs-common.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
@@ -108,6 +109,7 @@ export {
   type QuestionChannel,
 } from "./mech/ask-user.js";
 export { declareUnmetDefinition, declareUnmetSnapshot } from "./mech/declare-unmet.js";
+export { updatePlanDefinition, updatePlanSnapshot } from "./mech/update-plan.js";
 export { htmlToMarkdown, type HtmlToMarkdownResult } from "./net/html-to-markdown.js";
 export { listDirDefinition, listDirSnapshot } from "./fs/list-dir.js";
 export { readFileDefinition, readFileSnapshot } from "./fs/read-file.js";
@@ -175,6 +177,7 @@ export const commonMechanismTools: ToolSnapshot[] = [
    * 它与上面两个都和「人」有关，但**不等任何人**；三者的 description 成对写。
    */
   declareUnmetSnapshot,
+  updatePlanSnapshot,
 ];
 
 export const commonTools: ToolSnapshot[] = [...commonSceneTools, ...commonMechanismTools];
@@ -345,6 +348,16 @@ export class CommonToolHandler implements ToolHandlerPort {
           ctx,
           this.deps.question,
         );
+      case "update_plan":
+        return executeUpdatePlan({
+          goal: String(input["goal"] ?? ""),
+          constraints: String(input["constraints"] ?? ""),
+          reason: String(input["reason"] ?? ""),
+          completed: String(input["completed"] ?? ""),
+          in_progress: String(input["in_progress"] ?? ""),
+          pending: String(input["pending"] ?? ""),
+          blocked: String(input["blocked"] ?? ""),
+        });
       case "declare_unmet":
         return executeDeclareUnmet(
           {

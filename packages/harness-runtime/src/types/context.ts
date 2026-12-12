@@ -60,7 +60,7 @@ export interface ContextSource {
 
 /** 规范化的模型内容块。形状适配器负责在此与各家协议之间翻译。 */
 export type ModelContent =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; retainedPlan?: true }
   | { type: "reasoning"; text: string; signature?: string }
   | { type: "tool_call"; toolCallId: string; name: string; input: unknown }
   | {
@@ -68,6 +68,8 @@ export type ModelContent =
       toolCallId: string;
       content: string;
       isError: boolean;
+      /** 仅由 Runtime 写入，保留脱敏后的完整计划。正文可能已被批量外置成 stub。 */
+      planCheckpoint?: string;
       /** Runtime 持久化后附加；不得从 content 自由文本反解析。 */
       resourceRefs?: ResourceReference[];
     };

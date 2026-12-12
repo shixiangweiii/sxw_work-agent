@@ -1088,6 +1088,9 @@ export async function* executeBatch(
     ledger.set(call.toolCallId, {
       ...result,
       content: packed.text,
+      ...(!result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint === "PLAN"
+        ? { planCheckpoint: result.content }
+        : {}),
       ...(refs.length > 0 ? { resourceRefs: refs } : {}),
     });
     inlineTokensInBatch += modelVisibleTokens(packed.text, refs);
