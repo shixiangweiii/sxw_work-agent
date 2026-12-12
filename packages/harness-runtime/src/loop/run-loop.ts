@@ -31,7 +31,7 @@ import { settleOutcome, settleWallOutcome } from "../verification/settle-outcome
 import { ToolRegistry } from "../tool-runtime/index.js";
 import type { ApprovalDecider, VerificationResult } from "../types/tool.js";
 import type { ArtifactCheckFact, CompletionSignalFact, RecoveryItem, ResumableRunFacts } from "../types/run.js";
-import { makeActionFactEntry, makeRunFactsEntry } from "../transcript/index.js";
+import { makeActionFactEntry, makeReceiptEntry, makeRunFactsEntry } from "../transcript/index.js";
 import { checkBudgets, hardLimitIsTurns } from "../budget/index.js";
 import { DriftDetector, EndpointDriftError } from "../model/capability/drift-detector.js";
 import { RunInterrupts } from "./interrupt/index.js";
@@ -48,6 +48,8 @@ export interface RunLoopDeps {
   workspaceRoot: string;
   /** resume() 时传入已重建的 messages；start() 时为空。 */
   initialMessages?: ContextMessage[];
+  /** 恢复时按完整历史初始化。Compact 只影响模型可见上下文，不改变回执归属。 */
+  usedToolCallIds?: Set<string>;
   /**
    * resume() 时传入上次跑到哪了（V05 §18.4【定】保留预算使用）。
    * 【定】不传就是从零开始 —— 那正是「反复 crash + resume 绕过预算」的成因，
@@ -58,7 +60,7 @@ export interface RunLoopDeps {
 
 export interface RunLoopResult {
   terminal: Terminal;
-  outcome: ReturnType<typeof settleOutcome>;
+  outcome?: ReturnType<typeof settleOutcome>;
 }
 
 export async function* runLoop(
@@ -66,6 +68,7 @@ export async function* runLoop(
 ): AsyncGenerator<RunEvent, RunLoopResult> {
   const { ports, spec, runId, interrupts } = deps;
   const registry = new ToolRegistry(spec.agentSpec.toolSnapshots);
+  const usedToolCallIds = deps.usedToolCallIds ?? new Set<string>();
   const now = (): number => ports.clock.now();
 
   /**
@@ -250,11 +253,11 @@ export async function* runLoop(
    * 再发一个事件又是 N＋1 —— 与崩溃前那个撞号。事件不落 transcript，
    * 没有任何东西会替你发现这次重号。
    */
-  const persistFacts = async (): Promise<void> => {
+  const persistFacts = async (checkpoint: Pick<LoopState, "turnCount" | "budgetUsage"> = state): Promise<void> => {
     const facts: ResumableRunFacts = {
-      turnCount: state.turnCount,
+      turnCount: checkpoint.turnCount,
       consecutiveFailures: state.consecutiveFailures,
-      budgetUsage: state.budgetUsage,
+      budgetUsage: checkpoint.budgetUsage,
       verifications,
       recoveryItems,
       artifactChecks,
@@ -888,6 +891,24 @@ export async function* runLoop(
       activeWallClockMs: activeNow(),
     };
 
+    // 在写 assistant 消息和执行任何操作前检查整批。等到下一帧再检查配对时，第二次写入可能已发生。
+    for (const { toolCallId } of invocation.toolCalls) {
+      if (usedToolCallIds.has(toolCallId)) {
+        const error = makeError({
+          code: "MODEL_DUPLICATE_TOOL_CALL_ID",
+          source: "MODEL_PROVIDER",
+          category: "PROTOCOL",
+          retryability: "NEVER",
+          sideEffectState: "NO_EFFECT",
+          safeMessage: "模型重复使用了本次运行中的工具调用 ID，无法可靠配对，本批未执行。",
+        });
+        state = { ...state, budgetUsage: usageAfter };
+        yield await emit("RuntimeErrorOccurred", { error, invocationId: frame.invocationId });
+        return yield* finish({ reason: "MODEL_ERROR", error });
+      }
+      usedToolCallIds.add(toolCallId);
+    }
+
     // 流式中断：半截内容不进入后续 Context，未闭合的 call 已被适配器丢弃。
     if (invocation.interrupted) {
       // 已发出但无 result 的 tool_use 在此合成 —— 三条中断路径之一。
@@ -1018,6 +1039,14 @@ export async function* runLoop(
     }
 
     // ── ④ 执行 ActionBatch
+    const batchCheckpoint = {
+      turnCount: state.turnCount + 1,
+      budgetUsage: { ...usageAfter, turns: state.turnCount + 1, toolCalls: usageAfter.toolCalls + invocation.toolCalls.length },
+    };
+    if (invocation.toolCalls.some((c) => registry.get(c.name)?.definition.pauseOnUncertainEffect)) {
+      // 在不可自动重试的写操作发出前记账。即使进程在回执落盘前后退出，也不能再领一轮预算。
+      await persistFacts(batchCheckpoint);
+    }
     let batchOutcome: BatchOutcome;
     const batchGen = executeBatch(
       invocation.toolCalls.map((c) => ({ toolCallId: c.toolCallId, name: c.name, input: c.input })),
@@ -1035,6 +1064,9 @@ export async function* runLoop(
         // 【定】读冻结的那一份，不读「当前设置」。见 ExecutionPrivilege。
         executionPrivilege: executionPrivilegeOf(spec.agentSpec),
         // 决 6：逐 Action 的执行前指纹落 transcript。它是 §18.2 分支二的真正判据。
+        recordReceipt: async (receipt) => {
+          lastSequence = await ports.transcript.append(makeReceiptEntry(runId, receipt, now()));
+        },
         recordActionFact: async (fact) => {
           lastSequence = await ports.transcript.append(makeActionFactEntry(runId, fact));
         },
@@ -1133,13 +1165,23 @@ export async function* runLoop(
     );
 
     // 【定】不变量 8 的落盘点：results 恰好 calls.length 条。
+    // 在 tool_result 配对之前落盘。否则崩在配对与改状态之间会把未知写误当成已结算。
+    const mustRecover = batchOutcome.recoveryItems.some((item) => item.blocksRun);
+    if (mustRecover) {
+      state = { ...state, ...batchCheckpoint };
+      await persistFacts();
+    }
     messages = await appendAndPush(messages, {
       role: "user",
       origin: "TOOL",
-      turn: state.turnCount + 1,
+      turn: mustRecover ? state.turnCount : state.turnCount + 1,
       content: batchOutcome.results,
     });
 
+    if (mustRecover) {
+      yield await emit("RecoveryRequired", { items: recoveryItems.length });
+      return { terminal: { reason: "RECOVERY_REQUIRED", recoveryItems } };
+    }
     if (batchOutcome.aborted) {
       state = { ...state, messages, budgetUsage: usageAfter };
       return yield* finish({ reason: "ABORTED_TOOLS" });

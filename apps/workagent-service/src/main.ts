@@ -20,6 +20,7 @@ import {
   DEFAULT_STATE_DIR,
   defaultCloudSandboxConfigPath,
   defaultMcpConfigPath,
+  prepareDwsTools,
 } from "../../cli/src/compose.js";
 import { connectMcpServers } from "@workagent/tools-mcp";
 import { loadCloudSandboxConfig } from "@workagent/tools-cloud-sandbox";
@@ -81,6 +82,7 @@ async function main(): Promise<void> {
    * 【定】连不上就抛，Atlas 起不来（ADR-0011）。降级成"少几个工具"的失败
    * 形态特别难查：同一句任务昨天能开浏览器今天不能，而 Run 照常跑到底。
    */
+  const dws = await prepareDwsTools(argValue(argv, "dws-config"));
   const mcp = await connectMcpServers({
     configPath: argValue(argv, "mcp-config") ?? defaultMcpConfigPath(),
     workspaceRoot,
@@ -141,7 +143,7 @@ async function main(): Promise<void> {
       // `--max-turns` 等八条轴：这是**启动档**（每个新 Run 的默认预算）。
       // 界面「新任务」栏里的输入框压在它之上，逐 Run 生效。
       composeOverrides: {
-        mcp,
+        mcp, dws,
         budgetOverrides: parseBudgetFlags(argv),
         ...(computerDriver ? { computer: { config: computerConfig, driver: computerDriver } } : {}),
         ...(cloudSandboxConfig ? { cloudSandbox: { config: cloudSandboxConfig } } : {}),

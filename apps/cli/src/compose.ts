@@ -60,6 +60,7 @@ import {
   type QuestionChannel,
   type FetchTransport,
 } from "@workagent/tools-common";
+import { CONFIG_FILENAME as DWS_CONFIG_FILE, createDws, isDwsTool, loadDwsBinding } from "@workagent/tools-dws";
 import type { McpRuntime } from "@workagent/tools-mcp";
 import {
   createComputerUse,
@@ -114,6 +115,11 @@ export const DEFAULT_STATE_DIR = ".workagent-state";
 export const MCP_CONFIG_FILE = "mcp.json";
 
 /** `.workagent-state/mcp.json` 的绝对路径。`--mcp-config` 可覆盖。 */
+export async function prepareDwsTools(path?: string): Promise<ReturnType<typeof createDws> | undefined> {
+  const binding = await loadDwsBinding(path ?? resolve(REPO_ROOT, DEFAULT_STATE_DIR, DWS_CONFIG_FILE), path !== undefined);
+  return binding && createDws(binding);
+}
+
 export function defaultMcpConfigPath(): string {
   return resolve(REPO_ROOT, DEFAULT_STATE_DIR, MCP_CONFIG_FILE);
 }
@@ -402,7 +408,7 @@ export function parseApprovalMode(raw: string | undefined): ApprovalMode {
     `--approval 只能是 confirm / default / auto，收到：${raw}\n` +
       `  confirm  每个需要审批的操作都问（读操作与 fetch_url 不问）\n` +
       `  default  workspace 内的写自动放行；IRREVERSIBLE 与 EXECUTE 逐次问（默认）\n` +
-      `  auto     一律自动批准，不会停下来问`,
+      `  auto     自动批准一般操作，要求逐次人工确认的工具仍会询问`,
   );
 }
 
@@ -518,7 +524,7 @@ export function parseBudgetFlags(argv: readonly string[]): Record<string, string
 export function describeModes(approval: ApprovalMode, privilege: ExecutionPrivilege): string {
   const a =
     approval === "AUTO"
-      ? "AUTO：一律自动批准，不会停下来问"
+      ? "AUTO：自动批准一般操作，逐次人工确认仍生效"
       : approval === "CONFIRM"
         ? "CONFIRM：每个需要审批的操作都问（读操作不问）"
         : "DEFAULT：workspace 内的写自动放行；IRREVERSIBLE（追加/删除）与 EXECUTE 逐次问";
@@ -545,7 +551,7 @@ export function fullAccessWarning(
   if (privilege !== "UNRESTRICTED") return undefined;
   return approval === "AUTO"
     ? "完全权限：AUTO ＋ UNRESTRICTED。模型发起的命令会直接作用在这台机器上，" +
-        "既没有沙箱、也没有人会被问一句 —— 此时没有任何闸门。"
+        "通用 shell 的写入和联网自动批准；专用工具明确要求的逐次确认仍生效。"
     : "UNRESTRICTED：沙箱不生效，run_shell 可写任意路径。唯一还在的闸门是审批和你本人。";
 }
 
@@ -862,6 +868,7 @@ export interface ComposeOptions {
    * 不传 = 没有 MCP，工具面就是 `DEFAULT_TOOLS`。
    */
   mcp?: McpRuntime;
+  dws?: ReturnType<typeof createDws>;
   /**
    * 本机 computer use（ADR-0013）。不传或 `level: "off"` = 不装任何 GUI 工具。
    *
@@ -1086,6 +1093,7 @@ export function compose(opts: ComposeOptions): Composed {
   // 启动值在打开数据库前校验。展示预算与创建新 Run 共用这一份基准。
   const startupBudgets = Object.freeze(applyBudgetOverrides(DEFAULT_BUDGETS, opts.budgetOverrides ?? {}));
   const toolNotices = [...(opts.mcp?.notices ?? [])];
+  if (opts.dws) toolNotices.push(opts.dws.notice);
 
   /**
    * 【定】MCP 的工具**追加在后面**，而不是让调用方自己拼进 `opts.tools`。
@@ -1126,6 +1134,7 @@ export function compose(opts: ComposeOptions): Composed {
   const tools = [
     ...localTools,
     ...(opts.mcp?.snapshots ?? []),
+    ...(opts.dws?.snapshots ?? []),
     ...(computer?.snapshots ?? []),
     ...(cloudSandbox?.snapshots ?? []),
   ];
@@ -1133,7 +1142,7 @@ export function compose(opts: ComposeOptions): Composed {
   // （RunSpec 冻结、ShellEffectResolver、启动横幅）读的必须是同一个变量。
   const executionPrivilege: ExecutionPrivilege = opts.executionPrivilege ?? "SANDBOXED";
   const systemPrompt =
-    (opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT) + (computer ? `\n\n${COMPUTER_USE_PROMPT}` : "");
+    [opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT, computer && COMPUTER_USE_PROMPT, opts.dws?.prompt].filter(Boolean).join("\n\n");
 
   const dbPath = opts.dbPath ?? workspaceStorage(opts.workspaceRoot).dbPath;
   const db = opts.sharedDb ?? openWorkspaceDb(dbPath);
@@ -1193,6 +1202,7 @@ export function compose(opts: ComposeOptions): Composed {
         ...(selectedMeasurements.size > 0 ? [new MicroCaseToolHandler()] : []),
         // 外部 MCP 工具带命名空间，由已建立的连接处理。
         ...(opts.mcp ? [opts.mcp.handler] : []),
+        ...(opts.dws ? [opts.dws.handler] : []),
         // computer use（ADR-0013）。`screenshot` / `computer` 两个名字不与任何包重名。
         ...(computer ? [computer.handler] : []),
         // 云沙箱（ADR-0016）。`cloud_shell` 不与任何包重名。
@@ -1225,6 +1235,7 @@ export function compose(opts: ComposeOptions): Composed {
            * 注册表按 `id@version` 查，一工具一条本来就是这套机制支持的用法。
            */
           ...(opts.mcp?.resolvers ?? new Map()),
+          ...(opts.dws?.resolvers ?? []),
           // computer use 的两个受信任 Resolver（住在 tools/computer，边界 15）。
           ...(computer?.resolvers ?? new Map()),
           // 云沙箱的受信任 Resolver（住在 tools/cloud-sandbox，边界 16）。
@@ -1240,6 +1251,7 @@ export function compose(opts: ComposeOptions): Composed {
           : []),
         // 如实 SKIPPED，不冒充核实过（见 ComputerVerifier）。
         ...(computer ? [computer.verifier] : []),
+        ...(opts.dws ? [opts.dws.verifier] : []),
         // 云沙箱：verify 一律 SKIPPED，但 observePre 按**本次调用开没开网**
         // 决定能不能观察（决 6：分支判据是 Action 级事实）。见 CloudSandboxVerifier。
         ...(cloudSandbox ? [cloudSandbox.verifier] : []),
@@ -1278,6 +1290,12 @@ export function compose(opts: ComposeOptions): Composed {
     // 【定】只比对，不顶替 —— §18.2 的分支判定读的永远是冻结的那份。
     currentToolSnapshots: tools,
     assertResumeTools(frozen) {
+      const prior = frozen.filter((t) => isDwsTool(t.definition.name));
+      const installed = opts.dws?.snapshots ?? [];
+      if (prior.length !== installed.length || prior.some((t) => !installed.some((n) => n.toolId === t.toolId && n.version === t.version))) {
+        throw new ResumeToolsetMismatchError("拒绝 resume：DWS 账号、模式、二进制或命令契约与冻结快照不一致，请恢复原配置或新建任务。");
+      }
+      try { opts.dws?.assertBinary(); } catch { throw new ResumeToolsetMismatchError("拒绝 resume：DWS 二进制已变更"); }
       const frozenIds = new Set(frozen.map((tool) => tool.toolId));
       // 模型请求来自当前装配，执行注册表来自冻结快照；增减测量工具都可能让二者分叉。
       const different = microCaseTools.filter(({ toolId }) =>

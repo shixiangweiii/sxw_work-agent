@@ -239,7 +239,7 @@ function renderService() {
     item(
       "审批",
       s.approvalModeId === "AUTO"
-        ? "AUTO（不会停下来问）"
+        ? "AUTO（逐次人工确认仍生效）"
         : s.approvalModeId === "CONFIRM"
           ? "需要审批的操作逐次确认"
           : "默认",
@@ -2908,6 +2908,10 @@ function approvalCard(p) {
    * 整份入参打出来、不挑字段：Atlas 不解析 MCP 的参数（那正是"换个 MCP
    * 只改配置"的代价），所以没有哪个字段能被认定为"关键字段"。
    */
+  if (a.humanApproval) {
+    card.appendChild(el("strong", { text: a.humanApproval.summary }));
+    card.appendChild(el("pre", { text: a.humanApproval.details.join("\n") }));
+  }
   if (a.externalArgs !== undefined) {
     card.appendChild(el("pre", { text: a.externalArgs }));
     card.appendChild(
@@ -2973,14 +2977,14 @@ function approvalCard(p) {
        * 【定】它只提升**这一个 Run**，不动全局档位。全局档位有它自己的
        * 开关，两个入口做同一件事迟早出现说不清的状态。
        */
-      el("button", {
+      ...(a.humanApproval ? [] : [el("button", {
         text: "批准，本次 Run 不再问",
         title:
           "只对这个 Run 生效、不落盘。之后的放行会记为 decidedBy=AUTO —— " +
           "与你亲手批准的那些在时间线上可以区分。",
         onclick: () =>
           answer(p.pendingId, { kind: "APPROVAL", approved: true, alwaysForRun: true }),
-      }),
+      })]),
       el("button", {
         class: "danger",
         text: "拒绝",
@@ -3253,7 +3257,7 @@ document.getElementById("approvalmode").addEventListener("change", async (ev) =>
     await api("/api/approval-mode", { method: "POST", body: { mode } });
     state.textContent =
       mode === "AUTO"
-        ? "已切到 AUTO：从下一次起不再询问（正在等的那一条仍需你处理）"
+        ? "已切到 AUTO。一般操作自动批准，要求逐次确认和正在等待的操作仍需处理。"
         : "审批档位已切到 " + mode;
     await refresh();
   } catch (err) {

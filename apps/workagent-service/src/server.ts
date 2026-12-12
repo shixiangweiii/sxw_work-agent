@@ -498,7 +498,7 @@ async function handle(
              */
             const p = host().pending().find((x) => x.pendingId === pendingMatch[1]);
             const elevate =
-              body["alwaysForRun"] === true && body["approved"] === true && p?.kind === "APPROVAL";
+              body["alwaysForRun"] === true && body["approved"] === true && p?.kind === "APPROVAL" && !p.approval?.humanApproval;
             /**
              * 【定】提升仍然**先于**应答（这一条第一版是对的，保留）：
              * 反过来写的话，被放行的这一次会先落进 `ApprovalDecided`，

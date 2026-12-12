@@ -51,7 +51,7 @@ export interface EffectScope {
    * 而这里要解析 —— inputs 要过读黑名单、outputs 要判边界。
    * 审批面要展示的是「哪些东西上云、跑什么、哪些东西回来、有没有网」。
    */
-  kind: "FILE" | "DIRECTORY" | "URL" | "PROCESS" | "EXTERNAL_TOOL" | "GUI" | "REMOTE_SANDBOX" | "NONE";
+  kind: "FILE" | "DIRECTORY" | "URL" | "PROCESS" | "EXTERNAL_TOOL" | "GUI" | "REMOTE_SANDBOX" | "EXTERNAL_ACCOUNT" | "NONE";
   /** 规范化语义对象，不以自由文本作为授权边界。 */
   value: string;
 }
@@ -72,6 +72,8 @@ export interface ResolvedEffect {
    * `policy.ts` 「让外发在 Trace 上可审计」这句话唯一的兑现处。
    */
   dataMovement?: DataMovementDescriptor;
+  /** 受信任解析器提供本次动作的完整确认内容，自动批准不满足此约束。 */
+  humanApproval?: { summary: string; details: string[] };
   riskFacts: string[];
   digest: string;
 }
@@ -329,6 +331,8 @@ export interface ToolDefinition {
    * ══════════════════════════════════════════════════════════════════════
    */
   haltsBatchOnFailure?: boolean;
+  /** 外部非幂等操作的结果无法核实时，在模型下一轮之前持久暂停。 */
+  pauseOnUncertainEffect?: boolean;
   /**
    * 这个工具作用于 **transcript 之外**的外部状态，resume 时 Atlas 核对不了它（ADR-0013）。
    *

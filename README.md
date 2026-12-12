@@ -91,6 +91,22 @@ MCP 工具档位只能来自人写的配置，不读取服务器自述的 `annot
 写出的相对路径文件仍落在原目录。CLI 会在单次命令结束时关闭 MCP。当前工具结果通道只接文本；
 image/resource 块不会进入上下文，但会明确提示模型发生了丢弃。
 
+### 本机钉钉待办（DWS CLI）
+
+在运行 Atlas 的 Mac 上登录 DWS。用 `command -v dws` 取得可执行文件绝对路径，用 `dws profile list -f json` 取得目标组织和用户的精确 `profile`。首个验收版本为 v1.0.69。将下面三个字段写到仓库的 `.workagent-state/dws.json`，也可通过 `--dws-config <path>` 为 CLI 或 Web 服务指定配置。
+
+```json
+{
+  "binaryPath": "/absolute/path/to/dws",
+  "profile": "<corpId>:<userId>",
+  "mode": "read"
+}
+```
+
+缺省关闭。启动时查本地版本、账号及已启用命令的契约。`read` 可查询本人今天到期的待办，例如“查询我今天到期的钉钉待办，在当前工作区生成 Markdown 摘要”。`read-write` 再开放给自己创建待办，支持带时区的截止时间。改配置后重启服务。一个服务使用一个钉钉账号，可切换本地工作区。恢复旧 Run 需要匹配原账号、工具集及二进制版本。
+
+DWS 在宿主机使用已登录的身份。这些专用工具约束自身调用，通用 shell 继续执行原审批与沙箱策略。任务 ID、标题、截止时间和状态可进入当前模型与本地请求审计。每次创建都有独立的确认卡，AUTO 模式也要人工批准。远端可能已创建而结果不明时，Run 显示 `RECOVERY_REQUIRED`，依据任务 ID 或钉钉客户端实际状态核实，再从 CLI 或 Web 选择继续或取消。继续不会重新提交旧的创建。
+
 ### 两条档位轴（ADR-0012）
 
 它们**正交**，各有一个参数，CLI 与界面同一套。
@@ -104,7 +120,7 @@ image/resource 块不会进入上下文，但会明确提示模型发生了丢�
 |---|---|
 | `default`（默认） | **自动放行** workspace 内、非 IRREVERSIBLE 的写；不可逆操作与 EXECUTE 仍逐次问 |
 | `confirm` | 每一个**需要审批的**操作都问（不做有限自动放行）。注意读操作与 `fetch_url` 在任何档位下都不问 —— 那是决 3 的设计，换来的是三条护栏 |
-| `auto` | 所有抵达审批器的操作自动批准，不会停下来问；Policy 的硬拒绝和沙箱边界不因此消失 |
+| `auto` | 一般操作自动批准；需要逐次人工确认的操作（如创建钉钉待办）仍询问，Policy 和沙箱边界仍生效 |
 
 | `--sandbox` | 含义 |
 |---|---|
@@ -119,7 +135,7 @@ AUTO 下 `ask_user` 直接走“无人回答、模型自己定”的正常降级
 `HUMAN`、`AUTO`、`AUTO_GRANT` 或 `UNDECLARED`，事后可区分。
 
 > **「完全权限」要同时打两个参数**（`--approval auto --sandbox off`），没有 `--yolo` 这种一键预设 ——
-> 两条闸门是分开拆的，那个决定应该有两个名字。此时**没有任何闸门**，启动横幅会红字说出来。
+> 两条闸门是分开拆的，那个决定应该有两个名字。启动横幅会提示通用 shell 的宿主权限。钉钉专用工具的写入继续逐次确认。
 
 > 未知参数一律报错，不维护已删除参数的别名或迁移分支。
 
@@ -249,12 +265,12 @@ RUNNING 敲一句话回车 = 插话；等审批时回车 = 应答；等接管时
 
 ---
 
-## 19 条验收脚本
+## 20 条验收脚本
 
 不写单测（D-25）。验收以**可运行脚本**交付，输出可读证据供人判断，与 Spike 0 的探针形态一致。
 
 ```bash
-npm run verify:all                 # 19 条脚本；每条打印可读证据与判据合计
+npm run verify:all                 # 20 条脚本；每条打印可读证据与判据合计
 ```
 
 | 脚本 | 挂了意味着 |
@@ -276,6 +292,7 @@ npm run verify:all                 # 19 条脚本；每条打印可读证据与�
 | `verify:computer` | ★ADR-0013：图像没进 `tool_result` 或无 vision 也发图、图像 token 算错、活图窗口逐张移出、坐标换算错、执行前复核 / 白名单 / 安全输入失守、失败后同批照常执行、审计落了图像字节、resume 不说「核对不了」；同批截图顶替了复核依据、审批批的应用与执行的应用不是同一个、取消之后照样投递、拖拽终点不比画面、审批只给半截文字、vision 改了照样 resume、助手重连吞掉响应；全程假驱动，不截真屏、不动鼠标 |
 | `verify:cloud` | 云沙箱的配置、出网约束、审批、执行或恢复观察失效（本地假池） |
 | `verify:model-audit` | 实际请求、SDK 解码 Provider 事件或独立错误没有落盘，或审计故障改变了 Run |
+| `verify:dws` | 本地假 DWS 的账号/命令契约、读写审批、回执或崩溃恢复失效 |
 | `verify:resource` | Resource 字节不保真、批量外置失效、二进制泄漏进模型轨道，或原样物化失去来源 |
 | `verify:scenarios` | 三个场景不再共用同一套工具（过拟合警报） |
 
@@ -338,12 +355,12 @@ tools/mcp/                   通用本地 stdio MCP 客户端；配置、生命�
 tools/computer/              ★ADR-0013。本机 computer use：工具定义、坐标换算与**全部判定**（TS）
   helper/                    Atlas GUI Helper（Swift，只供原语：截图、窗口表、区域比对、投递事件）
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root ＋ 终端入口 ＋ 19 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root ＋ 终端入口 ＋ 20 条验收脚本 ＋ 一次性探针
 apps/workagent-service/      ★阶段 4。Layer 2：投影 / Runtime Host / 三条人机通道 / HTTP ＋ SSE
 apps/workagent-ui/public/    ★阶段 4。Layer 1：**没有 src/、没有构建、没有一行 import**
 ```
 
-日常 CLI 和 Web 默认装配 5 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **14** 个，其他环境合计 **13** 个。按仓内每工具约 180 token 的估算，两档分别约为 2520 和 2340 token。启用 MCP、桌面或云沙箱会追加各自的工具。
+日常 CLI 和 Web 默认装配 5 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **14** 个，其他环境合计 **13** 个。按仓内每工具约 180 token 的估算，两档分别约为 2520 和 2340 token。启用 DWS、MCP、桌面或云沙箱会追加各自的工具。
 
 `append_log` 和 `slow_write` 由测量夹具显式装配。恢复时会核对这两件工具的选择是否与 Run 冻结时一致，并列出当前新增或缺少的工具。历史详情仍可查看，续跑可使用原测量装配或原版本。
 

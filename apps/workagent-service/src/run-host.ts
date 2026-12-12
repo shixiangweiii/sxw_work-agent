@@ -110,6 +110,7 @@ export interface RunHostOptions {
     | "budgetOverrides"
     | "computer"
     | "cloudSandbox"
+    | "dws"
   >;
 }
 

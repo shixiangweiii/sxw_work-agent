@@ -43,7 +43,9 @@ import {
   findUnpairedToolUses,
   makeActionFactEntry,
   makeRunFactsEntry,
+  priorToolCallIds,
   readActionPreFingerprints,
+  readReceipts,
   readRunFacts,
   type UnpairedToolUse,
 } from "../transcript/index.js";
@@ -334,7 +336,7 @@ export class HarnessRuntime {
      * 少了这道闸门，「停下来交用户决定」就只是停一次 —— 再调一次 resume()
      * 就会因为配对已补齐而径直进主循环，副作用状态仍然没人确认过。
      */
-    if (current === "RECOVERY_REQUIRED" && !opts.recoveryDecision) {
+    if (current === "RECOVERY_REQUIRED" && opts.recoveryDecision !== "ABORT" && opts.recoveryDecision !== "CONTINUE") {
       throw new Error(
         `Run ${runId} 停在 RECOVERY_REQUIRED：上次崩溃时有工具的副作用状态无法判定，` +
           `且它既不幂等也无法观察。\n` +
@@ -351,6 +353,7 @@ export class HarnessRuntime {
 
     try {
       const entries = await ports.transcript.readAll(runId);
+      const usedToolCallIds = priorToolCallIds(entries);
       const messages = await ports.transcript.rebuildMessages(runId);
       const lastSeq = await ports.transcript.lastSequence(runId);
 
@@ -534,7 +537,8 @@ export class HarnessRuntime {
       );
       const turn = messages[messages.length - 1]?.turn ?? 0;
 
-      let blocked = false;
+      let blocked = recoveryItems.some((item) => item.blocksRun);
+      let suspendFollowing = blocked;
       /** 阶段 2 的测量装置：本次 resume 各分支命中次数，累加到历史值上。 */
       const branchCounts: Record<string, number> = { ...(priorFacts?.resumeBranchCounts ?? {}) };
 
@@ -543,9 +547,21 @@ export class HarnessRuntime {
        */
       const preFingerprints = readActionPreFingerprints(entries);
 
+      const receipts = readReceipts(entries);
+      const snapshotFacts = (): ResumableRunFacts => ({
+        resumeBranchCounts: branchCounts, turnCount: priorFacts?.turnCount ?? turn,
+        consecutiveFailures: priorFacts?.consecutiveFailures ?? 0,
+        budgetUsage: priorFacts?.budgetUsage ?? emptyBudget(ports.clock.now()),
+        verifications, recoveryItems, artifactChecks, completionSignals, lastSequence,
+      });
       for (const u of unpaired) {
+        if (suspendFollowing) {
+          await appendAndPush([recoveryResult(u, "RECOVERY_REQUIRED")], turn);
+          continue;
+        }
         const def = registry.get(u.toolName)?.definition;
         const pre = preFingerprints.get(u.toolCallId);
+        const receipt = receipts.get(u.toolCallId);
         /**
          * ── §18.2 三条分支的判定（决 6 之后）────────────────────────────
          *
@@ -567,7 +583,7 @@ export class HarnessRuntime {
         const canObserve =
           !!def?.recoveryObservation &&
           typeof ports.verification.observePost === "function" &&
-          (!def.recoveryObservation.requiresPreFingerprint || pre !== undefined);
+          (!def.recoveryObservation.requiresPreFingerprint || pre !== undefined || receipt !== undefined);
 
         const branch: ResumeBranch = !def
           ? "UNKNOWN_TOOL"
@@ -587,6 +603,38 @@ export class HarnessRuntime {
           hasPreFingerprint: pre !== undefined,
         });
 
+        // 已提交的外部写只能按原回执核验。没有回执时，消息本身无法证明请求是否已发出。
+        if (def?.pauseOnUncertainEffect) {
+          const observed = receipt && await this.observe(
+            runId, def, u, interrupts.signal, spec.agentSpec.timezone,
+            executionPrivilegeOf(spec.agentSpec), receipt,
+          );
+          let result: ModelContent;
+          if (receipt && observed?.verification.status === "PASSED") {
+            verifications.push({ ...observed.verification, required: def.verification.requiredForSuccess });
+            result = {
+              type: "tool_result", toolCallId: u.toolCallId, isError: false,
+              content: JSON.stringify({
+                status: "RESUMED_OBSERVED_APPLIED", externalId: receipt.externalId, verified: true,
+              }),
+            };
+          } else {
+            blocked = true;
+            suspendFollowing = true;
+            const what = observed?.verification.detail ||
+              (receipt ? "待核实的外部回执 " + receipt.externalId : u.toolName + " 缺少可核实的回执");
+            const actionId = observed?.verification.actionId ?? asId<ActionId>(ports.ids.next("act"));
+            recoveryItems.push({ what, sideEffectState: "UNKNOWN", blocksRun: true, toolCallId: u.toolCallId, actionId });
+            verifications.push({
+              id: "ver_" + actionId, actionId, required: def.verification.requiredForSuccess,
+              mode: def.verification.mode, status: "SKIPPED", detail: what, at: ports.clock.now(),
+            });
+            result = recoveryResult(u, "RECOVERY_REQUIRED");
+          }
+          await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), ports.clock.now()));
+          await appendAndPush([result], turn);
+          continue;
+        }
         // ── 分支一：幂等或只读 → 真的重新执行一遍
         if (branch === "IDEMPOTENT_RETRY") {
           const batchGen = executeBatch([{ toolCallId: u.toolCallId, name: u.toolName, input: u.input }], {
@@ -707,19 +755,7 @@ export class HarnessRuntime {
         await appendAndPush([recoveryResult(u, branch)], turn);
       }
 
-      const facts: ResumableRunFacts = {
-        resumeBranchCounts: branchCounts,
-        turnCount: priorFacts?.turnCount ?? turn,
-        consecutiveFailures: priorFacts?.consecutiveFailures ?? 0,
-        budgetUsage: priorFacts?.budgetUsage ?? emptyBudget(ports.clock.now()),
-        verifications,
-        recoveryItems,
-        artifactChecks,
-        completionSignals,
-        // 交给 runLoop 接着用的高水位。少了它，runLoop 里的 emit 会从
-        // resumeFrom.lastSequence ?? 0 起算，恢复段的事件号又回到 1（D-2）。
-        lastSequence,
-      };
+      const facts = snapshotFacts();
 
       if (blocked) {
         /**
@@ -745,6 +781,10 @@ export class HarnessRuntime {
         return { terminal: { reason: "RECOVERY_REQUIRED", recoveryItems } };
       }
 
+      if (current === "RECOVERY_REQUIRED" && opts.recoveryDecision === "CONTINUE") {
+        // 先持久化人工销账。状态改为 RUNNING 后崩溃也不会复活已处理的阻塞项。
+        await ports.transcript.append(makeRunFactsEntry(runId, facts, ports.clock.now()));
+      }
       await this.setStatus(runId, "RUNNING");
 
       const gen = runLoop({
@@ -755,6 +795,7 @@ export class HarnessRuntime {
         approvalDecider: this.deps.approvalDecider,
         workspaceRoot: this.deps.workspaceRoot,
         initialMessages: messages,
+        usedToolCallIds,
         resumeFrom: facts,
       });
 
@@ -818,8 +859,10 @@ export class HarnessRuntime {
         createdAt: now,
         preparedAt: now,
       };
+      // 恢复回读同样可能遇到进程卡住或网络超时，沿用冻结的工具时限。
+      const stepMs = def.timeoutPolicy.timeoutMs;
       const ctx: ToolExecutionContext = {
-        signal,
+        signal: stepMs > 0 ? AbortSignal.any([signal, AbortSignal.timeout(stepMs)]) : signal,
         workspaceRoot: this.deps.workspaceRoot,
         onProgress: () => {},
         timezone,

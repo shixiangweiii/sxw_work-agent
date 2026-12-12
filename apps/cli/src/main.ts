@@ -15,6 +15,7 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ApprovalDecider,
   ApprovalDecision,
@@ -57,6 +58,7 @@ import {
   DEFAULT_STATE_DIR,
   defaultCloudSandboxConfigPath,
   defaultMcpConfigPath,
+  prepareDwsTools,
   describeModes,
   fullAccessWarning,
   parseApprovalMode,
@@ -130,6 +132,7 @@ interface Args {
    * （service 常驻，MCP 进程跨 Run 存活）。见 ADR-0011。
    */
   mcpConfig: string;
+  dwsConfig?: string;
   /**
    * `cloud-sandbox.json` 的路径（ADR-0016）。默认 `.workagent-state/cloud-sandbox.json`。
    *
@@ -241,6 +244,7 @@ function parseArgs(argv: string[]): Args {
     recoveryDecision: decision as Args["recoveryDecision"],
     recoveryNote: get("recovery-note"),
     endpoint,
+    dwsConfig: get("dws-config"),
     mcpConfig: get("mcp-config") ?? defaultMcpConfigPath(),
     cloudSandboxConfig: get("cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
     budgets: parseBudgetFlags(argv),
@@ -255,7 +259,7 @@ function parseArgs(argv: string[]): Args {
  * 注入点而不是 Runtime 内建的理由（V05 §14.3）：
  * 验收脚本必须能无人值守跑完。
  */
-function interactiveApproval(
+export function interactiveApproval(
   /**
    * 【定】档位是**读函数**，不是构造期的值（ADR-0012）。
    *
@@ -500,9 +504,13 @@ function interactiveApproval(
      * Web 侧 `scopeValue` 从阶段 4 收口起就是剥过的；两个入口的安全语义
      * 必须一致，否则「CLI 更不安全」这件事没有任何地方会说出来。
      */
+    if (e.humanApproval) {
+      console.log(forTerminal(e.humanApproval.summary));
+      for (const line of e.humanApproval.details) console.log("  " + forTerminal(line));
+    }
     const line = await stdin.askLine(
       `${prefix}  是否允许 ${a.toolName} 执行 ${e.effectType} → ${forTerminal(e.scope.value)} ？` +
-        `[y/N/a=本次 Run 不再问] `,
+        (e.humanApproval ? `[y/N] ` : `[y/N/a=本次 Run 不再问] `),
       signal,
     );
     if (line === undefined) {
@@ -532,7 +540,7 @@ function interactiveApproval(
      * 而这正是 ADR-0012 那条「事后可区分」的落点：人只看过这一条命令，
      * 后面那些他没看过。把两者记成同一种，等于宣称他逐条批准过全部。
      */
-    if (ans === "a" || ans === "all") {
+    if (!e.humanApproval && (ans === "a" || ans === "all")) {
       elevated.add(String(a.runId));
       console.log(
         `  \x1b[33m本次 Run 之后不再询问\x1b[0m（仅这个 Run，不落盘；` +
@@ -554,6 +562,7 @@ function interactiveApproval(
     const mode = approvalMode();
 
     // 逐 Run 的「不再问」等价于对这个 Run 临时进入 AUTO 档。
+    if (e.humanApproval) return ask(a, "\n");
     if (mode === "AUTO" || elevated.has(String(a.runId))) {
       const why = mode === "AUTO" ? "AUTO 档" : "本次 Run 已设为不再询问";
       // 【定】`scope.value` 含模型给的路径片段，**这里也要剥**（二次评审 P2-6）。
@@ -747,6 +756,7 @@ async function main(): Promise<void> {
    * 降级成"少几个工具"的失败形态特别难查：同一句任务昨天能开浏览器
    * 今天不能，而 Run 照常跑到底，最后告诉你"我访问不了那个页面"。
    */
+  const dws = await prepareDwsTools(args.dwsConfig);
   const mcp = await connectMcpServers({
     configPath: args.mcpConfig,
     workspaceRoot: args.workspace,
@@ -792,7 +802,7 @@ async function main(): Promise<void> {
 
   try {
     const composed = compose({
-      mcp,
+      mcp, dws,
       workspaceRoot: args.workspace,
       approvalDecider: interactiveApproval(
         () => args.approval,
@@ -972,7 +982,7 @@ async function main(): Promise<void> {
     }
     if (terminal.reason === "RECOVERY_REQUIRED") {
       console.log("需要人工确认后才能继续：");
-      for (const i of terminal.recoveryItems ?? []) console.log(`  - ${i.what}（${i.sideEffectState}）`);
+      for (const i of terminal.recoveryItems ?? []) console.log(`  - ${forTerminal(i.what)}（${i.sideEffectState}）`);
       console.log(
         `\n人工确认外部状态后，带决策继续：\n` +
           `  npm run dev -- --resume ${runId} --recovery-decision CONTINUE --recovery-note "..."\n` +
@@ -1168,7 +1178,7 @@ function readLastBudget(entries: TranscriptEntry[]): unknown {
   return readRunFacts(entries)?.budgetUsage ?? null;
 }
 
-main().catch((err) => {
+if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) main().catch((err) => {
   console.error(`\n命令执行失败：${(err as Error).message}`);
   process.exitCode = 1;
 });

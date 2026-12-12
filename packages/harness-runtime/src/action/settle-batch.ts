@@ -54,6 +54,7 @@ import type {
   ToolHandlerPort,
   VerificationPort,
 } from "../ports/index.js";
+import type { ActionReceipt } from "../transcript/index.js";
 import { ToolRegistry, validateAndNormalize, effectiveRedaction } from "../tool-runtime/index.js";
 import { evaluatePolicy } from "./policy.js";
 import type { ApprovalPolicySnapshot } from "../types/run.js";
@@ -82,6 +83,7 @@ export interface BatchDeps {
    * 「事实存在哪」这件事。它只负责说「这是一条事实」，落在哪由上层决定 ——
    * facade 的恢复路径与主循环用的是同一个回调、不同的取号器。
    */
+  recordReceipt?: (receipt: ActionReceipt) => Promise<void>;
   recordActionFact?: (fact: { toolCallId: string; toolName: string; fingerprint: unknown; at: number }) => Promise<void>;
   approvalPolicy: ApprovalPolicySnapshot;
   ids: IdGeneratorPort;
@@ -346,6 +348,7 @@ export async function* executeBatch(
       }
 
       // ── ④ Approval
+      let humanApproval: ToolExecutionContext["humanApproval"];
       if (verdict.decision === "REQUIRE_APPROVAL") {
         yield ev(deps, "ApprovalRequested", {
           actionId,
@@ -377,7 +380,15 @@ export async function* executeBatch(
           haltIfDeclared(def);
           continue;
         }
-        const decision = decisionGuarded.value;
+        const answer = decisionGuarded.value;
+        const invalidGrant = answer.approved && resolvedEffect.humanApproval &&
+          (answer.decidedBy !== "HUMAN" || digest(JSON.stringify(action.normalizedInput)) !== action.inputDigest);
+        if (!invalidGrant && answer.approved && answer.decidedBy === "HUMAN") {
+          humanApproval = { actionId, inputDigest: action.inputDigest };
+        }
+        const decision = invalidGrant
+          ? { approved: false, decidedBy: "UNDECLARED" as const, reason: "此动作需要对当前参数逐次人工批准" }
+          : answer;
         yield ev(deps, "ApprovalDecided", {
           actionId,
           approved: decision.approved,
@@ -503,8 +514,11 @@ export async function* executeBatch(
       const stepMs = snapshot.definition.timeoutPolicy.timeoutMs;
       const stepSignal =
         stepMs > 0 ? AbortSignal.any([deps.signal, AbortSignal.timeout(stepMs)]) : deps.signal;
+      const saveReceipt = deps.recordReceipt;
       const ctx: ToolExecutionContext = {
         signal: stepSignal,
+        humanApproval,
+        recordReceipt: saveReceipt && ((receipt) => saveReceipt({ ...receipt, toolCallId: call.toolCallId })),
         workspaceRoot: deps.workspaceRoot,
         onProgress: (n) => progressQueue.push(n),
         timezone: deps.timezone,
@@ -673,8 +687,10 @@ export async function* executeBatch(
       });
 
       if (outcome.sideEffectState === "UNKNOWN" || outcome.sideEffectState === "PARTIALLY_APPLIED") {
+        if (def.pauseOnUncertainEffect) skipRemaining = true;
         recoveryItems.push({
-          what: `${call.name} → ${resolvedEffect.scope.value}`,
+          what: def.pauseOnUncertainEffect ? (outcome.error?.safeMessage ?? `${call.name} 的外部结果未核实`) : `${call.name} → ${resolvedEffect.scope.value}`,
+          ...(def.pauseOnUncertainEffect ? { blocksRun: true } : {}),
           sideEffectState: outcome.sideEffectState,
           actionId,
           toolCallId: call.toolCallId,

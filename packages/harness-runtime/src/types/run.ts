@@ -337,6 +337,8 @@ export interface IncompleteItem {
 }
 
 export interface RecoveryItem {
+  /** 为 true 的恢复项在运行中也阻止发起下一次模型调用。 */
+  blocksRun?: boolean;
   what: string;
   sideEffectState: string;
   actionId?: ActionId;

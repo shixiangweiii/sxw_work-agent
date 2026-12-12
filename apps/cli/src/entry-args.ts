@@ -2,7 +2,7 @@ import { BUDGET_VALUE_FLAGS, budgetFlagHelp } from "./compose.js";
 
 /** start 和 resume 都能使用的运行配置。预算只在新 Run 生效。 */
 export const RUN_VALUE_FLAGS = [
-  "endpoint", "mcp-config", "cloud-sandbox-config", "approval", "sandbox", "computer", "computer-apps",
+  "endpoint", "mcp-config", "dws-config", "cloud-sandbox-config", "approval", "sandbox", "computer", "computer-apps",
 ] as const;
 
 interface EntryFlags {

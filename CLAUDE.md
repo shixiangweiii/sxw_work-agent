@@ -2246,7 +2246,7 @@ tools/computer/              ★ADR-0013。本机 computer use（@workagent/tool
   src/helper-driver.ts       open -n -g -a 启动助手（独立 TCC 身份）＋ 0700 目录里的 Unix socket
   helper/AtlasGUIHelper.swift  只供原语；投递前再判一次硬拒绝；LOCAL_PEERPID ＋ 看门狗
 cases/micro-cases/           只剩 append_log 与 slow_write —— **测量工具**，不是能力
-apps/cli/                    Composition Root（compose.ts）＋ 终端入口 ＋ 19 条验收脚本 ＋ 一次性探针
+apps/cli/                    Composition Root（compose.ts）＋ 终端入口 ＋ 20 条验收脚本 ＋ 一次性探针
   src/composite.ts           ★阶段 3。工具包组合器。【定】必须路由 Verifier 的**三个**方法
   src/stdin-channel.ts       ★阶段 3。**单一** readline，按「谁在等」分派三种语义
   src/trace/file-sink.ts     事件流落 JSONL（header / event / footer 三种行）

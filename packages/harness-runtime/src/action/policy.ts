@@ -121,7 +121,7 @@ export function evaluatePolicy(input: PolicyInput): PolicyVerdict {
     };
   }
 
-  if (approvalPolicy.requiresApprovalFor.includes(effect.effectType)) {
+  if (effect.humanApproval || approvalPolicy.requiresApprovalFor.includes(effect.effectType)) {
     return {
       decision: "REQUIRE_APPROVAL",
       reason:

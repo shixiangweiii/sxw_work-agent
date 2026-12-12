@@ -178,7 +178,8 @@ export class PendingHub {
        * （按钮点得动、状态也变了），只是审批照旧弹出来。
        */
       const mode = approvalMode();
-      if (mode === "AUTO" || isElevated(runId)) {
+      const human = action.resolvedEffect.humanApproval;
+      if (!human && (mode === "AUTO" || isElevated(runId))) {
         return {
           approved: true,
           reason: mode === "AUTO" ? "AUTO 档" : "本次 Run 已设为不再询问",
@@ -198,7 +199,7 @@ export class PendingHub {
        * **漏了这一处**；而这一处的字最终会原样出现在浏览器的审批卡上，
        * 也就是唯一一个用户真的会读到它的地方。
        */
-      const grant =
+      const grant = human ? { ok: false as const, why: "此动作需要对当前内容逐次确认" } :
         mode === "CONFIRM"
           ? { ok: false as const, why: "CONFIRM 档：每个需要审批的操作都问" }
           : autoGrant(action);
@@ -245,6 +246,7 @@ export class PendingHub {
           scopeValue: stripUnsafeDisplayChars(e.scope.value),
           reversibility: e.reversibility,
           why: grant.why,
+          ...(human ? { humanApproval: { summary: show(human.summary), details: human.details.map((line) => show(line)) } } : {}),
           /**
            * PROCESS scope 必须把命令原文带上（与 `main.ts` 同源）。
            * `scope.value` 对一条 shell 命令是**程序名集合**（§12.4 不以自由文本

@@ -327,6 +327,7 @@ export interface UiPending {
     effectType: string;
     scopeKind: string;
     scopeValue: string;
+    humanApproval?: { summary: string; details: string[] };
     reversibility: string;
     /** PROCESS scope 时的命令原文。见 `main.ts` 里 ANSI 伪造那段的同源理由。 */
     command?: string;

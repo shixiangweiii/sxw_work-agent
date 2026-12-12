@@ -90,6 +90,28 @@ export function readRunFacts(entries: TranscriptEntry[]): ResumableRunFacts | un
 /** ACTION_FACT 条目里标识「这条装的是执行前指纹」的判别键。 */
 export const ACTION_PRE_FINGERPRINT_KIND = "ACTION_PRE_FINGERPRINT";
 
+/** 执行后的外部回执与执行前指纹分开记录，存储格式都是 ACTION_FACT。 */
+export interface ActionReceipt {
+  toolCallId: string;
+  externalId: string;
+  identity: string;
+}
+
+export function makeReceiptEntry(runId: RunId, receipt: ActionReceipt, at: number): Omit<TranscriptEntry, "sequence"> {
+  return { runId, kind: "ACTION_FACT", meta: { metaKind: "EXTERNAL_RECEIPT", receipt }, createdAt: at };
+}
+
+export function readReceipts(entries: TranscriptEntry[]): Map<string, ActionReceipt> {
+  const receipts = new Map<string, ActionReceipt>();
+  for (const entry of entries) {
+    if (entry.kind === "ACTION_FACT" && entry.meta?.["metaKind"] === "EXTERNAL_RECEIPT") {
+      const receipt = entry.meta["receipt"] as ActionReceipt;
+      receipts.set(receipt.toolCallId, receipt);
+    }
+  }
+  return receipts;
+}
+
 export interface ActionPreFingerprint {
   toolCallId: string;
   toolName: string;
@@ -132,6 +154,20 @@ export function readActionPreFingerprints(
 }
 
 // ══════════════════════════════════════════════════ 未配对扫描
+
+/** 回执和执行前指纹都以 toolCallId 为键。扫描原始消息，避免 Compact 让旧 ID 再次可用。 */
+export function priorToolCallIds(entries: TranscriptEntry[]): Set<string> {
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== "MESSAGE" || !entry.message) continue;
+    for (const c of entry.message.content) {
+      if (c.type !== "tool_call") continue;
+      if (ids.has(c.toolCallId)) throw new Error("拒绝恢复：历史工具调用 ID 重复，无法判定回执归属。");
+      ids.add(c.toolCallId);
+    }
+  }
+  return ids;
+}
 
 export interface UnpairedToolUse {
   toolCallId: string;

@@ -244,6 +244,10 @@ export interface ToolHandlerPort {
 }
 
 export interface ToolExecutionContext {
+  /** 已取得外部回执时先落盘，再进行后续回读。调用方复用冻结身份核验。 */
+  /** 仅在这次动作的参数已获真人确认后签发，不从模型入参反序列化。 */
+  humanApproval?: { actionId: string; inputDigest: string };
+  recordReceipt?: (receipt: { externalId: string; identity: string }) => Promise<void>;
   signal: AbortSignal;
   workspaceRoot: string;
   onProgress(note: string): void;
