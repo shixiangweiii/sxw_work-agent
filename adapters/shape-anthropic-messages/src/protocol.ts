@@ -26,7 +26,7 @@ import type {
   RuntimeErrorRecord,
   TokenCount,
 } from "@workagent/harness-runtime";
-import { makeError, renderToolResultForModel } from "@workagent/harness-runtime";
+import { isThinkingEffort, makeError, renderToolResultForModel } from "@workagent/harness-runtime";
 import { readAnthropicErrorFacts, type AnthropicErrorFacts } from "./error-facts.js";
 
 export interface AnthropicProtocolDeps {
@@ -84,6 +84,16 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
       messages,
       stream: true,
     };
+
+    // 仅映射明确支持的参数，不能把整份参数表展开覆盖 tools / messages。
+    const effort = frame.modelParameters?.thinkingEffort;
+    if (effort !== undefined) {
+      if (!this.profile.protocol.supportsThinkingEffort || !isThinkingEffort(effort)) {
+        throw new Error("当前能力声明与冻结的思考档位不匹配");
+      }
+      body.thinking = { type: effort === "off" ? "disabled" : "enabled" };
+      if (effort !== "off") body.output_config = { effort };
+    }
 
     // 仅总结的授权只覆盖一次文字答复。计数请求同样不能声明工具。
     if (!frame.summaryOnly && frame.toolSnapshots.length > 0) {
@@ -197,7 +207,9 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
     }
 
     // 端点要求推理块必须存在时，检查每个含 tool_call 的 assistant 回合是否带了块。
-    if (this.profile.context.reasoningBlockRule !== "DROPPABLE") {
+    // 明确关闭思考的 Run 没有推理块可回传。工具配对仍照常检查，其他档位继续原样回传。
+    const thinkingDisabled = this.profile.protocol.supportsThinkingEffort && frame.modelParameters?.thinkingEffort === "off";
+    if (!thinkingDisabled && this.profile.context.reasoningBlockRule !== "DROPPABLE") {
       const assistantTurns = groupAssistantTurns(frame.items);
       for (const turn of assistantTurns) {
         const hasToolCall = turn.some((i) => i.content?.type === "tool_call");

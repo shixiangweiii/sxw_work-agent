@@ -218,7 +218,7 @@ async function handle(
     return;
   }
 
-  // 审批预期值只用于核对，改变审批方式必须走独立命令。取消和插话只核对项目。
+  // 审批预期值只用于核对，改变审批方式必须走独立命令。取消、停止进程和插话只核对项目。
   function checkCommand(body: Record<string, unknown>, checkMode = true): void {
     if (typeof body.activeWorkspaceId !== "string") throw new InvalidCommand("缺少当前项目编号。");
     if (body.activeWorkspaceId !== workspaces.activeEntry()?.id) {
@@ -357,7 +357,7 @@ async function handle(
 
     // 慢请求读完请求体后再选定 Host，后续使用同一实例，避免跨工作区检查后再取另一个 Host。
     const body = req.method === "POST" ? await readJsonBody(req) : {};
-    if (req.method === "POST") checkCommand(body, rest !== "/interject" && rest !== "/cancel");
+    if (req.method === "POST") checkCommand(body, !["/interject", "/cancel", "/stop-job"].includes(rest));
     const owner = await runHostFor(runId);
     if (!owner) return;
     if (req.method === "GET" && rest === "") {
@@ -452,6 +452,15 @@ async function handle(
       return;
     }
 
+    if (req.method === "POST" && rest === "/stop-job") {
+      if (typeof body.jobId !== "string" || !isSafeId(body.jobId)) {
+        throw new InvalidCommand("进程句柄无效。");
+      }
+      owner.stopJob(runId, body.jobId);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (req.method === "POST" && rest === "/interject") {
       const text = typeof body.text === "string" ? body.text.trim() : "";
       if (!text) {
@@ -499,16 +508,16 @@ async function handle(
       body.budgets as Record<string, unknown> | undefined,
       { mode: body.budgetMode as "UNLIMITED" | "STANDARD" | undefined, guardFailures: body.guardFailures as boolean | undefined },
     ));
-    let endpoint;
+    let selection;
     if (body["modelSelection"] !== undefined) {
       try {
-        endpoint = host().selectModel(body["modelSelection"]);
+        selection = host().selectModel(body["modelSelection"]);
       } catch (error) {
         sendJson(res, 400, { error: (error as Error).message });
         return;
       }
     }
-    const r = await host().startRun(task, { endpoint, meeting, conversationId, appBudget });
+    const r = await host().startRun(task, { ...selection, meeting, conversationId, appBudget });
     sendJson(res, 200, r);
     return;
   }

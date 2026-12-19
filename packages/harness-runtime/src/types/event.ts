@@ -122,10 +122,10 @@ export type RunEvent =
    */
   | Ev<"ApprovalDecided",
       { actionId: ActionId; approved: boolean; reason?: string; decidedBy: ApprovalDecidedBy }>
-  | Ev<"AttemptStarted", { actionId: ActionId; toolName: string }>
+  | Ev<"AttemptStarted", { actionId: ActionId; toolName: string; description?: string; timeoutMs?: number }>
   | Ev<"AttemptCompleted",
       { actionId: ActionId; status: string; sideEffectState: string; durationMs: number }>
-  | Ev<"ToolProgress", { actionId: ActionId; note: string }>
+  | Ev<"ToolProgress", { actionId: ActionId; note: string; kind?: import("../ports/index.js").ProgressKind; reportedAt: number }>
   /**
    * 人工接管的等待段（阶段 3 S10，§20）。
    *

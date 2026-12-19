@@ -121,17 +121,73 @@ async function web() {
     verdict(bad.status === 400 && next.status === "COMPLETED" && once(follow, second) && !follow.includes(body) &&
       next.turns[0]?.frame?.skills?.active[0]?.source === "user",
     "B3 未知点名拒绝，追问首帧只加载新点名的技能，旧 Run 的激活不跨任务继承");
+    const manifest = join(guide, "SKILL.md");
+    const byPath = await submit(`核对记录\r\n使用技能：${manifest}\r\n保留来源\n使用技能: ${manifest}`, first.conversationId);
+    const chosen = byPath.turns[0]?.frame?.skills?.active;
+    const request = JSON.stringify(provider.messageBodies.at(-1));
+    fact("按清单路径点名的首帧", chosen?.map(({ name, source }) => name + "/" + source));
+    // B4 令 catalog.nameForManifest 始终返回 undefined。
+    verdict(byPath.status === "COMPLETED" && chosen?.length === 1 && chosen[0]?.source === "user" &&
+      chosen[0].name === "brief" && once(request, body) && !request.includes(secret) && !request.includes(data),
+    "B4 追问正文中的独立点名行激活已登记的同一清单，首帧有且仅有一份脱敏指导");
+    const examples = [
+      `请解释使用技能：${manifest}`, `使用技能：${join(ws.root, "unregistered/brief/SKILL.md")}`,
+      `使用技能：${guide}/../brief/SKILL.md`, `使用技能：${ref}`,
+      "~~~text", `使用技能：${manifest}`, "~~~",
+    ].join("\n");
+    const ordinary = await submit(examples);
+    const ordinaryRequest = JSON.stringify(provider.messageBodies.at(-1));
+    // B5 删除 manifestSelections 中的 if (fence) continue。
+    verdict(ordinary.task === examples && !ordinary.turns[0]?.frame?.skills?.active.length &&
+      !ordinaryRequest.includes(body) && ordinaryRequest.includes(manifest),
+    "B5 示例代码、普通路径引用、同名外部包、穿越路径和资源文件均不激活，任务原文保留");
     const other = await http<{ workspace: UiWorkspace }>("/api/workspaces", { path: join(ws.root, "other") });
     const moved = await http("/api/workspaces/" + other.data.workspace.id + "/activate", {});
     await submit(task);
-    // B4 去掉 workspace-hosts.ts 对启动目录的 realPath 校验。
+    // B6 去掉 workspace-hosts.ts 对启动目录的 realPath 校验。
     verdict(moved.status === 200 && !service.host.info().skills &&
       !/activate_skill|read_skill_resource|选择标记/.test(JSON.stringify(provider.messageBodies.at(-1))),
-    "B4 其他工作区没有继承目录、技能工具或模型提示");
+    "B6 其他工作区没有继承目录、技能工具或模型提示");
   } finally {
     await service.close();
     await closeServer(provider.server);
   }
+}
+
+function coverage() {
+  section("E. 日志排查技能，离线检查样本覆盖、范围与计数下界");
+  const catalog = prepareSkills(join(REPO_ROOT, "examples/skills"));
+  const script = catalog.read("log-investigation", "scripts/coverage.mjs");
+  const path = join(ws.root, "coverage.mjs");
+  writeFileSync(path, script.bytes);
+  const from = 1_800_000_000;
+  const command = (rows: string[], ...args: string[]) => spawnSync(process.execPath, [
+    path, "--from", String(from), "--to", String(from + 360), "--unit", "example", ...args,
+  ], { encoding: "utf8", timeout: 10_000, input: rows.join("\n") });
+  const samples = Array.from({ length: 4_000 }, (_, i) => JSON.stringify({
+    time: from + i % 18, unit: "example", eventId: `event-${i}`, message: secret,
+  }));
+  const capped = command(samples, "--limit", "4000");
+  fact("触顶样本", capped.stdout.trim());
+  // E1 将脚本中的 inputRows >= limit 改成 inputRows > limit。
+  verdict(capped.status === 0 && !capped.stderr && isDeepStrictEqual(JSON.parse(capped.stdout), {
+    inputRows: 4000, invalidRows: 0, outsideWindow: 0, unknownUnit: 0, otherUnit: 0, matchedRows: 4000,
+    windowSeconds: 360, observedSeconds: 18, firstTime: from, lastTime: from + 17,
+    distinctEventIds: 4000, reachedSampleLimit: true, exactTotalKnown: false,
+  }), "E1 六分钟请求只覆盖 18 个秒点，标注采样触顶与总数未知，不回显原文或标识符");
+  const mixed = command([
+    samples[0]!, samples[0]!, JSON.stringify({ time: String(from + 359), contents: { unit: "example" } }),
+    JSON.stringify({ time: from + 360, unit: "example" }), JSON.stringify({ time: from, unit: "other" }),
+    JSON.stringify({ time: from, unit: "example", contents: { unit: "other" } }), JSON.stringify({ time: from }),
+    JSON.stringify({ time: null, unit: "example" }), "malformed-" + secret,
+  ]);
+  fact("跨单元、缺失字段和重复", mixed.stdout.trim());
+  // E2 将 time >= to 改成 time > to。
+  verdict(mixed.status === 0 && !mixed.stderr && isDeepStrictEqual(JSON.parse(mixed.stdout), {
+    inputRows: 9, invalidRows: 2, outsideWindow: 1, unknownUnit: 2, otherUnit: 1, matchedRows: 3,
+    windowSeconds: 360, observedSeconds: 2, firstTime: from, lastTime: from + 359,
+    distinctEventIds: 1, reachedSampleLimit: null, exactTotalKnown: false,
+  }), "E2 左闭右开，缺失或冲突的单元单列，保留空白时段，重复与缺失 ID 不抬高下界");
 }
 
 async function permissions() {
@@ -288,4 +344,5 @@ await runVerify(async () => {
   await web();
   await permissions();
   await recovery();
+  coverage();
 }, ws.cleanup);

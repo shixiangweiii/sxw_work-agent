@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  asId, executionPrivilegeOf, readBudgetLimits, readRunFacts,
+  asId, executionPrivilegeOf, isThinkingEffort, readBudgetLimits, readRunFacts,
   type RecoveryItem, type RunEvent, type RunId, type RunSnapshot, type TranscriptEntry,
 } from "@workagent/harness-runtime";
 import { isInsideWorkspace, openSingleLinkFile } from "@workagent/tools-common";
@@ -21,6 +21,7 @@ export class RunHistory {
     private readonly source: Pick<Composed, "ports" | "runtime">,
     private readonly opts: Pick<RunHostOptions, "workspaceRoot" | "traceDir" | "modelAuditDir">,
     private readonly runs: ReadonlyMap<string, Recent>,
+    private readonly liveRuntime?: (runId: string) => Composed["runtime"] | undefined,
   ) {}
 
   traceFileFor(runId: string): string {
@@ -35,7 +36,7 @@ export class RunHistory {
     const transcript = this.source.ports.transcript;
     const entries = recentTurns && transcript.readForInspection
       ? await transcript.readForInspection(id) : await transcript.readAll(id);
-    const snapshot = await this.source.runtime.inspect(id, entries);
+    const snapshot = await this.inspectFor(runId, entries);
     if (!snapshot) return undefined;
 
     const live = this.runs.get(runId);
@@ -63,6 +64,7 @@ export class RunHistory {
     const turns = projectTurns({ entries: visible, events: firstStart < 0 ? [] : events.slice(firstStart) });
 
     const status = snapshot.status;
+    const effort = spec.agentSpec.model.parameters.thinkingEffort;
     // CANCELLED 可以继续。运行中和待核实的段都没有结算，不能把旧段的结果呈现为本段结果。
     const settled = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
     // 暂停后可改用 CLI 执行后续段，旧 Web 缓冲的取消结果必须让位给最新 footer。
@@ -90,6 +92,7 @@ export class RunHistory {
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
       liveInThisProcess: this.runs.get(runId)?.segmentActive === true,
+      jobs: snapshot.jobs,
       snapshot: {
         turnCount: snapshot.turnCount,
         consecutiveFailures: snapshot.consecutiveFailures,
@@ -110,6 +113,7 @@ export class RunHistory {
         origin: spec.origin.kind,
         endpointId: String(spec.agentSpec.model.endpointId),
         modelId: spec.agentSpec.model.modelId,
+        thinkingEffort: isThinkingEffort(effort) ? effort : undefined,
         endpointProfileRef: spec.agentSpec.model.endpointProfileRef,
         timezone: spec.agentSpec.timezone,
         // 历史执行使用冻结的权限。
@@ -166,8 +170,9 @@ export class RunHistory {
     return this.source.ports.transcript.readAll(asId<RunId>(runId));
   }
 
-  inspectFor(runId: string): Promise<RunSnapshot | undefined> {
-    return this.source.runtime.inspect(asId<RunId>(runId));
+  inspectFor(runId: string, entries?: TranscriptEntry[]): Promise<RunSnapshot | undefined> {
+    // 各端点共用 SQLite，但作业句柄只存在于本次执行所选端点的 Runtime。
+    return (this.liveRuntime?.(runId) ?? this.source.runtime).inspect(asId<RunId>(runId), entries);
   }
 
   /** 原始 trace 行（Trace Inspector）。读不到就返回空 —— 不是错误。 */

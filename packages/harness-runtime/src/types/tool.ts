@@ -236,6 +236,10 @@ export interface JsonSchemaProperty {
  * 真要做它们时，第一步是写消费者，不是补声明。
  */
 export interface ToolDefinition {
+  /** 只有当前工具集同时装配控制端时才允许让出执行。 */
+  backgroundControl?: string;
+  defaultTimeoutMs?: number;
+  maxTimeoutMs?: number;
   id: ToolId;
   version: string;
   name: string;
@@ -392,8 +396,8 @@ export interface ExecutionAttempt {
   actionId: ActionId;
   startedAt: Timestamp;
   finishedAt?: Timestamp;
-  /** 【定】只有这两个有写入点。执行要么跑完了要么没跑成，没有第三种记录。 */
-  status: "SUCCEEDED" | "FAILED";
+  /** YIELDED 表示控制权已交还，命令尚未收取终态。 */
+  status: "SUCCEEDED" | "FAILED" | "YIELDED";
   sideEffectState: SideEffectState;
   error?: RuntimeErrorRecord;
 }
@@ -549,3 +553,11 @@ export type UnmetCause =
  *
  * 对比 `CANCELLED`：那一个有**今天就走得到**的路径，所以它是接线，不是删除。
  */
+
+/** 执行工具和在途展示须采用同一超时边界，不能把步骤兜底当成进程超时。 */
+export function effectiveTimeoutMs(def: ToolDefinition, value: unknown): number {
+  if (def.defaultTimeoutMs === undefined) return def.timeoutPolicy.timeoutMs;
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.min(Math.floor(value), def.maxTimeoutMs ?? def.timeoutPolicy.timeoutMs)
+    : def.defaultTimeoutMs;
+}

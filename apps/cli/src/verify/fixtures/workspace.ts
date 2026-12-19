@@ -1,6 +1,6 @@
 /**
  * 前台验收使用真实回环服务、SQLite、SSE、对话及审批。只有模型按请求内容回答，
- * 不读取网络。工具只开放临时项目内的受控写入和人机通道，不启动 MCP / 桌面等进程。
+ * 不读取网络。仅自动验收可选启用固定的本地慢命令，演示入口不提供 shell。
  */
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -26,10 +26,12 @@ const report = [
   "- [ ] 周五提交上线清单",
 ].join("\n");
 
-type Block = { type: string; text?: string; name?: string; is_error?: boolean };
+type Block = { type: string; text?: string; name?: string; content?: string; is_error?: boolean };
 
 class WorkspaceModel implements ModelPort {
   private sequence = 0;
+
+  constructor(private readonly slowCommand: boolean) {}
 
   async countTokens(): Promise<number> {
     return 150;
@@ -47,8 +49,21 @@ class WorkspaceModel implements ModelPort {
       toolCalls.push({ name, input, toolCallId: "browser_" + ++this.sequence });
     };
     let text: string;
+    if (this.slowCommand && blocks.some((b) => b.text?.includes("长命令动态测试"))) {
+      const result = blocks.findLast((b) => b.type === "tool_result")?.content ?? "";
+      if (!previous) {
+        text = "";
+        call("run_shell", {
+          command: "printf sample; sleep 30", description: "等待本地样本", timeout_ms: 60_000, yield_time_ms: 25_000,
+        });
+      } else if (previous === "run_shell" && result.includes("INTERJECTION")) {
+        text = "已收到补充说明，继续观察原进程。";
+        call("manage_process", { action: "wait", process_id: JSON.parse(result).processId });
+      } else {
+        text = result.includes("TOOL_SHELL_CANCELLED") ? "进程已停止，本轮继续。" : "未收到单进程停止回执。";
+      }
     // 第一次写入后停在人工接手处，便于第二个视图观察并撤销临时授权。
-    if (blocks.some((b) => b.text?.includes("临时批准测试"))) {
+    } else if (blocks.some((b) => b.text?.includes("临时批准测试"))) {
       if (!previous) {
         text = "准备第一次写入。";
         call("write_file", { path: "first.txt", content: "第一次" });
@@ -101,7 +116,7 @@ class WorkspaceModel implements ModelPort {
   }
 }
 
-export async function workspaceFixture(endpoint: "deepseek" | "bailian" = "bailian") {
+export async function workspaceFixture(endpoint: "deepseek" | "bailian" = "bailian", slowCommand = false) {
   const { root, cleanup } = tempWorkspace();
   const service = await startService({
     workspaceRoot: join(root, "日常办公"),
@@ -112,8 +127,9 @@ export async function workspaceFixture(endpoint: "deepseek" | "bailian" = "baili
     }, { textOnly: true }),
     approvalMode: "CONFIRM",
     composeOverrides: {
-      modelPortOverride: new WorkspaceModel(),
-      tools: DEFAULT_TOOLS.filter((t) => ["write_file", "ask_user", "request_handoff"].includes(t.definition.name)),
+      modelPortOverride: new WorkspaceModel(slowCommand),
+      tools: DEFAULT_TOOLS.filter((t) => ["write_file", "ask_user", "request_handoff"].includes(t.definition.name)
+        || (slowCommand && ["run_shell", "manage_process"].includes(t.definition.name))),
     },
   }).catch((err) => {
     cleanup();

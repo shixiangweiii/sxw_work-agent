@@ -31,6 +31,7 @@ interface RunBatchContext {
   approvalDecider: ApprovalDecider;
   workspaceRoot: string;
   signal: AbortSignal;
+  jobs?: import("./jobs.js").SegmentJobs;
   evidence: Evidence;
   lastSequence: number;
   onEvent(event: RunEvent): Promise<void> | void;
@@ -46,7 +47,7 @@ export async function* executeRunBatch(
   const now = () => ports.clock.now();
   let sequence = ctx.lastSequence;
   const batch = executeBatch(calls, {
-    runId, invocationId, registry, signal, approvalDecider, workspaceRoot, now,
+    jobs: ctx.jobs, runId, invocationId, registry, signal, approvalDecider, workspaceRoot, now,
     skillSnapshots: agentSpec.skillSnapshots,
     activeSkills: agentSpec.skillSnapshots?.length
       ? [...(ctx.spec.input.explicitSkills ?? []), ...modelSkills(ctx.messages)] : [],

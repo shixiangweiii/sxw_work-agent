@@ -27,6 +27,7 @@ import { imageDimensions, isModelImageMediaType, renderToolResultForModel } from
 import { estimateImageTokens } from "../model/capability/profile-loader.js";
 
 export interface CompileDeps {
+  modelParameters?: ContextFrame["modelParameters"];
   protocol: ModelProtocolPort;
   ids: IdGeneratorPort;
   policy: ContextBudgetPolicy;
@@ -549,6 +550,7 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
     invocationId: asId<ModelInvocationId>(deps.ids.next("inv")),
     endpointProfileVersion: `${deps.protocol.profile.id}@${deps.protocol.profile.observedAt}`,
     items,
+    modelParameters: deps.modelParameters,
     toolSnapshots: deps.toolSnapshots,
     fixedOverheadTokens: deps.fixedOverheadTokens,
     // 【定】必须同时覆盖推理与正文 —— 实测推理可以吃光整个输出预算，

@@ -1,5 +1,5 @@
 /**
- * 批结算后判断是否在重复。只使用工具结果，不把延迟排空的进度事件或模型自述当作进展。
+ * 批结算后判断是否在重复。只使用工具结果，不把心跳或模型自述当作进展。
  * 这里只判断可观测的短循环。任务是否完成仍由独立的验证与交付物事实决定。
  */
 import type { BatchOutcome } from "../action/settle-batch.js";
@@ -46,7 +46,12 @@ export class ProgressGuard {
   }
 
   observeBatch(outcome: BatchOutcome, registry: ToolRegistry): ProgressCheckpoint {
-    const samples = outcome.batch.actions.map((action) => {
+    // 等待同一作业时，相同入参和静默输出是正常的。仅豁免确实仍在等待的操作。
+    const waiting = new Set(outcome.attempts.filter((a) => a.status === "YIELDED").map((a) => a.actionId));
+    const observed = outcome.batch.actions.filter((a) =>
+      !waiting.has(a.id) || registry.get(a.toolName)?.definition.backgroundControl);
+    if (waiting.size && !observed.length && !outcome.rejectedInputs.length) return this.state;
+    const samples = observed.map((action) => {
       const def = registry.get(action.toolName)!.definition;
       const result = outcome.results[action.batchIndex];
       const ok = result?.type === "tool_result" && !result.isError;

@@ -130,7 +130,7 @@ function renderToolActivity(box, head, e, expanded) {
   if (e.effect) head.appendChild(el("span", { class: "chip", text: e.effect }));
   if (e.status) {
     head.appendChild(
-      el("span", { class: "chip " + (e.status === "SUCCEEDED" ? "ok" : "bad"), text: e.status }),
+      el("span", { class: "chip " + (e.status === "SUCCEEDED" ? "ok" : e.status === "YIELDED" ? "" : "bad"), text: e.status }),
     );
   }
   if (e.sideEffectState) head.appendChild(el("span", { class: "chip", text: "副作用 " + e.sideEffectState }));
@@ -210,6 +210,10 @@ function renderToolActivity(box, head, e, expanded) {
     details.appendChild(
       el("pre", { class: e.resultIsError ? "bad" : "", text: truncate(e.result, 8000) }),
     );
+  }
+  if (e.jobCloseout) {
+    details.appendChild(el("p", { text: "段结束时收回 · 模型未收取 · " + e.jobCloseout.outcome }));
+    details.appendChild(el("pre", { text: e.jobCloseout.preview }));
   }
   box.appendChild(details);
 }

@@ -220,6 +220,13 @@ export function discoverSkills(root: string, redaction: RedactionPort) {
   const { byName, notices } = scan(base, redaction);
   const snapshots = [...byName.values()].map(({ snapshot }) => structuredClone(snapshot));
   const frozen = JSON.stringify(snapshots);
+  // 用户指定的根和它的真实路径都可能出现（如 macOS 的 /tmp）。只索引已审核的包，
+  // 不对任务中的路径做 resolve、realpath 或读取，也不按目录名猜测技能身份。
+  const manifests = new Map<string, string>();
+  for (const [name, { dir }] of byName) {
+    manifests.set(join(dir, "SKILL.md"), name);
+    manifests.set(resolve(root, basename(dir), "SKILL.md"), name);
+  }
 
   // 重新检查整个包，返回的字节来自刚才核对过的同一次读取，避免校验后再打开文件。
   function current(name: string, path?: string) {
@@ -235,6 +242,9 @@ export function discoverSkills(root: string, redaction: RedactionPort) {
   return {
     snapshots,
     notices,
+    nameForManifest(path: string): string | undefined {
+      return manifests.get(path);
+    },
     activate(name: string): SkillActivation {
       const { snapshot, text } = current(name);
       return { name, digest: snapshot.digest, text };

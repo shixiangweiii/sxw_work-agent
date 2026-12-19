@@ -42,6 +42,8 @@ export function parseProfile(raw: Record<string, unknown>): EndpointCapabilityPr
     throw new Error("端点能力声明的 shape 必须是 ANTHROPIC_MESSAGES");
   }
 
+  const effort = (raw.protocol as Record<string, unknown> | undefined)?.supportsThinkingEffort;
+  if (effort !== undefined && typeof effort !== "boolean") throw new Error("supportsThinkingEffort 必须是布尔值");
   const tokens = raw["tokens"] as Record<string, unknown>;
   const usageFieldMap = tokens?.["usageFieldMap"];
   if (!usageFieldMap || typeof usageFieldMap !== "object" || Array.isArray(usageFieldMap)) {
@@ -239,6 +241,7 @@ function behaviorFingerprint(p: EndpointCapabilityProfile): string {
   const behavior = {
     shape: p.shape,
     protocol: {
+      supportsThinkingEffort: p.protocol.supportsThinkingEffort,
       validatesToolResultPairing: p.protocol.validatesToolResultPairing,
       honorsDisableParallelToolCalls: p.protocol.honorsDisableParallelToolCalls,
     } satisfies ProtocolEnforcement,

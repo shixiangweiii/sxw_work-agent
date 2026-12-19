@@ -226,3 +226,36 @@ details[open] > summary > .rv-caret { transform: rotate(90deg); }
 .rv-debug { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: -10px; }
 .rv-debug button { color: var(--accent); font-family: ui-monospace, monospace; }
 .rv-debug button:hover { text-decoration: underline; }
+
+.rv-live {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 14px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.rv-live-row + .rv-live-row { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; }
+.rv-live-title, .rv-live-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.rv-live-title strong { color: var(--text); font-weight: 600; }
+.rv-live-title > svg { color: var(--accent); }
+.rv-live-title button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-inline-start: auto;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.rv-live-title button:hover { background: var(--hover); }
+.rv-live-row p { margin-top: 4px; white-space: pre-wrap; }
+.rv-live-meta:not(:empty) { margin-top: 4px; font-size: 12px; }
+@media (prefers-reduced-motion: no-preference) {
+  .rv-live-title > .lucide-loader-circle { animation: rv-spin 1.1s linear infinite; }
+}

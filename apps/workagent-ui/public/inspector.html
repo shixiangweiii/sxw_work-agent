@@ -51,6 +51,12 @@
           <select id="skill-insert" aria-label="选择技能" hidden></select>
           <label for="runmodel" class="inline">本次任务模型</label>
           <select id="runmodel" aria-describedby="runmodelinfo" required></select>
+          <label id="effort-choice" hidden>思考档位
+            <select id="run-effort">
+              <option value="off">关闭</option><option value="low">低</option>
+              <option value="high" selected>高（默认）</option><option value="max">最大</option>
+            </select>
+          </label>
           <p class="hint" id="runmodelinfo" aria-live="polite"></p>
           <!--
             审批档位（ADR-0012）。

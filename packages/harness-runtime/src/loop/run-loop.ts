@@ -167,6 +167,7 @@ export async function* runLoop(
   const snapshotFacts = (
     checkpoint: Pick<LoopState, "turnCount" | "budgetUsage" | "consecutiveFailures"> = state,
   ): ResumableRunFacts => ({
+    pendingJobs: interrupts.jobs.pending(),
     turnCount: checkpoint.turnCount,
     consecutiveFailures: checkpoint.consecutiveFailures,
     budgetUsage: checkpoint.budgetUsage,
@@ -201,11 +202,24 @@ export async function* runLoop(
     };
   }
 
+  async function closeJobs() {
+    recoveryItems.push(...interrupts.jobs.pending());
+    for (const job of await interrupts.jobs.close()) {
+      lastSequence = await ports.transcript.append({
+        runId, kind: "ACTION_FACT", createdAt: now(),
+        meta: { metaKind: "JOB_CLOSED", ...job },
+      });
+    }
+  }
+
   // 正常回复已与终态一起提交。其他出口仍要保存最后累计事实，事件一律带最终交接。
   async function* finish(
     terminal: Terminal,
     completed?: ReturnType<typeof settleOutcome>,
   ): AsyncGenerator<RunEvent, RunLoopResult> {
+    if (!completed) {
+      await closeJobs();
+    }
     const outcome = completed ?? settleWallOutcome(wallKind(terminal), {
       verifications, recoveryItems, artifactChecks, completionSignals, summary: lastAssistantText,
     });
@@ -237,6 +251,7 @@ export async function* runLoop(
     const first = failure ?? hits[0]!;
     let checkpoint: BudgetCheckpoint | undefined;
     if (policy.onExhausted === "ASK_USER" && !failure && !summaryOnly) {
+      await closeJobs();
       checkpoint = {
         checkpointId: ports.ids.next("budget"),
         blocked: hits.flatMap(({ axis }) => axis === "consecutiveFailures" ? [] : [axis]),
@@ -279,6 +294,13 @@ export async function* runLoop(
   }
 
   while (true) {
+    const notices = interrupts.jobs.notifications();
+    if (notices.length && !interrupts.aborted) {
+      state = { ...state, messages: await appendAndPush(state.messages, {
+        role: "user", origin: "RUNTIME", turn: state.turnCount,
+        content: [{ type: "text", text: "[系统事件] " + notices.join("\n") }],
+      }) };
+    }
     const pendingProgress = progress.checkpoint.pending;
     if (pendingProgress) {
       // 配对已提交、状态投影还没写完时崩溃，恢复也不能绕过硬停。
@@ -411,6 +433,7 @@ export async function* runLoop(
       ids: ports.ids,
       policy: spec.agentSpec.contextPolicy,
       systemPrompt: spec.agentSpec.systemPrompt,
+      modelParameters: spec.agentSpec.model.parameters,
       toolSnapshots: spec.agentSpec.toolSnapshots,
       skillSnapshots: spec.agentSpec.skillSnapshots,
       explicitSkills: spec.input.explicitSkills,
@@ -784,6 +807,9 @@ export async function* runLoop(
       lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     } else {
       lastAssistantText = textOf(invocation.content) ?? lastAssistantText;
+      if (complete) {
+        await closeJobs();
+      }
       const facts = snapshotFacts(batchCheckpoint);
       if (complete) {
         outcome = settleOutcome({
@@ -954,7 +980,7 @@ export async function* runLoop(
     // ── ④ 执行 ActionBatch。等人不计入 active，进度事件仅供展示。
     const batchOutcome = yield* executeRunBatch(invocation.toolCalls, frame.invocationId, {
       runId, spec, ports, registry, evidence, lastSequence, messages: state.messages,
-      signal: interrupts.signal, approvalDecider: deps.approvalDecider, workspaceRoot: deps.workspaceRoot,
+      signal: interrupts.signal, jobs: interrupts.jobs, approvalDecider: deps.approvalDecider, workspaceRoot: deps.workspaceRoot,
       onEvent(event) {
         lastSequence = event.sequence;
         if (event.type === "ApprovalRequested" || event.type === "InteractionRequested") {
@@ -989,6 +1015,10 @@ export async function* runLoop(
     // 工具结果一旦配对，恢复就不会再次执行这一批。此时拒批、验证、预算和
     // 阻塞必须已经与结果一起持久化，避免丢失事实后把未完成任务结算为成功。
     const mustRecover = batchOutcome.recoveryItems.some((item) => item.blocksRun);
+    if (mustRecover) {
+      // 人工决定会覆盖这一组全部未知副作用，不能让需要核实的后台任务隐藏在段内。
+      await closeJobs();
+    }
     const checkpoint = mustRecover || batchOutcome.aborted ? undefined : progress.observeBatch(batchOutcome, registry);
     const settled = {
       turnCount: batchCheckpoint.turnCount,

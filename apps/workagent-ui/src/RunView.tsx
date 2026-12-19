@@ -1,12 +1,13 @@
 import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Check, ChevronRight, CircleAlert, CircleCheck, CircleDashed, Copy, LoaderCircle,
+  Check, ChevronRight, CircleAlert, CircleCheck, CircleDashed, Copy,
   PanelRightOpen, ScanSearch, Wrench, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiServiceInfo, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
 import { PendingAction, RecoveryAction, toolTitle, type RunAction } from "./RunActions.js";
+import { LiveExecution } from "./LiveExecution.js";
 import { Artifacts } from "./RunArtifacts.js";
 import { axisNames } from "./BudgetControls.js";
 import { runPath } from "./api.js";
@@ -70,7 +71,9 @@ function Tool({ tool }: { tool: UiToolActivity }) {
     <summary>
       <ChevronRight className="rv-caret" size={14} />
       <span>{tool.toolName}</span>
-      <span className={tool.resultIsError || tool.rejected ? "rv-danger" : "rv-muted"}>{tool.rejected ? "已拒绝" : tool.status}</span>
+      <span className={tool.resultIsError || tool.rejected ? "rv-danger" : "rv-muted"}>
+        {tool.rejected ? "已拒绝" : tool.status === "YIELDED" ? "已让出 · 当时仍在执行" : tool.status}
+      </span>
       {tool.durationMs !== undefined && <span className="rv-muted">{tool.durationMs} ms</span>}
     </summary>
     {open && <div>
@@ -82,6 +85,10 @@ function Tool({ tool }: { tool: UiToolActivity }) {
       {tool.progress.map((message, i) => <p key={i}>{message}</p>)}
       {tool.input !== undefined && <pre>{JSON.stringify(tool.input, null, 2)}</pre>}
       {tool.result !== undefined && <pre className={tool.resultIsError ? "rv-danger" : ""}>{tool.result}</pre>}
+      {tool.jobCloseout && <>
+        <p>段结束时收回 · 模型未收取 · {tool.jobCloseout.outcome}</p>
+        <pre>{tool.jobCloseout.preview}</pre>
+      </>}
       {tool.externalized && <p>完整结果已外置 · {tool.externalized.ref} · {tool.externalized.sizeBytes} 字节</p>}
       {tool.verification && <p>验证 · {tool.verification.status} {tool.verification.detail}</p>}
     </div>}
@@ -222,9 +229,7 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
   return <article className="rv-run" data-run-id={runId}>
     <Messages detail={detail} expand={expand} expanding={expanding} />
     {live && stream && <div className="rv-answer rv-stream"><Answer text={stream} /></div>}
-    {live && !stream && !waiting.length && <div className="rv-working" role="status">
-      <LoaderCircle size={15} />正在处理…
-    </div>}
+    {live && <LiveExecution detail={detail} act={act} waiting={waiting.length > 0} streaming={!!stream} />}
     {detail.serviceError && <p className="rv-danger rv-error" role="alert">{detail.serviceError}</p>}
     {waiting.map((item) => <PendingAction key={item.pendingId} item={item} privilege={spec.executionPrivilege} act={act} />)}
     {outcome && (outcome.incompleteItems.length > 0 || outcome.recoveryItems.length > 0) &&
@@ -235,7 +240,7 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
     <Artifacts detail={detail} />
     {detail.budget.policy.mode === "UNLIMITED" && <div className="rv-long" data-testid="long-meter">
       <strong>长任务 · 不设资源上限</strong>
-      <span>{usage.turns} 轮 · 模型 {usage.modelCalls} 次 · 工具 {usage.toolCalls} 次 · {(usage.activeWallClockMs / 1000).toFixed(1)} 秒</span>
+      <span>{usage.turns} 轮 · 模型 {usage.modelCalls} 次 · 工具 {usage.toolCalls} 次 · 已计入预算 {(usage.activeWallClockMs / 1000).toFixed(1)} 秒</span>
       <span>计费输入 {usage.billedInputTokens.toLocaleString()} / 输出 {usage.outputTokens.toLocaleString()} Token</span>
       <span>{detail.budget.policy.guardFailures ? "已保留连续失败保护" : "已关闭连续失败保护"}</span>
     </div>}
@@ -306,6 +311,7 @@ export function RunDrawer({ detail, onClose, inspect, executionPrivilege }: Draw
             <dt>状态</dt><dd>{resultText(detail)}</dd>
             <dt>开始于</dt><dd>{new Date(spec.createdAt).toLocaleString()}</dd>
             <dt>模型</dt><dd>{spec.modelId}</dd>
+            {spec.thinkingEffort && <><dt>思考档位</dt><dd>{spec.thinkingEffort}</dd></>}
             <dt>执行权限</dt><dd className={spec.executionPrivilege === "UNRESTRICTED" ? "rv-warning" : ""}>
               {spec.executionPrivilege === "UNRESTRICTED" ? "无沙箱" : "沙箱内"}
             </dd>

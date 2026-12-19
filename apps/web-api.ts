@@ -80,6 +80,7 @@ export interface UiToolActivity extends UiEntryBase {
   /** 工具结果原文（已脱敏 —— 落 transcript 时就已经过 RedactionPort）。 */
   result?: string;
   resultIsError?: boolean;
+  jobCloseout?: { outcome: string; preview: string };
   effect?: string;
   /**
    * 这次调用的风险事实与数据去向（护栏 3）。
@@ -105,6 +106,16 @@ export interface UiToolActivity extends UiEntryBase {
   approval?: { requested: boolean; approved?: boolean; reason?: string; decidedBy?: string };
   verification?: { status: string; required: boolean; detail: string };
   progress: string[];
+  /** 开始来自 AttemptStarted。心跳和输出量不覆盖最近一次实际进展。 */
+  attempt?: {
+    actionId: string;
+    startedAt: number;
+    description?: string;
+    timeoutMs?: number;
+    heartbeatAt?: number;
+    progress?: { at: number; note: string };
+    output?: { at: number; note: string };
+  };
   /** 大结果外置（§11.4）。有它说明 transcript 上那条 stub 不是全部内容。 */
   externalized?: { ref: string; sizeBytes: number; approxTokens: number };
   /** §18.2 三条分支：这次 resume 对这个未配对调用做了什么。 */
@@ -379,7 +390,10 @@ export interface UiPending {
 
 // ═══════════════════════════════════════════════════════ 顶层响应
 
+export type UiThinkingEffort = "off" | "low" | "high" | "max";
+
 export type UiModelOption = {
+  supportsThinkingEffort?: boolean;
   endpoint: string;
   label: string;
   modelId: string;
@@ -568,6 +582,19 @@ export interface UiStateResponse {
   conversations: UiConversation[];
 }
 
+/** 句柄只在当前执行段有效。对外只提供已脱敏描述与计数。 */
+export interface UiJob {
+  id: string;
+  actionId: string;
+  description: string;
+  startedAt: number;
+  timeoutMs: number;
+  status: "RUNNING" | "FINISHED";
+  stdoutBytes: number;
+  stderrBytes: number;
+  exitCode?: number;
+}
+
 export interface UiRunDetail {
   runId: string;
   history?: UiHistoryEntry[];
@@ -576,6 +603,7 @@ export interface UiRunDetail {
   status: string;
   task: string;
   liveInThisProcess: boolean;
+  jobs: UiJob[];
   /**
    * 【定】原样来自 `runtime.inspect()`。服务不得重算 —— 判据在 verify:ui C 段
    * （UI 拿到的数字与 inspect() 逐字一致）。
@@ -603,6 +631,7 @@ export interface UiRunDetail {
      */
     endpointId: string;
     modelId: string;
+    thinkingEffort?: UiThinkingEffort;
     endpointProfileRef: string;
     timezone: string;
     /**

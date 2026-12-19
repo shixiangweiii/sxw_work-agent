@@ -14,6 +14,12 @@ import type { EndpointCapabilityProfileId, EndpointId, Timestamp } from "./ids.j
 
 export type ApiShape = "ANTHROPIC_MESSAGES";
 
+export type ThinkingEffort = "off" | "low" | "high" | "max";
+
+export function isThinkingEffort(value: unknown): value is ThinkingEffort {
+  return value === "off" || value === "low" || value === "high" || value === "max";
+}
+
 /**
  * 端点对协议不变量的校验强度。决定错误来源归类与失败时机。
  *
@@ -22,6 +28,7 @@ export type ApiShape = "ANTHROPIC_MESSAGES";
  * 没有任何外部兜底会替你发现违反。
  */
 export interface ProtocolEnforcement {
+  supportsThinkingEffort?: boolean;
   validatesToolResultPairing: boolean;
   honorsDisableParallelToolCalls: boolean;
 }

@@ -162,6 +162,7 @@ function renderModelOptions(service) {
 function renderModelInfo() {
   const picker = document.getElementById("runmodel");
   const model = S.service?.modelOptions[picker.selectedIndex];
+  document.getElementById("effort-choice").hidden = !model?.supportsThinkingEffort;
   const info = document.getElementById("runmodelinfo");
   info.textContent = model?.available
     ? [model.profileId + " · " + model.confidence, ...model.notices.map((n) => n.text)].join("\n")
@@ -389,6 +390,7 @@ function lockWorkspace(locked) {
 // 先同步撤掉旧内容和所有可操作控件，再发新请求。详情慢或失败时，旧审批也不能留在新标题下。
 function clearRunSelection() {
   clearTimeout(S.refreshTimer);
+  S.refreshTimer = 0;
   if (S.sse) S.sse.close();
   S.sse = null;
   disposeTraceInspector();
@@ -525,7 +527,7 @@ function renderRunbar() {
       el("button", {
         text: "插话",
         onclick: async () => {
-          const text = prompt("插一句话（下一轮编帧时进入上下文）：");
+          const text = prompt("补充说明将在下一轮送达，可以唤醒等待，进程继续运行。");
           if (text) await cmd(rid, "/interject", { text });
         },
       }),
@@ -582,6 +584,48 @@ function renderRunbar() {
   }
 }
 
+function elapsed(startedAt) {
+  return "已用 " + Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) + " 秒";
+}
+
+function renderExecution(result, d) {
+  const scope = commandScope();
+  const tool = d.timeline.findLast((e) =>
+    e.kind === "TOOL_ACTIVITY" && e.attempt && !e.status && e.result === undefined && !e.rejected);
+  const attempt = d.status === "RUNNING" && tool?.attempt;
+  const clock = (start) => el("span", { "data-clock": start, text: elapsed(start) });
+  if (attempt) {
+    result.appendChild(el("div", { class: "summary-detail" }, [
+      el("strong", { text: attempt.description || tool.toolName }), " · ", clock(attempt.startedAt),
+      attempt.timeoutMs ? " · 步骤超时 " + attempt.timeoutMs / 1000 + " 秒" : null,
+      attempt.progress ? el("div", { text: attempt.progress.note }) : null,
+      attempt.output ? el("div", { text: attempt.output.note }) : null,
+      attempt.heartbeatAt !== undefined
+        ? el("div", { text: "最近心跳 " + new Date(attempt.heartbeatAt).toLocaleTimeString() }) : null,
+    ]));
+  }
+  for (const job of d.jobs) {
+    const foreground = job.actionId === attempt?.actionId;
+    result.appendChild(el("div", { class: "summary-detail" }, [
+      el("strong", { text: job.id }), " · " + job.status,
+      !foreground ? " · " + job.description : null,
+      !foreground && job.status === "RUNNING"
+        ? el("span", {}, [" · ", clock(job.startedAt), " · 进程超时 " + job.timeoutMs / 1000 + " 秒"]) : null,
+      " · stdout " + job.stdoutBytes + " B · stderr " + job.stderrBytes + " B ",
+      job.status === "RUNNING" ? el("button", {
+        class: "danger", text: "停止进程", onclick: () => cmd(d.runId, "/stop-job", { jobId: job.id }, scope),
+      }) : null,
+    ]));
+  }
+}
+
+setInterval(() => {
+  if (document.hidden || !S.detail?.liveInThisProcess) return;
+  for (const node of document.querySelectorAll("#runbar [data-clock]")) {
+    node.textContent = elapsed(Number(node.dataset.clock));
+  }
+}, 1000);
+
 function renderRunSummary(d) {
   const presentation = outcomePresentation(d.outcome);
   const result = presentation
@@ -598,8 +642,9 @@ function renderRunSummary(d) {
           el("strong", { text: d.status === "BUDGET_REQUIRED" ? "进度已保存，待追加预算" : d.liveInThisProcess ? "任务正在执行" : "任务尚未结算" }),
           el("span", { class: "chip", text: d.status }),
         ]),
-        el("div", { class: "summary-detail", text: "预算用量会随 Run 事实实时更新。" }),
+        el("div", { class: "summary-detail", text: "预算显示最近一次已记录的用量。" }),
       ]);
+  if (d.liveInThisProcess) renderExecution(result, d);
 
   const budget = el("div", { class: "budget-summary" }, []);
   budget.appendChild(
@@ -1163,6 +1208,7 @@ function renderBudget(view, d) {
       class: "mono",
       text:
         d.spec.endpointId + " / " + d.spec.modelId + "\n" +
+        (d.spec.thinkingEffort ? "思考档位 " + d.spec.thinkingEffort + "\n" : "") +
         "profile " + d.spec.endpointProfileRef + "\n" +
         "timezone " + d.spec.timezone + " · tools " + d.spec.toolCount + "\n" +
         "created " + new Date(d.spec.createdAt).toLocaleString(),
@@ -2237,7 +2283,7 @@ async function checkResumeEnvironment() {
   const state = await api("/api/state");
   if (S.detail !== detail) return;
   const item = detail && state.runs.find((r) => r.runId === detail.runId);
-  if (state.activeWorkspaceId !== S.activeWorkspaceId ||
+  if (detail?.jobs.length || state.activeWorkspaceId !== S.activeWorkspaceId ||
       state.service.approvalModeId !== S.service.approvalModeId ||
       state.service.elevatedRunId !== S.service.elevatedRunId ||
       state.service.executionPrivilege !== S.service.executionPrivilege ||
@@ -2321,8 +2367,12 @@ async function refresh() {
  * 而全量重取的成本是几毫秒。
  */
 function scheduleRefresh() {
-  clearTimeout(S.refreshTimer);
-  S.refreshTimer = setTimeout(() => void refresh().catch(() => {}), 350);
+  // 连续输出时仍按窗口刷新。若每个事件都重置定时器，会一直等到工具结束才看到进度。
+  if (S.refreshTimer) return;
+  S.refreshTimer = setTimeout(() => {
+    S.refreshTimer = 0;
+    void refresh().catch(() => {});
+  }, 350);
 }
 
 function selectRun(runId) {
@@ -2433,6 +2483,9 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
     const budgets = budgetMode === "STANDARD" ? readBudgetInputs() : undefined;
     const picker = document.getElementById("runmodel");
     const modelSelection = JSON.parse(picker.value);
+    if (S.service.modelOptions[picker.selectedIndex]?.supportsThinkingEffort) {
+      modelSelection.thinkingEffort = document.getElementById("run-effort").value;
+    }
     const r = await api("/api/runs", {
       method: "POST",
       body: { ...(meeting ? { meeting } : { task }), activeWorkspaceId: S.activeWorkspaceId, modelSelection, expectedApprovalMode: mode,

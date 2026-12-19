@@ -3,7 +3,7 @@ import { config as loadDotenv } from "dotenv";
 import { resolve } from "node:path";
 import {
   assertProfileMatchesEndpoint, DEFAULT_CONTEXT_POLICY, loadProfileFromFile,
-  parseProfile, warnIfAssumed, type EndpointCapabilityProfile, type RuntimePorts,
+  isThinkingEffort, type ThinkingEffort, parseProfile, warnIfAssumed, type EndpointCapabilityProfile, type RuntimePorts,
 } from "@workagent/harness-runtime";
 import { assertCredentialGoesWhereIntended } from "@workagent/shape-anthropic-messages";
 import type { ComputerUseConfig } from "@workagent/tools-computer";
@@ -21,6 +21,16 @@ export interface EndpointConfig {
   profilePath: string;
   /** 当前端点已有独立能力声明的模型；未知模型仍由 M-5 在真实请求前挡下。 */
   supportedModelIds: string[];
+}
+
+export function selectEffort(profile: EndpointCapabilityProfile, value: unknown): ThinkingEffort | undefined {
+  if (!profile.protocol.supportsThinkingEffort) {
+    if (value !== undefined) throw new Error("当前模型不支持选择思考档位");
+    return undefined;
+  }
+  if (value === undefined) return "high";
+  if (!isThinkingEffort(value)) throw new Error("思考档位只能是 off、low、high、max");
+  return value;
 }
 
 export type EndpointChoice = "bailian" | "deepseek";

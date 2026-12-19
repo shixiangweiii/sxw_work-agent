@@ -109,7 +109,7 @@ export function renderEvent(e: RunEvent): void {
       break;
 
     case "AttemptStarted":
-      console.log(`  ${DIM}执行 ${e.payload.toolName}（${e.payload.actionId}）${RESET}`);
+      console.log(`  ${DIM}执行 ${e.payload.toolName}（${e.payload.actionId}）${e.payload.description ?? ""}${RESET}`);
       break;
 
     case "ApprovalRequested":
@@ -124,6 +124,10 @@ export function renderEvent(e: RunEvent): void {
       break;
 
     case "AttemptCompleted":
+      if (e.payload.status === "YIELDED") {
+        console.log(`  ${YELLOW}↻${RESET} 已交还控制权，作业待收取 · ${e.payload.durationMs}ms`);
+        break;
+      }
       console.log(
         `  ${e.payload.status === "SUCCEEDED" ? `${GREEN}✓${RESET}` : `${RED}✗${RESET}`} ` +
           `${e.payload.status}  ${DIM}副作用=${e.payload.sideEffectState}  ${e.payload.durationMs}ms${RESET}`,

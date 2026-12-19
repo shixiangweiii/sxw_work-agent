@@ -452,6 +452,13 @@ async function verifyModelSelection(): Promise<void> {
       "不支持的文件 shape 阻止默认端点启动，备用端点只禁用对应选项");
 
     // 在这个串行夹具里计数，保留原生成器；finally 还原可避免影响后续服务。
+    const wrong = await submit({ modelSelection: { ...selection, thinkingEffort: "max" } });
+    const invalidEffort = await submit({ modelSelection: {
+      endpoint: "deepseek", modelId: "deepseek-flash", thinkingEffort: "unknown",
+    } });
+    // 省略 model-catalog 的 selectEffort 检查时，非法请求不会在选型阶段返回 400。
+    verdict(wrong.status === 400 && invalidEffort.status === 400 && !primary.messageBodies.length &&
+      !alternate.messageBodies.length, "不支持的模型和未知思考档位都在创建前拒绝");
     const nextId = RandomIdGenerator.prototype.next;
     let specIds = 0;
     let stateInfo: UiServiceInfo;
@@ -465,7 +472,9 @@ async function verifyModelSelection(): Promise<void> {
       const state2 = await call(service, "/api/state");
       stateInfo = state2.body["service"] as UiServiceInfo;
       const queryIds = specIds;
-      first = await submit({});
+      first = await submit({ modelSelection: {
+        endpoint: "deepseek", modelId: "deepseek-flash", thinkingEffort: "low",
+      } });
       fact("两次查询 / 随后创建分配的 RunSpec ID", [queryIds, specIds - queryIds]);
       // 注入：info() 改回从 makeRunSpec().budgets 读默认预算，前两次查询会分配两个 ID。
       verdict(state1.status === 200 && state2.status === 200 && queryIds === 0 && specIds === 1,
@@ -536,6 +545,11 @@ async function verifyModelSelection(): Promise<void> {
       b?.spec.modelId === selection.modelId && d?.spec.modelId === "deepseek-flash" &&
       headers(id)[0]?.modelId === selection.modelId && headers(String(first.body.runId))[0]?.modelId === "deepseek-flash",
       "两个端点各自收到的模型与该 Run 的 SQLite 详情、Trace 一致");
+    // Web startRun 丢掉 thinkingEffort 会发成 high，百炼漏隔离则携带无效字段。
+    verdict(d?.spec.thinkingEffort === "low" && alternate.messageBodies.length > 0 &&
+      alternate.messageBodies.every((body) => (body as { output_config?: { effort: string } }).output_config?.effort === "low") &&
+      primary.messageBodies.every((body) => !("thinking" in (body as object)) && !("output_config" in (body as object))),
+      "Web 低档逐次进入回环请求，百炼不接收思考参数");
     fact("并发拒绝", `HTTP ${rejected.status} · ${rejected.body.error} · 当前审批 ${service.host.info().approvalModeId}`);
     // 注入：失败提交也修改审批档位。
     verdict(rejected.status >= 400 && rejected.raw.includes("已有一个 Run 在跑") &&

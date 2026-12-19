@@ -276,6 +276,7 @@ button.link { background: none; border: none; color: var(--accent); padding: 0; 
   border-radius: 5px;
 }
 .result-summary.ok { border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.result-summary.neutral { max-height: min(24vh, 200px); overflow-y: auto; }
 .result-summary.warn { border-color: color-mix(in srgb, var(--warn) 60%, var(--line)); }
 .result-summary.bad { border-color: color-mix(in srgb, var(--err) 65%, var(--line)); }
 .summary-heading, .budget-summary-head {

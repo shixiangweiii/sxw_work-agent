@@ -9,6 +9,7 @@
   "expectedBaseUrlHost": "api.deepseek.com",
   "_comment_protocol": "沿用 V4-Flash（Spike 0 第三轮）：缺 tool_result / 错 tool_call_id → 400。未在 V4.1 上重测。",
   "protocol": {
+    "supportsThinkingEffort": true,
     "validatesToolResultPairing": true,
     "honorsDisableParallelToolCalls": false
   },

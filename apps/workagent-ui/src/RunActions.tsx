@@ -9,6 +9,7 @@ const toolNames = new Map([
   ["write_file", "写入文件"], ["edit_file", "编辑文件"], ["read_file", "读取文件"],
   ["list_dir", "查看目录"], ["stat", "查看文件信息"], ["search", "搜索文件"],
   ["fetch_url", "获取网页"], ["run_shell", "执行命令"], ["now", "获取当前时间"],
+  ["manage_process", "管理进程"],
   ["update_plan", "更新计划"], ["ask_user", "向你提问"], ["request_handoff", "请求接手"],
   ["activate_skill", "激活技能"], ["read_skill_resource", "读取技能资源"],
   ["declare_unmet", "记录未完成事项"], ["read_resource", "读取资源"], ["materialize_resource", "保存资源"],

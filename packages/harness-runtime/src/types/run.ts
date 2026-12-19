@@ -174,6 +174,8 @@ export interface BudgetUsage {
  * 否则「反复 crash + resume」就能把预算清零，硬墙形同虚设。
  */
 export interface ResumableRunFacts {
+  /** 活句柄仅在原执行段有效。中断后不得据此重启外部操作。 */
+  pendingJobs?: RecoveryItem[];
   /** 仅在末条回复与 COMPLETED 同事务提交时写入，进程中断不依赖 Trace 尾行。 */
   finalOutcome?: RunOutcome;
   turnCount: number;
@@ -361,6 +363,7 @@ export interface IncompleteItem {
 }
 
 export interface RecoveryItem {
+  jobId?: string;
   /** 为 true 的恢复项在运行中也阻止发起下一次模型调用。 */
   blocksRun?: boolean;
   what: string;
@@ -389,6 +392,7 @@ export interface RunOutcome {
 
 /** 只读投影，不是恢复来源。恢复走 transcript。 */
 export interface RunSnapshot {
+  jobs: import("../ports/index.js").ToolJobSnapshot[];
   runId: RunId;
   runSpecId: RunSpecId;
   status: RunStatus;

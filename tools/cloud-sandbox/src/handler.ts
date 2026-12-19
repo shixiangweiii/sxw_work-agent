@@ -135,7 +135,7 @@ export class CloudShellHandler implements ToolHandlerPort {
     let outcome: ToolExecutionOutcome;
     let cleanup: keyof typeof cleanupNote | undefined;
     let sent = false;
-    const heartbeat = setInterval(() => ctx.onProgress("云沙箱仍在执行，已 " + seconds() + " 秒"), 5_000);
+    const heartbeat = setInterval(() => ctx.onProgress("云沙箱仍在执行，已 " + seconds() + " 秒", "heartbeat"), 5_000);
     try {
       ctx.signal.throwIfAborted();
       const uploads = await prepare(input, ctx);

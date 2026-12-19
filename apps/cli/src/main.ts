@@ -132,6 +132,7 @@ interface Args {
    * 开发期要频繁换端点验证工具行为，所以它是批 1 的第一步。
    */
   endpoint: EndpointChoice;
+  thinkingEffort?: string;
   /**
    * `mcp.json` 的路径。默认 `.workagent-state/mcp.json`，文件不存在不是错误。
    *
@@ -161,9 +162,10 @@ interface Args {
 }
 
 const cliFlags = {
-  valueFlags: [...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
+  valueFlags: ["thinking-effort", ...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
   switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
   help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
+    "  --thinking-effort off|low|high|max  新任务思考档位（支持时默认 high）\n" +
     "  --skills-dir <目录>               使用已审阅的技能，任务开头可用 $名称 指定\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
 };
@@ -176,7 +178,7 @@ function assertModeArgs(argv: string[], mode: Mode): void {
   const allowed: Record<Mode, string[]> = {
     list: [...common, "list-runs"],
     start: [
-      ...common, "meeting",
+      ...common, "meeting", "thinking-effort",
       "task", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
       ...BUDGET_VALUE_FLAGS, ...START_BUDGET_FLAGS,
     ],
@@ -260,6 +262,7 @@ function parseArgs(argv: string[]): Args {
     recoveryDecision: decision as Args["recoveryDecision"],
     recoveryNote: get("recovery-note"),
     endpoint,
+    thinkingEffort: get("thinking-effort"),
     dwsConfig: get("dws-config"),
     skillsDir: parseSkillsDir(argv),
     mcpConfig: get("mcp-config") ?? defaultMcpConfigPath(),
@@ -979,7 +982,8 @@ async function main(): Promise<void> {
       }) as typeof gen;
     } else {
       console.log();
-      const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget });
+      const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget, thinkingEffort: args.thinkingEffort });
+      if (spec.agentSpec.model.parameters.thinkingEffort) console.log("思考档位 " + spec.agentSpec.model.parameters.thinkingEffort);
       traceTask = spec.input.task;
       traceTimezone = spec.agentSpec.timezone;
       traceExecutionPrivilege = executionPrivilegeOf(spec.agentSpec);

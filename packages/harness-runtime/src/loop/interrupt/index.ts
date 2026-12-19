@@ -13,6 +13,8 @@
  * 没有 Pause / Unpause —— 产品上的「暂停」实现为 cancel() ＋ 稍后 resume()。
  */
 
+import { SegmentJobs } from "../jobs.js";
+
 /**
  * 进程内插话队列。
  *
@@ -27,16 +29,20 @@ interface Interjection {
 }
 
 export class InterjectQueue {
+  private wake = new AbortController();
+  get signal(): AbortSignal { return this.wake.signal; }
   private items: Interjection[] = [];
 
   push(item: Interjection): void {
     this.items.push(item);
+    this.wake.abort();
   }
 
   /** 排空并返回。调用方负责落盘。 */
   drain(): Interjection[] {
     const out = this.items;
     this.items = [];
+    if (out.length) this.wake = new AbortController();
     return out;
   }
 }
@@ -50,6 +56,7 @@ export class InterjectQueue {
 export class RunInterrupts {
   private readonly controller = new AbortController();
   readonly interjections = new InterjectQueue();
+  readonly jobs = new SegmentJobs(this.controller.signal, () => this.interjections.signal);
 
   get signal(): AbortSignal {
     return this.controller.signal;

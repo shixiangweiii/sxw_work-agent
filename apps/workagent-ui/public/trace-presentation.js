@@ -185,13 +185,13 @@ function traceEventPresentation(line) {
     case "AttemptCompleted":
       summary = (payload.status || "UNKNOWN") + " · " + (payload.sideEffectState || "UNKNOWN") +
         " · " + traceDuration(Number(payload.durationMs));
-      if (payload.status !== "SUCCEEDED") {
+      if (payload.status !== "SUCCEEDED" && payload.status !== "YIELDED") {
         tone = "bad";
         abnormal = true;
         important = true;
         diagnostic = true;
       }
-      if (String(payload.sideEffectState || "").startsWith("UNKNOWN")) diagnostic = true;
+      if (payload.status !== "YIELDED" && String(payload.sideEffectState || "").startsWith("UNKNOWN")) diagnostic = true;
       break;
     case "InteractionRequested":
       summary = (payload.toolName || "未知工具") + " · " + traceClip(payload.detail || "", 180);

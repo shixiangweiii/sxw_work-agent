@@ -20,19 +20,11 @@
  *      以及一个「久」的工具会不会被步骤级超时误杀。
  *   B：**在原地打转吗** —— 判据是批指纹连续重复。
  *
- * 【定】§16.2 还有第三个问题「**还活着吗**」（久没动静就该杀），
- * 本阶段**不做**，A 段也不再声称在测它（阶段 3 收口批改）。
- * 原因是 `ToolProgress` 在工具执行完之后才被排空，事件时间戳是批结算时刻 ——
- * 拿它判存活会得到自信的错误答案。Guard 那一侧只写不读的 `lastProgressAt`
- * 已经删掉；要真做得先把工具执行改成 generator 形态。
- *
- * 把「还活着」和「在原地打转」混成一个的后果仍然成立、也仍然要防：
- * 一个老老实实回报进展的工具，会掩盖住「模型第三次发起同一个调用」这件事。
- * 所以就算将来接上存活判定，它也不得重置无进展计数。
+ * 以落盘之前能否收到进展验证实时性。工具心跳仅说明在运行，不能重置短循环判定。
  * ══════════════════════════════════════════════════════════════════════
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -86,19 +78,6 @@ async function main(): Promise<void> {
 /** A 段：进展真的发出并落进 Trace；长任务不被步骤级超时误杀。 */
 async function sectionProgress(): Promise<void> {
   section("A. ToolProgress 真的发出并进 Trace；长任务不被步骤级超时误杀");
-  console.log(
-    "   U-3 修之前：`ToolProgress` 事件类型有定义、**零发出点** —— `ctx.onProgress`\n" +
-      "   只是把字符串塞进一个没有任何消费者的数组。\n" +
-      "   这是「未接线比不写更糟」的又一例：读代码的人会以为进展是被监控的。\n\n" +
-      "   ── 段标题在阶段 3 收口批改过 ────────────────────────────────────\n" +
-      "   它此前写的是「Guard 真的消费」，而 Guard 那一侧只有 `noteProgress()`\n" +
-      "   往一个**全仓没有读者**的字段里写时间戳，没有任何基于它的判定。\n" +
-      "   那半边已经删掉（进展事件是批结算时才排空的，时间戳不是进展发生的\n" +
-      "   时刻，拿它判存活会得到自信的错误答案 —— 见 progress-guard.ts 文件头）。\n" +
-      "   这里验的是：进展**真的发出并落进 Trace**（事后可读的工作量证据），\n" +
-      "   以及一个 600ms 的慢工具不会被 60s 的步骤级超时误杀。\n",
-  );
-
   const ws = tempWorkspace();
   try {
     const trace = new CollectingTraceSink();
@@ -123,7 +102,15 @@ async function sectionProgress(): Promise<void> {
     const started = Date.now();
     const gen = composed.runtime.start(composed.makeRunSpec("跑一个慢工具"));
     let r = await gen.next();
-    while (!r.done) r = await gen.next();
+    let live = false;
+    while (!r.done) {
+      if (r.value.type === "ToolProgress" && !existsSync(join(ws.root, "a.txt"))) {
+        live = trace.byType("ToolProgress").length >= 2 && r.value.payload.reportedAt <= r.value.occurredAt;
+      }
+      r = await gen.next();
+    }
+    // 单行反例：progress.ts 中将入队后的 notify() 去掉，工具仍有 3 条进展但文件已经写完。
+    verdict(live, "文件尚未生成时消费者与 Trace 已收到第二次异步进度及产生时间");
     const elapsed = Date.now() - started;
     composed.db.close();
 

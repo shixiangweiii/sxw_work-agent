@@ -188,13 +188,19 @@ h1 {
 }
 .composer textarea::placeholder { color: var(--faint); }
 .home textarea { min-height: 63px; }
-.toolbar { display: flex; gap: 5px; align-items: center; margin-top: 12px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 12px; }
+/* 侧栏、抽屉和本地化文字都会改变可用宽度。空间不足时模型和发送按钮一起换行。 */
+.toolbar .model-actions {
+  display: flex; align-items: center; gap: inherit; margin-inline-start: auto;
+  max-width: 100%; min-width: 0;
+}
 .toolbar .add-option { width: 32px; height: 32px; border-radius: 50%; color: var(--text); }
 .add-option svg.lucide { width: 21px; height: 21px; }
 .tool { height: 32px; color: var(--muted); font-weight: 400; gap: 5px; padding: 0 8px; }
 .tool svg.lucide:not(.tiny) { width: 16px; height: 16px; }
 .tool.approval.AUTO { color: var(--warning); }
-.tool.model-picker { max-width: 42%; flex-shrink: 1; min-width: 0; }
+.tool.effort-picker { flex: none; white-space: nowrap; }
+.tool.model-picker { flex-shrink: 1; min-width: 0; }
 .running-model { color: var(--muted); font-size: 13px; margin-right: 8px; }
 .toolbar .submit { background: var(--text); color: var(--surface); border-radius: 50%; height: 34px; width: 34px; }
 .toolbar .submit:hover:not(:disabled) { background: var(--text); color: var(--surface); opacity: .84; }
@@ -276,7 +282,7 @@ h1 {
   .security { padding: 0 4px; }
   .security:not(.amber) span { display: none; }
   .home { padding-bottom: 9vh; }
-  .toolbar { gap: 1px; }
+  .toolbar { gap: 5px 1px; }
   .tool { padding-inline: 6px; font-size: 12px; gap: 3px; }
   .task .age { display: none; }
   .task-row .task-menu { opacity: 1; pointer-events: auto; }
@@ -297,7 +303,6 @@ h1 {
 @media (max-width: 360px) {
   :root { --gutter: 10px; }
   .tool .tiny.lucide { display: none; }
-  .tool.model-picker { max-width: 36%; }
   .suggestions button { font-size: 12px; padding-inline: 12px; }
 }
 @media (max-height: 580px) {

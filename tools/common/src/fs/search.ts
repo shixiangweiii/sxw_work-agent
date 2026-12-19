@@ -221,8 +221,7 @@ export async function executeSearch(
      * 单调的、与工作量成正比的。取 200 是让一次几千目录的搜索报十几次，
      * 既看得出在动、又不至于把 Trace 刷满。
      *
-     * 【定】进展在批结算时才被排空（settle-batch 的注释写明了这个偏差），
-     * 所以它的价值是**事后可读的工作量证据**，不是实时监控。
+     * Runtime 在遍历期间就能发送进展，目录数并不能说明已覆盖的文件比例。
      */
     if (dirsVisited % PROGRESS_EVERY_DIRS === 0) {
       ctx.onProgress(`已扫描 ${dirsVisited} 个目录，命中 ${matches.length} 处`);

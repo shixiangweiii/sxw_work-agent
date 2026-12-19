@@ -1,9 +1,9 @@
 /** 唯一装配入口。工具由调用者完成异步预检，这里组装端口并冻结每次 Run 的执行契约。 */
 import { DEFAULT_STATE_DIR, REPO_ROOT, workspaceStorage } from "./paths.js";
-import { DEFAULT_SYSTEM_PROMPT, COMPUTER_USE_PROMPT, SKILL_PROMPT } from "./system-prompts.js";
+import { DEFAULT_SYSTEM_PROMPT, COMPUTER_USE_PROMPT, SKILL_PROMPT, PROCESS_PROMPT } from "./system-prompts.js";
 import { SimpleRedaction } from "./redaction.js";
 import {
-  loadEnv, readEndpointConfig, prepareEndpoint, requireVision,
+  loadEnv, readEndpointConfig, prepareEndpoint, requireVision, selectEffort,
   type EndpointChoice, type Notice, type PreparedEndpoint,
 } from "./endpoints.js";
 import type { NewRunBudget } from "./execution-budgets.js";
@@ -172,6 +172,7 @@ export interface ComposeOptions {
 }
 
 interface RunSpecOptions {
+  thinkingEffort?: string;
   entry?: RunEntry;
   budgetOverrides?: Readonly<Record<string, unknown>>;
   applicationBudget?: NewRunBudget;
@@ -205,21 +206,43 @@ export function prepareSkills(root: string) {
   return discoverSkills(root, new SimpleRedaction());
 }
 
-/** 仅解析新任务开头的独立标记，不能从历史消息、插话或正文中提取激活指令。 */
+/** 仅在本次用户任务中接受独立的“使用技能”行。示例代码、普通文件引用和未知路径不触发。 */
+function* manifestSelections(task: string, catalog: ReturnType<typeof prepareSkills>) {
+  let fence = "";
+  for (const line of task.split(/\r?\n/u)) {
+    const marker = /^[ \t]*(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (marker) {
+      const delimiter = marker[1]!;
+      if (!fence) fence = delimiter;
+      else if (delimiter.startsWith(fence) && !marker[2]!.trim()) fence = "";
+      continue;
+    }
+    if (fence) continue;
+    const match = /^使用技能[：:](.*)$/u.exec(line);
+    if (!match) continue;
+    const name = catalog.nameForManifest(match[1]!.trim());
+    if (name) yield name;
+  }
+}
+
 function taskInput(task: string, catalog?: ReturnType<typeof prepareSkills>): RunSpec["input"] {
   if (!catalog) return { task };
   const explicitSkills: SkillActivation[] = [];
   try {
     catalog.assertCurrent();
-    let used = 0;
+    const selected = new Set<string>();
     for (const word of task.trimStart().split(/\s+/u)) {
       if (!word.startsWith("$")) break;
       const name = word.slice(1).normalize("NFKC");
       if (!/^[\p{L}\p{N}-]+$/u.test(name)) break;
-      if (explicitSkills.some((s) => s.name === name)) continue;
       if (!catalog.snapshots.some((s) => s.name === name)) {
         throw new SkillSelectionError("未找到点名的技能，请核对当前工作区的技能列表。");
       }
+      selected.add(name);
+    }
+    for (const name of manifestSelections(task, catalog)) selected.add(name);
+    let used = 0;
+    for (const name of selected) {
       const skill = catalog.activate(name);
       used += skill.text.length;
       if (used > MAX_ACTIVE_SKILL_CHARS) throw new SkillSelectionError("点名技能正文总量超限，请分开使用。");
@@ -321,6 +344,8 @@ export function compose(opts: ComposeOptions): Composed {
     opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     opts.systemPrompt === undefined && checkpoints.length > 0 &&
       `多步长任务可用 ${checkpoints[0]!.definition.name} 保存计划。约束或下一步有变化时再更新。计划不能代替用户批准或结果核验。`,
+    opts.systemPrompt === undefined && tools.some((t) => t.definition.backgroundControl &&
+      tools.some((other) => other.definition.name === t.definition.backgroundControl)) && PROCESS_PROMPT,
     computer && COMPUTER_USE_PROMPT,
     skillSnapshots.length > 0 && SKILL_PROMPT,
     opts.dws?.prompt,
@@ -460,7 +485,7 @@ export function compose(opts: ComposeOptions): Composed {
 
   const makeRunSpec = (
     task: string,
-    { entry = "CLI", budgetOverrides, applicationBudget }: RunSpecOptions = {},
+    { entry = "CLI", budgetOverrides, applicationBudget, thinkingEffort }: RunSpecOptions = {},
   ): RunSpec => ({
     id: asId<RunSpecId>(ids.next("rs")),
     // 【定】不要写死。见 Composed.makeRunSpec 与 RunOrigin 的说明 ——
@@ -473,7 +498,8 @@ export function compose(opts: ComposeOptions): Composed {
       model: {
         endpointId: profile.endpointId,
         modelId: profile.modelId,
-        parameters: {},
+        parameters: profile.protocol.supportsThinkingEffort || thinkingEffort !== undefined
+          ? { thinkingEffort: selectEffort(profile, thinkingEffort)! } : {},
         endpointProfileRef: String(profile.id),
       },
       systemPrompt,

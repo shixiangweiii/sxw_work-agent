@@ -75,6 +75,8 @@ async function exercise(page: Page, { service, root }: Fixture) {
   section("B. 逐次审批、SSE、文件交付");
   await button("选择模型").click();
   await page.getByRole("button", { name: /deepseek-flash/ }).click();
+  await button("选择思考档位").click();
+  await button("最大 · max").click();
   await button("快捷任务和执行预算").click();
   await button("本次执行预算").click();
   await page.locator('input[name="turns"]').fill("11");
@@ -100,6 +102,8 @@ async function exercise(page: Page, { service, root }: Fixture) {
   const preview = await article.locator(".rv-artifact pre").textContent();
   const detail = await service.host.history.detail(first.runId);
   const human = detail?.timeline.find((e) => e.kind === "APPROVAL" && e.decidedBy === "HUMAN");
+  // B0 将 Composer 的 thinkingEffort 固定成 high 即红。
+  verdict(detail?.spec.thinkingEffort === "max", "从思考菜单选最大后，服务投影的是这次执行冻结的 max");
   fact("交付文件", detail?.artifacts[0]?.path);
   fact("登记及验证", detail?.artifacts[0]?.verifyDetail);
   fact("模型和轮次上限", detail?.spec.modelId + " / " + detail?.budgetAxes.find((a) => a.axis === "turns")?.limit);
@@ -326,11 +330,65 @@ async function exercise(page: Page, { service, root }: Fixture) {
     await inspector.close();
   }
 
+  section("I. 真实长命令的在途时钟、插话与单独停止");
+  if (!service.host.info().toolNames.includes("run_shell")) {
+    fact("跳过本段", "当前环境没有本地沙箱");
+    return;
+  }
+  await ui("new-task").click();
+  // 选用非默认端点，真实作业只在该端点的运行时里。
+  await button("选择模型").click();
+  await page.getByRole("button", { name: /deepseek-flash/ }).click();
+  const active = await send("长命令动态测试");
+  await button("批准").click();
+  const panel = ui("active-attempt");
+  await panel.getByText(/stdout 6 字节/).waitFor();
+  const initial = await ui("attempt-clock").textContent();
+  await panel.getByText(/收到心跳/).waitFor();
+  const ticking = await ui("attempt-clock").textContent();
+  const snapshot = await service.host.history.detail(active.runId);
+  const job = snapshot?.jobs[0];
+  fact("执行中时间 / 作业 / 标准输出字节", [initial, ticking, job?.id, job?.stdoutBytes]);
+  // 注入 I1：LiveExecution 将 now - attempt.startedAt 改为 0，数据仍在刷新，时钟判据失败。
+  verdict(!!job && job.status === "RUNNING" && job.stdoutBytes === 6 && initial !== ticking &&
+    (await panel.innerText()).includes("等待本地样本") && (await panel.innerText()).includes("超时 1 分 0 秒") &&
+    !(await panel.innerText()).includes("sample"), "默认视图在进程退出前显示描述、时钟、超时、输出量与心跳，未展示 stdout 原文");
+  const reject = async (id: string, workspace: string, jobId = job!.id) => {
+    const res = await fetch(new URL("/api/runs/" + id + "/stop-job", service.url), {
+      method: "POST", headers: { Authorization: "Bearer " + service.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId, activeWorkspaceId: workspace }),
+    });
+    return res.status;
+  };
+  const invalid = [
+    await reject(active.runId, other.id), await reject(first.runId, original.id),
+    await reject(active.runId, original.id, "invalid/job"),
+  ];
+  fact("错误项目 / 旧 Run / 非法句柄", invalid);
+  // 注入 I2：移除 stop-job 的句柄形状校验，非法句柄从 400 变为 409。
+  verdict(invalid.join() === "409,409,400" && service.host.hasLiveRun(), "拒绝过时面板和非法句柄，作业继续");
+  await ui("composer").fill("请继续观察");
+  await ui("send").click();
+  const background = ui("active-job");
+  await background.getByText(job!.id).waitFor();
+  await panel.getByText("管理进程").waitFor();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await background.getByText(job!.id).waitFor();
+  const [response] = await Promise.all([
+    page.waitForResponse("**/stop-job"), background.getByRole("button", { name: "停止进程" }).click(),
+  ]);
+  const resumedText = await answer(active.runId);
+  const finished = await service.host.history.detail(active.runId);
+  fact("停止单进程 / 转回模型 / 最终状态", [response.status(), resumedText, finished?.status]);
+  // 注入 I3：把 stopJob 替换为 cancel，Run 取消且替身无法接收工具结果。
+  verdict(response.ok() && resumedText === "进程已停止，本轮继续。" && finished?.status === "COMPLETED" &&
+    finished.jobs.length === 0 && !await background.count() && !await panel.count(),
+    "插话提前让出，重载仍能看到原进程，停止后模型收到回执，任务继续到完成");
 }
 
 async function verify() {
   banner("Atlas 工作台浏览器验收", "用户在真实页面上可以新建项目、审批、交付、续聊、检查执行及恢复吗？");
-  const fixture = await workspaceFixture();
+  const fixture = await workspaceFixture("bailian", true);
   try {
     const browser = await chromium.launch().catch((e) => {
       if (!String(e).includes("Executable doesn't exist")) throw e;

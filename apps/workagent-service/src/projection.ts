@@ -98,6 +98,12 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
   // ── 轨道一：transcript（入参、结果原文、模型正文）
   let firstUserTextSeen = false;
   for (const e of sorted(input.entries)) {
+    if (e.kind === "ACTION_FACT" && e.meta?.metaKind === "JOB_CLOSED") {
+      const { toolCallId, outcome, preview } = e.meta;
+      if (typeof toolCallId === "string" && typeof outcome === "string" && typeof preview === "string") {
+        touch(toolCallId, e.sequence, e.createdAt, "TRANSCRIPT").jobCloseout = { outcome, preview };
+      }
+    }
     if (e.kind !== "MESSAGE" || !e.message) continue;
     const m = e.message;
     const seq = e.sequence;
@@ -207,7 +213,13 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
       }
       case "AttemptStarted": {
         const a = byAction(out, actionToCall, ev.payload.actionId);
-        if (a && a.toolName === "(未知)") a.toolName = ev.payload.toolName;
+        if (a) {
+          if (a.toolName === "(未知)") a.toolName = ev.payload.toolName;
+          a.attempt = {
+            actionId: String(ev.payload.actionId), startedAt: at,
+            description: ev.payload.description, timeoutMs: ev.payload.timeoutMs,
+          };
+        }
         break;
       }
       case "AttemptCompleted": {
@@ -222,6 +234,11 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
       case "ToolProgress": {
         const a = byAction(out, actionToCall, ev.payload.actionId);
         if (a) a.progress.push(ev.payload.note);
+        if (a?.attempt) {
+          const { kind, note, reportedAt } = ev.payload;
+          if (kind === "heartbeat") a.attempt.heartbeatAt = reportedAt ?? at;
+          else a.attempt[kind === "output" ? "output" : "progress"] = { at: reportedAt ?? at, note };
+        }
         break;
       }
       case "ToolResultExternalized": {
@@ -248,6 +265,8 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
       }
       case "ResumeUnpairedToolUse": {
         const a = touch(ev.payload.toolCallId, seq, at, "EVENT");
+        // 旧执行段的 Attempt 可能没有结束事件，不能在恢复后继续展示其在途时钟。
+        delete a.attempt;
         if (a.toolName === "(未知)") a.toolName = ev.payload.toolName;
         a.resumeBranch = {
           branch: ev.payload.branch,

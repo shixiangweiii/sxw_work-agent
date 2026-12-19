@@ -2,7 +2,7 @@ import {
   ENDPOINT_SELECTIONS,
   EndpointConfigError,
   endpointChoices,
-  loadEnv,
+  loadEnv, selectEffort,
   prepareEndpoint,
   readEndpointConfig,
   type EndpointChoice,
@@ -32,6 +32,7 @@ export class ModelCatalog {
         this.prepared.set(endpoint, binding);
         this.options.push({
           endpoint, label, modelId: binding.profile.modelId, available: true,
+          supportsThinkingEffort: binding.profile.protocol.supportsThinkingEffort,
           profileId: binding.profile.id, confidence: binding.profile.confidence, notices: binding.notices,
         });
       } catch (error) {
@@ -50,13 +51,15 @@ export class ModelCatalog {
     return binding;
   }
 
-  select(raw: unknown): EndpointChoice {
+  select(raw: unknown) {
     if (typeof raw !== "object" || raw === null || !("endpoint" in raw) || !("modelId" in raw)) {
       throw new Error("modelSelection 需要端点和模型名");
     }
     const option = this.options.find((o) => o.endpoint === raw.endpoint && o.modelId === raw.modelId);
     if (!option?.available) throw new Error(option?.reason ?? "模型选择已失效，请刷新后重新选择");
-    return option.endpoint;
+    const thinkingEffort = selectEffort(this.get(option.endpoint).profile,
+      "thinkingEffort" in raw ? raw.thinkingEffort : undefined);
+    return { endpoint: option.endpoint, thinkingEffort };
   }
 
   forResume(endpointId: string, modelId: string): EndpointChoice {

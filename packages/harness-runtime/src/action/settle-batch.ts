@@ -55,11 +55,14 @@ import type {
 } from "../ports/index.js";
 import type { ActionReceipt } from "../transcript/index.js";
 import { ToolRegistry, validateAndNormalize, effectiveRedaction } from "../tool-runtime/index.js";
+import { effectiveTimeoutMs } from "../types/tool.js";
+import { executeWithProgress } from "./progress.js";
 import { requestApproval } from "./approval.js";
 import { evaluatePolicy } from "./policy.js";
 import type { ApprovalPolicySnapshot } from "../types/run.js";
 
 export interface BatchDeps extends MaterializationDeps {
+  jobs?: import("../loop/jobs.js").SegmentJobs;
   activeSkills?: readonly SkillActivation[];
   skillSnapshots?: readonly SkillSnapshot[];
   runId: RunId;
@@ -175,6 +178,7 @@ export async function* executeBatch(
 
   let aborted = false;
   let skipRemaining = false;
+  let yielded = false;
   /**
    * 工具声明了「失败即中止本批」（ADR-0013，`haltsBatchOnFailure`）时，
    * 本次失败之后的调用一律跳过。在**每一条**失败 / 拒绝分支上调用 ——
@@ -392,10 +396,13 @@ export async function* executeBatch(
 
       // ── ⑤ 执行
       const startedAt = deps.now();
-      yield ev(deps, "AttemptStarted", { actionId, toolName: call.name });
-
-      // 进度在 execute 完成后排空，事件时间不能用于判断工具是否仍在运行。
-      const progressQueue: string[] = [];
+      const args = validation.normalized as Record<string, unknown>;
+      const timeoutMs = effectiveTimeoutMs(def, args.timeout_ms);
+      yield ev(deps, "AttemptStarted", {
+        actionId, toolName: call.name, timeoutMs,
+        ...(def.backgroundControl && typeof args.description === "string"
+          ? { description: safeDetail(deps, def, args.description).slice(0, 180) } : {}),
+      });
       const stepMs = snapshot.definition.timeoutPolicy.timeoutMs;
       const stepSignal =
         stepMs > 0 ? AbortSignal.any([deps.signal, AbortSignal.timeout(stepMs)]) : deps.signal;
@@ -406,7 +413,8 @@ export async function* executeBatch(
         humanApproval,
         recordReceipt: saveReceipt && ((receipt) => saveReceipt({ ...receipt, toolCallId: call.toolCallId })),
         workspaceRoot: deps.workspaceRoot,
-        onProgress: (n) => progressQueue.push(n),
+        onProgress: () => {},
+        redactText: (s) => safeDetail(deps, def, s),
         timezone: deps.timezone,
         executionPrivilege: deps.executionPrivilege,
       };
@@ -433,7 +441,27 @@ export async function* executeBatch(
 
       let outcome;
       try {
-        outcome = await deps.tools.execute(action, ctx);
+        const stream = executeWithProgress((report) => {
+          ctx.onProgress = report;
+          if (deps.jobs && (def.backgroundControl ? deps.registry.get(def.backgroundControl)
+            : deps.registry.all().some((s) => s.definition.backgroundControl === def.name))) {
+            ctx.jobs = deps.jobs.bind(action, ctx, (s) => safeDetail(deps, def, s));
+          }
+          const running = deps.tools.execute(action, ctx);
+          return deps.jobs ? deps.jobs.track(running) : running;
+        }, deps.now);
+        let next = await stream.next();
+        while (!next.done) {
+          const { note, kind, reportedAt } = next.value;
+          yield ev(deps, "ToolProgress", { actionId, kind, reportedAt, note: safeDetail(deps, def, note) });
+          next = await stream.next();
+        }
+        outcome = next.value;
+        if (outcome.pendingJobId) {
+          // 串行批的后项可能依赖前项的文件。交还控制权后由下一轮决定哪些可以并行。
+          yielded = true;
+          skipRemaining = true;
+        }
         if (waitsForHuman) {
           yield ev(deps, "InteractionCompleted", {
             actionId,
@@ -458,9 +486,6 @@ export async function* executeBatch(
              */
             answered: outcome.ok && !declaresNoAnswer(outcome.output),
           });
-        }
-        for (const note of progressQueue.splice(0)) {
-          yield ev(deps, "ToolProgress", { actionId, note: safeDetail(deps, def, note) });
         }
         /**
          * 工具「正常返回」但 signal 已经因超时而 abort 的情况要单独认出来。
@@ -487,10 +512,6 @@ export async function* executeBatch(
           };
         }
       } catch {
-        // 抛异常之前回报过的进展同样要发出去 —— 它恰恰是排查「卡在哪」的线索。
-        for (const note of progressQueue.splice(0)) {
-          yield ev(deps, "ToolProgress", { actionId, note: safeDetail(deps, def, note) });
-        }
         /**
          * 【定】等待段必须**闭合**，哪怕它是以异常收尾的。
          *
@@ -534,7 +555,7 @@ export async function* executeBatch(
         actionId,
         startedAt,
         finishedAt: deps.now(),
-        status: outcome.ok ? "SUCCEEDED" : "FAILED",
+        status: outcome.pendingJobId ? "YIELDED" : outcome.ok ? "SUCCEEDED" : "FAILED",
         sideEffectState: outcome.sideEffectState,
         error: outcome.error,
       };
@@ -547,7 +568,8 @@ export async function* executeBatch(
         durationMs: (attempt.finishedAt ?? startedAt) - startedAt,
       });
 
-      if (outcome.sideEffectState === "UNKNOWN" || outcome.sideEffectState === "PARTIALLY_APPLIED") {
+      // 在途作业的未知效果由 pendingJobs 跟踪，收取后按实际结果处理，不提前登记永久缺口。
+      if (!outcome.pendingJobId && (outcome.sideEffectState === "UNKNOWN" || outcome.sideEffectState === "PARTIALLY_APPLIED")) {
         if (def.pauseOnUncertainEffect) skipRemaining = true;
         recoveryItems.push({
           what: def.pauseOnUncertainEffect ? (outcome.error?.safeMessage ?? `${call.name} 的外部结果未核实`) : `${call.name} → ${resolvedEffect.scope.value}`,
@@ -706,7 +728,7 @@ export async function* executeBatch(
       }
     }
     // 【定】所有出口都经过这里。缺失的 result 在此补齐。
-    finalize(calls, ledger, deps.signal.aborted || aborted, skipRemaining);
+    finalize(calls, ledger, deps.signal.aborted || aborted, skipRemaining, yielded);
     // 【定】result 补齐了，事实也必须补齐 —— 两者是同一条不变量的两面。
     recordUnmetRequired(calls, deps, ledger, verifiedCallIds, actionIdByCall, verifications, causeByCall);
   }
@@ -868,11 +890,13 @@ function finalize(
   ledger: Map<string, ModelContent>,
   aborted: boolean,
   skipped: boolean,
+  yielded: boolean,
 ): void {
   for (const c of calls) {
     if (ledger.has(c.toolCallId)) continue;
     const reason = aborted
       ? "执行被取消，该工具未启动"
+      : yielded ? "前项仍在执行，本批后续操作未启动。请根据依赖关系在后续轮次决定是否执行。"
       : skipped
         ? "同批中较早的操作失败，按结算策略跳过"
         : "未执行（批提前结束）";

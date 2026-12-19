@@ -182,6 +182,28 @@ await runVerify(async () => {
       "只允许总结时，第二次请求不再暴露工具，原工具未再次执行");
   });
 
+  section("思考强度 · 新建 → 暂停 → 新进程续跑");
+  for (const choice of ["off", "low", "high", "max"] as const) {
+    await trial("思考-" + choice, async (workspace, provider) => {
+      await cli(workspace, "--task", "查看项目", ...(choice === "high" ? [] : ["--thinking-effort", choice]));
+      const paused = await inspect(workspace);
+      await cli(workspace, "--resume", paused.id, "--budget-checkpoint", paused.budget.checkpoint!.checkpointId,
+        "--budget-decision", "extend", "--add-budget", "turns=2");
+      const done = await inspect(workspace);
+      const wire = provider.messageBodies as Array<{ thinking?: { type?: string }; output_config?: { effort?: string } }>;
+      fact(choice + " 首轮与续跑", wire.map((b) => b.thinking?.type + "/" + (b.output_config?.effort ?? "无强度")));
+      // 将适配器读取的 effort 改为 undefined，四组都会在真实 HTTP 请求处翻红。
+      const history = JSON.stringify(wire[1]);
+      const restored = choice === "off" ? !history?.includes('"type":"thinking"')
+        : history?.includes("reasoning-canary") && history.includes("signature-canary");
+      verdict(restored && done.spec.agentSpec.model.parameters.thinkingEffort === choice && done.status === "COMPLETED" &&
+        wire.length === 2 && wire.every((b) => choice === "off"
+          ? b.thinking?.type === "disabled" && !("output_config" in b)
+          : b.thinking?.type === "enabled" && b.output_config?.effort === choice),
+      "思考档位 " + choice + " 在 RunSpec、两轮 HTTP 请求和重启恢复中一致");
+    });
+  }
+
   section("D. 点名技能的预算恢复");
   await trial("技能恢复", async (workspace, provider) => {
     const skills = join(root, "skills dir");

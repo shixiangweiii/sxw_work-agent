@@ -3,7 +3,7 @@ import {
   ArrowUp, ChartColumn, Check, ChevronDown, Files, FileText, Gauge, ListChecks, LoaderCircle, MessageSquarePlus,
   BookOpen, NotebookPen, Plus, Search, ShieldCheck, ShieldQuestion, Square, X, Zap,
 } from "lucide-react";
-import type { UiConversation, UiRunDetail, UiServiceInfo, UiStateResponse } from "../../web-api.js";
+import type { UiThinkingEffort, UiConversation, UiRunDetail, UiServiceInfo, UiStateResponse } from "../../web-api.js";
 import { Menu, Modal } from "./controls.js";
 import { BudgetForm, BudgetMenu, LongWarning, type BudgetChoice } from "./BudgetControls.js";
 import { api, errorText, runPath } from "./api.js";
@@ -14,6 +14,8 @@ const suggestions = [
   { label: "撰写周报", Icon: FileText, prompt: "根据本周项目资料撰写工作周报，包含已完成的工作、待解决的问题和下周计划。" },
   { label: "梳理文件", Icon: Files, prompt: "请盘点项目文件，按主题整理一份目录索引，并标注可能重复或过期的内容。先不要修改文件。" },
 ];
+
+const effortLabels = { off: "关闭", low: "低", high: "高", max: "最大" };
 
 const modes = {
   DEFAULT: { name: "默认审批", Icon: ShieldCheck, help: "项目内可逆写入自动放行，执行命令等需要确认。" },
@@ -60,6 +62,10 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   const key = "atlas.draft." + activeWorkspaceId + "." + (task?.id || "new");
   const [text, setText] = useState(() => sessionStorage.getItem(key) || "");
   const [queued, setQueued] = useState<QueueItem | null>(() => JSON.parse(sessionStorage.getItem(key + ".pending") || "null"));
+  const [effort, setEffort] = useState<UiThinkingEffort>(() => {
+    const saved = sessionStorage.getItem("atlas.thinkingEffort");
+    return saved && Object.hasOwn(effortLabels, saved) ? saved as UiThinkingEffort : "high";
+  });
   const [modelChoice, setModelChoice] = useState(service.endpoint);
   const [budget, setBudget] = useState<BudgetChoice>({});
   const [showBudget, setShowBudget] = useState(false);
@@ -145,7 +151,8 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
       } else {
         const result = await api<{ conversationId: string }>("/api/runs", { method: "POST", body: {
           activeWorkspaceId, expectedApprovalMode: service.approvalModeId, conversationId: task?.id, ...(meetingMode ? { meeting: true } : { task: message }),
-          modelSelection: { endpoint: selected.endpoint, modelId: selected.modelId },
+          modelSelection: { endpoint: selected.endpoint, modelId: selected.modelId,
+            thinkingEffort: selected.supportsThinkingEffort ? effort : undefined },
           budgetMode: budget.mode, expectedBudgetVersion: service.budgetVersion,
           guardFailures: long ? guard : undefined,
           budgets: customLimits ? budget.limits : undefined,
@@ -225,7 +232,7 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
     <div className="composer">
       <textarea ref={textarea} rows={1} data-testid="composer" aria-label="任务内容"
         value={content} readOnly={meetingMode || sending}
-        placeholder={live ? "补充说明，将在下一轮送达…" : task ? "继续对话…" : "描述任务，交给 Atlas 处理…"}
+        placeholder={live ? "补充说明，下一轮送达。可唤醒进程等待，命令继续运行…" : task ? "继续对话…" : "描述任务，交给 Atlas 处理…"}
         onChange={(e) => updateDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -246,14 +253,26 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
         {approvalMenu}
         {!live && <BudgetMenu service={service} choice={budget} setChoice={setBudget}
           customize={() => setShowBudget(true)} busy={busy} />}
-        <div className="spacer" />
-        {live ? <>
-          <span className="running-model ellipsis">{currentModel}</span>
+        {live ? <div className="model-actions">
+          <span className="running-model ellipsis">{currentModel}
+            {last?.spec.thinkingEffort && " · 思考" + effortLabels[last.spec.thinkingEffort]}</span>
           {text.trim() && <button data-testid="send" className="icon submit" disabled={!canSend}
             title="发送补充说明" onClick={() => void send()}><MessageSquarePlus /></button>}
           <button className="icon submit" title="停止执行" aria-label="停止执行" data-testid="stop"
             disabled={busy} onClick={() => void command(runPath(active!) + "/cancel", { activeWorkspaceId })}><Square fill="currentColor" size={13} /></button>
-        </> : <>
+        </div> : <div className="model-actions">
+          {selected.supportsThinkingEffort && <Menu label="选择思考档位" above className="tool effort-picker" disabled={busy}
+            trigger={<><span>思考 · {effortLabels[effort]}</span><ChevronDown className="tiny" /></>}>
+            <div className="menu-caption">下次执行的思考强度</div>
+            {(Object.keys(effortLabels) as UiThinkingEffort[]).map((value) =>
+              <button key={value} onClick={() => {
+                setEffort(value);
+                sessionStorage.setItem("atlas.thinkingEffort", value);
+              }}>
+                <span>{effortLabels[value]} · {value}{value === "high" && "（默认）"}</span>
+                {value === effort && <Check className="checkmark" />}
+              </button>)}
+          </Menu>}
           <Menu label="选择模型" above className="tool model-picker" disabled={busy}
             trigger={<><span className="ellipsis">{currentModel}</span><ChevronDown className="tiny" /></>}>
             <div className="menu-caption">下一次执行使用的模型</div>
@@ -268,7 +287,7 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
             title={otherLive ? "请等待当前任务结束" : "发送 · Enter"} onClick={() => void send()}>
             {sending ? <LoaderCircle className="rotate" /> : <ArrowUp strokeWidth={2.4} />}
           </button>
-        </>}
+        </div>}
       </div>
     </div>
     {!task && !meetingMode && <div className="suggestions">

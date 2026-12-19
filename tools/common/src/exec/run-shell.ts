@@ -41,7 +41,7 @@ import type {
   ToolExecutionOutcome,
   ToolSnapshot,
 } from "@workagent/harness-runtime";
-import { asId, makeError } from "@workagent/harness-runtime";
+import { asId, effectiveTimeoutMs, makeError } from "@workagent/harness-runtime";
 import { artifactKindOf } from "../artifact-checks/index.js";
 import { isInsideWorkspace, resolveToolPath } from "../fs/fs-common.js";
 import { SHELL_RESOLVER_REF } from "./shell-effect-resolver.js";
@@ -75,6 +75,8 @@ const MAX_STREAM_CHARS = 30_000;
  */
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_YIELD_MS = 10_000;
+const MAX_YIELD_MS = 30_000;
 /**
  * 步级超时 = 工具允许的最大值 **＋ 余量**。
  *
@@ -134,8 +136,11 @@ export const runShellDefinition: ToolDefinition = {
    *
    * 版本是冻结工具快照的显式身份之一；入参或执行语义变化就必须升版。
    */
-  version: "1.1.1",
+  version: "2.0.0",
   name: "run_shell",
+  backgroundControl: "manage_process",
+  defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+  maxTimeoutMs: MAX_TIMEOUT_MS,
   /**
    * ── 【定】① 这一条是**承诺**，必须与 `sandbox.ts` 放行的范围逐字对齐 ──
    *
@@ -215,8 +220,9 @@ export const runShellDefinition: ToolDefinition = {
     "curl 加 --fail，结尾断言产出数量与预期一致。" +
     "管道的退出码只取决于**最后**一条命令，前面的失败会被吞掉 —— " +
     "不这么写的话，某一项失败时命令照样退出 0，你会把一个不完整的结果当成完成。" +
-    '返回 JSON：{"exitCode","stdout","stderr","truncated","durationMs","note"}。' +
-    "命令返回非零退出码不算工具故障，看 exitCode 字段判断。",
+    "结果为 RUNNING 时命令仍在运行，用 manage_process 等待或停止它，避免重复启动。" +
+    "中间结果按完整行增量返回，阶段性统计请换行输出。后台工作请用 yield_time_ms=0，主命令结束时回收同组子进程。" +
+    "可先处理独立工作。命令退出后检查 commandStatus、exitCode 和 truncated。工具调用成功仍可能有非零退出码。",
   inputSchema: {
     type: "object",
     // 【定】显式严格：未声明的键丢弃。见 validateAndNormalize 的标准语义那段。
@@ -229,7 +235,11 @@ export const runShellDefinition: ToolDefinition = {
       },
       timeout_ms: {
         type: "number",
-        description: `超时毫秒数，默认 ${DEFAULT_TIMEOUT_MS}，上限 ${MAX_TIMEOUT_MS}`,
+        description: `命令总超时毫秒数，默认 ${DEFAULT_TIMEOUT_MS}，上限 ${MAX_TIMEOUT_MS}，让出后继续计时`,
+      },
+      yield_time_ms: {
+        type: "number",
+        description: `首次等待毫秒数，整数 0～${MAX_YIELD_MS}，默认 ${DEFAULT_YIELD_MS}，0 立即让出。声明产物或无 manage_process 时同步等待完成。`,
       },
       allow_network: {
         type: "boolean",
@@ -319,15 +329,27 @@ export const runShellDefinition: ToolDefinition = {
  */
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
 
+interface ShellInput {
+  command: string;
+  description?: string;
+  timeout_ms?: number;
+  yield_time_ms?: number;
+  allow_network?: boolean;
+  artifact_path?: string;
+  artifact_role?: string;
+}
+
+interface ShellOutput {
+  stdout: string;
+  stderr: string;
+  stdoutBytes: number;
+  stderrBytes: number;
+  truncated: boolean;
+  exitCode?: number;
+}
+
 export async function executeRunShell(
-  input: {
-    command: string;
-    description?: string;
-    timeout_ms?: number;
-    allow_network?: boolean;
-    artifact_path?: string;
-    artifact_role?: string;
-  },
+  input: ShellInput,
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionOutcome> {
   // 两档都需要 Seatbelt。UNRESTRICTED 仍限制凭证文件读取。
@@ -350,7 +372,38 @@ export async function executeRunShell(
     };
   }
 
-  const timeoutMs = clampTimeout(input.timeout_ms);
+  const timeoutMs = normalizeShellTimeout(input.timeout_ms);
+  const yieldMs = input.yield_time_ms ?? DEFAULT_YIELD_MS;
+  if (!Number.isSafeInteger(yieldMs) || yieldMs < 0 || yieldMs > MAX_YIELD_MS) {
+    return {
+      ok: false, output: "", sideEffectState: "NOT_STARTED",
+      error: makeError({
+        code: "TOOL_SHELL_YIELD_INVALID", source: "TOOL_INPUT", category: "VALIDATION",
+        retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NOT_STARTED",
+        safeMessage: `yield_time_ms 须为 0～${MAX_YIELD_MS} 的整数，命令未启动。`,
+      }),
+    };
+  }
+  const output: ShellOutput = { stdout: "", stderr: "", stdoutBytes: 0, stderrBytes: 0, truncated: false };
+  // 仅传说明，不把可能含凭证的命令正文复制进进度事件或进程列表。
+  const description = input.description?.trim() || "本地命令";
+  // 产物核验必须与发起它的 Action 配对。后台句柄只能在装配了管理工具的执行段中签发。
+  if (ctx.jobs && !input.artifact_path?.trim()) {
+    return ctx.jobs.start({
+      description, timeoutMs,
+      snapshot: () => ({ ...output }),
+      run: (signal, onProgress) => runProcess(input, { ...ctx, signal, onProgress }, timeoutMs, output),
+    }, yieldMs);
+  }
+  return runProcess(input, ctx, timeoutMs, output);
+}
+
+async function runProcess(
+  input: ShellInput,
+  ctx: ToolExecutionContext,
+  timeoutMs: number,
+  output: ShellOutput,
+): Promise<ToolExecutionOutcome> {
   const allowNetwork = input.allow_network === true;
 
   /**
@@ -381,13 +434,6 @@ export async function executeRunShell(
   // 两个档位下 `$TMPDIR` 的含义不变。少了它，同一句任务在两档下要写两种命令，
   // 而那个差别没有任何地方会讲给模型听。
   const tmpDir = mkdtempSync(join(tmpdir(), "wa-shell-"));
-  const profile = buildSandboxProfile({
-    workspaceRoot: ctx.workspaceRoot,
-    tmpDir,
-    allowNetwork,
-    executionPrivilege: ctx.executionPrivilege,
-  });
-
   /**
    * `shopt -u extglob` 借自 Claude Code 的 `bashProvider.ts`：
    * 扩展 glob 的展开发生在我们判定之后，而文件名本身是攻击者可控的。
@@ -396,7 +442,6 @@ export async function executeRunShell(
   const script = `shopt -u extglob 2>/dev/null || true\n${input.command}`;
 
   const started = Date.now();
-  ctx.onProgress(`开始执行：${input.description ?? truncate(input.command, 60)}`);
   // 文件快照与审批期间可能已经取消。abort 监听器不会回放之前发生的事件。
   if (ctx.signal.aborted) {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -410,6 +455,12 @@ export async function executeRunShell(
   }
 
   return await new Promise<ToolExecutionOutcome>((resolveOutcome) => {
+    const profile = buildSandboxProfile({
+      workspaceRoot: ctx.workspaceRoot,
+      tmpDir,
+      allowNetwork,
+      executionPrivilege: ctx.executionPrivilege,
+    });
     const child = spawn(SANDBOX_EXEC, ["-p", profile, "/bin/bash", "-c", script], {
       cwd: ctx.workspaceRoot,
       /**
@@ -445,23 +496,37 @@ export async function executeRunShell(
 
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
-    let stdout = "";
-    let stderr = "";
-    let truncated = false;
     let settled = false;
     let killedBy: "timeout" | "cancel" | undefined;
 
-    const append = (which: "out" | "err", chunk: string) => {
-      const cur = which === "out" ? stdout : stderr;
-      if (cur.length >= MAX_STREAM_CHARS) {
-        truncated = true;
-        return;
+    // 进度只传计数。直接分块脱敏会泄漏跨 chunk 的凭证；结果仍走统一的脱敏出口。
+    let reportedBytes = 0;
+    let reportedAt = 0;
+    const report = (flush = false) => {
+      const total = output.stdoutBytes + output.stderrBytes;
+      if (total === reportedBytes || (!flush && Date.now() - reportedAt < 1000)) return;
+      reportedAt = Date.now();
+      reportedBytes = total;
+      ctx.onProgress(`已收到 stdout ${output.stdoutBytes} 字节、stderr ${output.stderrBytes} 字节`, "output");
+    };
+    const full = new Set<"stdout" | "stderr">();
+    // 截断可能把敏感值截成两段，舍弃整个残行，字节计数仍表示实际接收量。
+    const completeLines = (which: "stdout" | "stderr") => {
+      const stream = output[which];
+      if (stream && !stream.endsWith("\n")) {
+        output[which] = stream.slice(0, stream.lastIndexOf("\n") + 1);
+        output.truncated = true;
       }
-      const room = MAX_STREAM_CHARS - cur.length;
-      if (chunk.length > room) truncated = true;
-      const piece = chunk.slice(0, room);
-      if (which === "out") stdout += piece;
-      else stderr += piece;
+    };
+    const append = (which: "stdout" | "stderr", chunk: string) => {
+      if (full.has(which)) return;
+      const room = MAX_STREAM_CHARS - output[which].length;
+      output[which] += chunk.slice(0, room);
+      if (chunk.length > room) {
+        full.add(which);
+        output.truncated = true;
+        completeLines(which);
+      }
     };
 
     /**
@@ -471,8 +536,16 @@ export async function executeRunShell(
      * 两半各自解出一个替换字符 —— 而本仓的主要使用场景就是中文输出。
      * `StringDecoder` 会把不完整的尾字节留到下一次，这是它存在的理由。
      */
-    child.stdout.on("data", (b: Buffer) => append("out", outDecoder.write(b)));
-    child.stderr.on("data", (b: Buffer) => append("err", errDecoder.write(b)));
+    child.stdout.on("data", (b: Buffer) => {
+      output.stdoutBytes += b.length;
+      append("stdout", outDecoder.write(b));
+      report();
+    });
+    child.stderr.on("data", (b: Buffer) => {
+      output.stderrBytes += b.length;
+      append("stderr", errDecoder.write(b));
+      report();
+    });
 
     const killTree = () => {
       if (child.pid === undefined) return;
@@ -484,46 +557,47 @@ export async function executeRunShell(
       }
     };
 
+    // 命令中用 & 启动并重定向了子进程时，单靠 close 事件会遗留孤儿。
+    // 只操作本次 detached 创建的进程组，不能根据模型提供的 PID 杀进程。
+    let drainTimer: NodeJS.Timeout | undefined;
+    child.once("exit", () => {
+      killTree();
+      // 脱离原组的进程可能仍持有管道。给在途数据留出排空时间，再关闭本端，防止一直等不到 close。
+      drainTimer = setTimeout(() => {
+        output.truncated = true;
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1000);
+    });
+
     // ── 心跳（HEARTBEAT 是声明出去的承诺，不是装饰）──
     const heartbeat = setInterval(() => {
-      ctx.onProgress(`仍在执行，已 ${Math.round((Date.now() - started) / 1000)} 秒`);
+      report(true);
+      ctx.onProgress(`仍在执行，已 ${Math.round((Date.now() - started) / 1000)} 秒`, "heartbeat");
     }, HEARTBEAT_MS);
 
     const timer = setTimeout(() => {
-      killedBy = "timeout";
+      killedBy ??= "timeout";
       killTree();
     }, timeoutMs);
 
     const onAbort = () => {
-      killedBy = "cancel";
+      killedBy ??= "cancel";
       killTree();
     };
     ctx.signal.addEventListener("abort", onAbort, { once: true });
 
-    const cleanup = () => {
+    const clearWatchers = () => {
+      clearTimeout(drainTimer);
       clearInterval(heartbeat);
       clearTimeout(timer);
       ctx.signal.removeEventListener("abort", onAbort);
-      /**
-       * 【定】per-run 临时目录必须删掉（2026-08-30 评审）。
-       *
-       * 原来只清 timer 与 listener，`mkdtempSync` 建的目录**永不回收** ——
-       * 每条命令泄漏一个，而它还在沙箱的可写白名单里。
-       * 与「仪器不得在被测系统之外留痕」是同一条纪律，只是这次留痕的是工具。
-       *
-       * 失败不抛：清理失败不该把一次成功的执行变成失败。
-       */
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        /* 清不掉就算了，不能让收尾动作改变这次调用的结果 */
-      }
     };
 
     const finish = (o: ToolExecutionOutcome) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      clearWatchers();
       resolveOutcome(o);
     };
 
@@ -545,6 +619,18 @@ export async function executeRunShell(
     });
 
     child.on("close", (code, signal) => {
+      if (settled) return;
+      clearWatchers();
+      append("stdout", outDecoder.end());
+      append("stderr", errDecoder.end());
+      report(true);
+      // 序列化后行首的 key 可能紧跟转义字符，不能依赖 JSON 字符串上的单词边界。
+      // 进程已结束，可以一次脱敏整个流，取消前尚未换行的诊断同样能保留下来。
+      const safeOutput = {
+        ...output,
+        stdout: ctx.redactText?.(output.stdout) ?? output.stdout,
+        stderr: ctx.redactText?.(output.stderr) ?? output.stderr,
+      };
       void (async () => {
       const durationMs = Date.now() - started;
 
@@ -571,10 +657,10 @@ export async function executeRunShell(
         const partial = JSON.stringify({
           killedBy,
           partialOutput: true,
-          stdout,
-          stderr,
+          ...safeOutput,
+          commandStatus: killedBy === "timeout" ? "TIMEOUT" : "CANCELLED",
           durationMs,
-          note: `命令被${killedBy === "timeout" ? "超时" : "取消"}终止，以上是终止前已经收到的输出，**不完整**。`,
+          note: `命令被${killedBy === "timeout" ? "超时" : "取消"}终止，终止前的输出**不完整**。`,
         });
         finish({
           ok: false,
@@ -583,7 +669,7 @@ export async function executeRunShell(
           error: makeError({
             code: killedBy === "timeout" ? "TOOL_SHELL_TIMEOUT" : "TOOL_SHELL_CANCELLED",
             source: "TOOL_HANDLER",
-            category: "CANCELLED",
+            category: killedBy === "timeout" ? "TIMEOUT" : "CANCELLED",
             retryability: "NEVER",
             sideEffectState: "UNKNOWN",
             safeMessage:
@@ -596,6 +682,7 @@ export async function executeRunShell(
       }
 
       const exitCode = code ?? -1;
+      output.exitCode = exitCode;
       const exitNote = semanticsFor(input.command, exitCode);
 
       /**
@@ -611,12 +698,11 @@ export async function executeRunShell(
       const declared = await collectDeclaredArtifact(input, ctx, exitCode, preSnapshot);
 
       const body = {
+        ...safeOutput,
         exitCode,
+        commandStatus: signal ? "SIGNALED" : exitCode === 0 ? "SUCCEEDED" : "NON_ZERO_EXIT",
         ...(signal ? { signal } : {}),
-        stdout,
-        stderr,
-        truncated,
-        ...(truncated ? { truncatedNote: `单流输出超过 ${MAX_STREAM_CHARS} 字符，已截断。` } : {}),
+        ...(output.truncated ? { truncatedNote: `输出不完整，仅保留每个流前 ${MAX_STREAM_CHARS} 字符内的完整行。` } : {}),
         durationMs,
         ...(exitNote ? { note: exitNote } : {}),
         ...(declared.note ? { artifactNote: declared.note } : {}),
@@ -642,6 +728,13 @@ export async function executeRunShell(
       });
       })();
     });
+  }).finally(() => {
+    // spawn 同步抛错、工具失败、正常完成都要清理本次临时目录。
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // 清理失败不改变已取得的命令结果。
+    }
   });
 }
 
@@ -837,9 +930,8 @@ function sanitizedEnv(tmpDir: string): NodeJS.ProcessEnv {
   return out;
 }
 
-function clampTimeout(v: number | undefined): number {
-  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return DEFAULT_TIMEOUT_MS;
-  return Math.min(Math.floor(v), MAX_TIMEOUT_MS);
+export function normalizeShellTimeout(v?: number): number {
+  return effectiveTimeoutMs(runShellDefinition, v);
 }
 
 /**
@@ -856,10 +948,6 @@ function semanticsFor(command: string, exitCode: number): string | undefined {
   const last = segments[segments.length - 1] ?? command;
   const prog = last.trim().split(/\s+/).find((t) => !t.includes("=")) ?? "";
   return EXIT_SEMANTICS[prog.replace(/^.*\//, "")]?.(exitCode);
-}
-
-function truncate(s: string, n: number): string {
-  return s.length <= n ? s : `${s.slice(0, n)}…`;
 }
 
 export const runShellSnapshot: ToolSnapshot = {

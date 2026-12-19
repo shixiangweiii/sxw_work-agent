@@ -203,7 +203,8 @@ export class RunHost {
     this.db = openWorkspaceDb(opts.dbPath);
     try {
       this.defaultEnvironment = this.environment(opts.modelCatalog.defaultEndpoint);
-      this.history = new RunHistory(this.defaultEnvironment, opts, this.runs);
+      this.history = new RunHistory(this.defaultEnvironment, opts, this.runs, (id) =>
+        this.foregroundHolder === id ? this.foregroundEnvironment?.runtime : undefined);
       this.conversations = new Conversations(opts.workspaceRoot, opts.dbPath, this.defaultEnvironment.ports);
     } catch (error) {
       this.db.close();
@@ -211,7 +212,7 @@ export class RunHost {
     }
   }
 
-  selectModel(raw: unknown): EndpointChoice {
+  selectModel(raw: unknown) {
     return this.opts.modelCatalog.select(raw);
   }
 
@@ -443,19 +444,20 @@ export class RunHost {
     task: string,
     {
       endpoint = this.opts.modelCatalog.defaultEndpoint, meeting = false,
-      conversationId, appBudget = this.budgetPlan().select(),
+      conversationId, appBudget = this.budgetPlan().select(), thinkingEffort,
     }: {
       endpoint?: EndpointChoice;
       meeting?: boolean;
       conversationId?: string;
       appBudget?: NewRunBudget;
+      thinkingEffort?: string;
     } = {},
   ): Promise<{ runId: string; conversationId: string }> {
     // 先占位再 await，避免两个命令都认为自己能启动。
     this.claimForeground(STARTING);
     try {
       const environment = this.environment(endpoint, meeting);
-      const initial = environment.makeRunSpec(task, { entry: "WEB", applicationBudget: appBudget });
+      const initial = environment.makeRunSpec(task, { entry: "WEB", applicationBudget: appBudget, thinkingEffort });
       const spec = conversationId ? await this.conversations.followUp(initial, conversationId) : initial;
       this.foregroundEnvironment = environment;
       this.foregroundSpec = spec;
@@ -513,6 +515,13 @@ export class RunHost {
      * 这与决 6 反向违例：投影凭空断言了一个假事实。
      */
     this.runs.get(runId)?.aborter.abort();
+  }
+
+  stopJob(runId: string, jobId: string): void {
+    if (this.foregroundHolder !== runId || !this.isLive(runId) ||
+        !this.foregroundEnvironment?.runtime.stopJob(asId<RunId>(runId), jobId)) {
+      throw new ConversationConflict("该进程已结束或不属于当前执行，请刷新查看。");
+    }
   }
 
   interject(runId: string, text: string): string {

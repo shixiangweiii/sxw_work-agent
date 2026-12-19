@@ -51,6 +51,7 @@ import {
   materializeResourceSnapshot,
 } from "./mech/materialize-resource.js";
 import { executeRunShell, runShellSnapshot } from "./exec/run-shell.js";
+import { executeManageProcess, manageProcessSnapshot } from "./exec/manage-process.js";
 import { isSandboxAvailable } from "./exec/sandbox.js";
 import {
   executeRequestHandoff,
@@ -84,7 +85,8 @@ export {
   materializeResourceSnapshot,
   executeMaterializeResource,
 } from "./mech/materialize-resource.js";
-export { runShellDefinition, runShellSnapshot, executeRunShell } from "./exec/run-shell.js";
+export { runShellDefinition, runShellSnapshot, executeRunShell, normalizeShellTimeout } from "./exec/run-shell.js";
+export { manageProcessDefinition, manageProcessSnapshot, executeManageProcess } from "./exec/manage-process.js";
 export { analyzeCommand, type CommandAnalysis } from "./exec/command-analysis.js";
 export {
   ShellEffectResolver,
@@ -148,7 +150,7 @@ export const commonSceneTools: ToolSnapshot[] = [
    * 两道都要能单独触发 —— E-3 的教训是「一条闸门排在另一条后面
    * 等于没有闸门」，而那条 bug 活了整整一个阶段没人发现。
    *
-   * 副作用：非 darwin 上 `fixedOverheadTokens()` 会少 180，
+   * 副作用：非 darwin 上连同下方的作业管理工具共少 360 token，
    * 跨平台比对 token 数据时要记得这一条。
    */
   ...(isSandboxAvailable() ? [runShellSnapshot] : []),
@@ -178,6 +180,7 @@ export const commonMechanismTools: ToolSnapshot[] = [
    */
   declareUnmetSnapshot,
   updatePlanSnapshot,
+  ...(isSandboxAvailable() ? [manageProcessSnapshot] : []),
 ];
 
 export const commonTools: ToolSnapshot[] = [...commonSceneTools, ...commonMechanismTools];
@@ -299,6 +302,9 @@ export class CommonToolHandler implements ToolHandlerPort {
             ...(input["timeout_ms"] === undefined
               ? {}
               : { timeout_ms: Number(input["timeout_ms"]) }),
+            ...(input["yield_time_ms"] === undefined
+              ? {}
+              : { yield_time_ms: Number(input["yield_time_ms"]) }),
             /**
              * 【定】只有**严格等于 true** 才放行网络。
              *
@@ -330,6 +336,12 @@ export class CommonToolHandler implements ToolHandlerPort {
           },
           ctx,
         );
+      case "manage_process":
+        return executeManageProcess({
+          action: input["action"],
+          process_id: input["process_id"],
+          yield_time_ms: input["yield_time_ms"],
+        }, ctx);
       case "request_handoff":
         return executeRequestHandoff(
           {

@@ -174,6 +174,8 @@ export class HarnessRuntime {
 
       return yield* this.driveLoop(runId, gen);
     } finally {
+      interrupts.cancel("执行段结束");
+      await interrupts.jobs.close();
       this.running.delete(String(runId));
       this.interruptsByRun.delete(String(runId));
       await segment.release(this.deps.ports.clock.now());
@@ -302,11 +304,16 @@ export class HarnessRuntime {
       const priorFacts = readRunFacts(entries);
       if (!priorFacts) throw new Error("缺少初始运行事实，无法确认已用预算");
       const evidence = copyEvidence(priorFacts);
+      // 已交还句柄的请求已经有结果，不会触发未配对恢复。原进程失联必须独立核对。
+      for (const pending of priorFacts.pendingJobs ?? []) {
+        evidence.recoveryItems.push({ ...pending, blocksRun: true });
+      }
       const { verifications, recoveryItems, artifactChecks, completionSignals } = evidence;
+      const expired = recoveryItems.flatMap((item) => item.jobId ? [item.jobId] : []);
       const branchCounts = { ...priorFacts.resumeBranchCounts };
       let lastSequence = Math.max(lastSeq, priorFacts.lastSequence);
       const snapshotFacts = (): ResumableRunFacts => ({
-        ...priorFacts, ...evidence, resumeBranchCounts: branchCounts, lastSequence,
+        ...priorFacts, ...evidence, pendingJobs: [], resumeBranchCounts: branchCounts, lastSequence,
       });
       const emit = async <T extends RunEvent["type"]>(
         type: T,
@@ -611,6 +618,14 @@ export class HarnessRuntime {
         // 先持久化人工销账。状态改为 RUNNING 后崩溃也不会复活已处理的阻塞项。
         await ports.transcript.append(makeRunFactsEntry(runId, facts, ports.clock.now()));
       }
+      if (expired.length) {
+        const notice: ContextMessage = {
+          role: "user", origin: "RUNTIME", turn: priorFacts.turnCount,
+          content: [{ type: "text", text: `[系统事件] 上一段的作业句柄已失效：${expired.join("、")}。请核实外部状态，不要自动重放。` }],
+        };
+        lastSequence = await ports.transcript.append({ runId, kind: "MESSAGE", message: notice, createdAt: ports.clock.now() });
+        messages.push(notice);
+      }
       if (current !== "BUDGET_REQUIRED") await this.setStatus(runId, "RUNNING");
 
       const gen = runLoop({
@@ -629,6 +644,8 @@ export class HarnessRuntime {
 
       return yield* this.driveLoop(runId, gen);
     } finally {
+      interrupts.cancel("执行段结束");
+      await interrupts.jobs.close();
       this.running.delete(key);
       this.interruptsByRun.delete(key);
       await segment?.release(ports.clock.now());
@@ -702,6 +719,10 @@ export class HarnessRuntime {
     return id;
   }
 
+  stopJob(runId: RunId, id: string): boolean {
+    return this.interruptsByRun.get(String(runId))?.jobs.stop(id) ?? false;
+  }
+
   cancel(runId: RunId, reason?: string): void {
     this.interruptsByRun.get(String(runId))?.cancel(reason);
   }
@@ -734,6 +755,7 @@ export class HarnessRuntime {
     return {
       runId,
       runSpecId: spec.id,
+      jobs: this.interruptsByRun.get(String(runId))?.jobs.list() ?? [],
       // 同 resume()：spec 在就意味着状态行在（同一个事务写下的）。
       status,
       turnCount: facts?.turnCount ?? 0,

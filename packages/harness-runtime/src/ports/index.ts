@@ -262,7 +262,40 @@ export interface ToolHandlerPort {
   ): Promise<ToolExecutionOutcome>;
 }
 
+export type ProgressKind = "heartbeat" | "progress" | "output";
+
+export interface ToolJobSnapshot {
+  id: string;
+  actionId: string;
+  description: string;
+  startedAt: number;
+  timeoutMs: number;
+  status: "RUNNING" | "FINISHED";
+  stdoutBytes: number;
+  stderrBytes: number;
+  exitCode?: number;
+}
+
+export interface ToolJobSpec {
+  description: string;
+  timeoutMs: number;
+  run(signal: AbortSignal, onProgress: ToolExecutionContext["onProgress"]): Promise<ToolExecutionOutcome>;
+  snapshot(): {
+    stdoutBytes: number; stderrBytes: number; stdout: string; stderr: string; truncated: boolean; exitCode?: number;
+  };
+}
+
+export interface ToolJobs {
+  start(spec: ToolJobSpec, yieldMs: number): Promise<ToolExecutionOutcome>;
+  wait(id: string, yieldMs: number): Promise<ToolExecutionOutcome>;
+  stop(id: string): Promise<ToolExecutionOutcome>;
+  list(): ToolJobSnapshot[];
+}
+
 export interface ToolExecutionContext {
+  jobs?: ToolJobs;
+  /** 在 JSON 编码前对有边界的原始文本脱敏，编码后仍会复核。 */
+  redactText?: (raw: string) => string;
   activeSkills?: readonly SkillActivation[];
   /** 已取得外部回执时先落盘，再进行后续回读。调用方复用冻结身份核验。 */
   /** 仅在这次动作的参数已获真人确认后签发，不从模型入参反序列化。 */
@@ -270,7 +303,7 @@ export interface ToolExecutionContext {
   recordReceipt?: (receipt: { externalId: string; identity: string }) => Promise<void>;
   signal: AbortSignal;
   workspaceRoot: string;
-  onProgress(note: string): void;
+  onProgress(note: string, kind?: ProgressKind): void;
   /**
    * 随 AgentSpec 冻结的 IANA 时区名。
    *
@@ -294,6 +327,8 @@ export interface ToolExecutionContext {
 }
 
 export interface ToolExecutionOutcome {
+  /** 此次请求已经交还控制权，作业仍需后续取回。 */
+  pendingJobId?: string;
   skillActivation?: SkillActivation;
   ok: boolean;
   output: string;

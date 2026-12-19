@@ -86,6 +86,13 @@ export async function startFakeProvider(
       : tool
         ? toolUseEvents(tool, ordinal)
         : finalTextEvents(ordinal);
+    // 关闭思考时服务端不会给工具轮补一个虚假的空推理块。同步调整 SSE block 序号。
+    if (tool && !truncateThis && (body as { thinking?: { type?: string } }).thinking?.type === "disabled") {
+      events.splice(1, 4);
+      for (const event of events as { index?: number }[]) {
+        if (event.index !== undefined) event.index--;
+      }
+    }
     eventsByMessage.push(events);
     const slowThisResponse = slowNext;
     slowNext = false;

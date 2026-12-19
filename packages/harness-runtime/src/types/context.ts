@@ -96,6 +96,7 @@ export interface ContextItem {
  * 阈值判断必须先扣除它，否则「还剩多少上下文可用」算错。
  */
 export interface ContextFrame {
+  modelParameters?: import("./run.js").ModelConfigurationSnapshot["parameters"];
   skills?: SkillUsage;
   /** 一次性收尾请求。协议层省略全部工具，Runtime 仍在执行前拒绝任何工具块。 */
   summaryOnly?: boolean;
