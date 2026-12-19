@@ -26,10 +26,42 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { createSegment } from "./langfuse.js";
-import type { ExecutionPrivilege, RunEvent, TraceSinkPort } from "@workagent/harness-runtime";
+import {
+  executionPrivilegeOf, isThinkingEffort,
+  type ExecutionPrivilege, type RunEvent, type RunSpec, type TraceSinkPort,
+} from "@workagent/harness-runtime";
+
+/**
+ * CLI 与 Web 从同一份冻结规格取诊断身份。恢复时保留旧任务的阈值，
+ * 诊断版本则描述当前执行段写入的事件格式，即使工作树尚未提交也可以分辨。
+ */
+export function traceRunFields(spec: RunSpec) {
+  const { agentSpec, endpointProfile } = spec;
+  const effort = agentSpec.model.parameters.thinkingEffort;
+  return {
+    contextDiagnosticsVersion: 1,
+    contextPolicy: agentSpec.contextPolicy,
+    reasoningBlockRule: endpointProfile.context.reasoningBlockRule,
+    historyRotation: endpointProfile.context.historyRotation ?? null,
+    modelContextTokens: endpointProfile.limits?.maxContextTokens ?? null,
+    thinkingEffort: isThinkingEffort(effort) ? effort : null,
+    endpointProfile: `${endpointProfile.id}@${endpointProfile.observedAt}`,
+    modelId: agentSpec.model.modelId,
+    executionPrivilege: executionPrivilegeOf(agentSpec),
+    task: spec.input.task,
+    timezone: agentSpec.timezone,
+  };
+}
 
 export interface TraceHeader {
   runId: string;
+  /** 生产入口总是携带。独立评测和旧版轨迹可能没有绑定冻结规格。 */
+  contextDiagnosticsVersion?: number;
+  contextPolicy?: RunSpec["agentSpec"]["contextPolicy"];
+  reasoningBlockRule?: string;
+  historyRotation?: string | null;
+  modelContextTokens?: number | null;
+  thinkingEffort?: string | null;
   commit: string;
   gitDirty: boolean | "unknown";
   nodeVersion: string;
@@ -61,6 +93,7 @@ export interface TraceHeader {
 }
 
 export class FileTraceSink implements TraceSinkPort {
+  warning?: string;
   private headerWritten = false;
   private eventCount = 0;
   private resolvedPath: string | undefined;
@@ -85,6 +118,7 @@ export class FileTraceSink implements TraceSinkPort {
   constructor(
     private readonly pathFor: (runId: string) => string,
     private readonly header: () => Omit<TraceHeader, "runId" | "segmentIndex">,
+    private readonly onFailure?: (warning: string) => void,
   ) {}
 
   /** 第一个事件到达前它是 undefined —— 那时还不知道 runId，也就还没有文件。 */
@@ -93,6 +127,24 @@ export class FileTraceSink implements TraceSinkPort {
   }
 
   emit(event: RunEvent): void {
+    if (this.warning) return;
+    try {
+      this.appendEvent(event);
+    } catch (error) {
+      this.fail(this.headerWritten ? `事件 #${event.sequence}` : "段头", error);
+    }
+  }
+
+  // 仅日常入口选择放行。首个失败后不再写本段，避免事件缺失却产生貌似完整的 footer。
+  // 错误原文可能含目录、正文或凭证，不进入终端、HTTP、SSE。
+  private fail(stage: string, error: unknown): void {
+    if (!this.onFailure) throw error;
+    this.warning = `本地 Trace 写入失败（${stage}），本段诊断记录不完整。任务仍按原策略执行。`;
+    this.segment = undefined;
+    this.onFailure(this.warning);
+  }
+
+  private appendEvent(event: RunEvent): void {
     if (!this.headerWritten) {
       const path = this.pathFor(String(event.runId));
       this.resolvedPath = path;
@@ -141,8 +193,13 @@ export class FileTraceSink implements TraceSinkPort {
    */
   finish(footer: Record<string, unknown>): void {
     // 一个事件都没发出过（比如 resume 前就抛了）时没有文件，也就没有 footer 可写。
-    if (!this.resolvedPath) return;
-    this.write({ kind: "footer", segmentIndex: this.segmentIndex, eventCount: this.eventCount, ...footer });
+    if (!this.resolvedPath || this.warning) return;
+    try {
+      this.write({ kind: "footer", segmentIndex: this.segmentIndex, eventCount: this.eventCount, ...footer });
+    } catch (error) {
+      this.fail("段尾", error);
+      return;
+    }
     if (this.segment) {
       this.published = this.segment.publish();
       this.segment = undefined;

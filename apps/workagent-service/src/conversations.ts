@@ -7,6 +7,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  contextProgress,
+  lastVisibleNote,
+  readRunFacts,
   workspaceIdOf,
   type RunHistoryEntry,
   type RunInput,
@@ -130,17 +133,16 @@ export class Conversations {
   private async excerpt(row: RunListItem): Promise<RunHistoryEntry> {
     const entries = await this.ports.transcript.readAll(row.runId);
     const artifacts = await this.ports.artifacts.listByRun(row.runId);
-    const user: string[] = [];
-    let reply = "";
-    // 原始消息与 compact 保留副本不能双算。只取用户原文、插话和最后一次模型正文，
-    // 不逐层复制此前已带入的摘录，也不从 Trace、审计请求或工具返回中补全文本。
-    for (const entry of entries) {
-      const msg = entry.message;
-      if (entry.kind !== "MESSAGE" || !msg || (msg.origin !== "USER" && msg.origin !== "MODEL")) continue;
-      const text = msg.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-      if (msg.origin === "USER") user.push(text);
-      else reply = text;
-    }
+    // 只看原始消息和压缩摘要的恢复入口。compactKept 是消息副本，重复读取会多算。
+    // 最后几轮可能只有工具调用，不能用空串覆盖较早的可见正文。
+    const messages = entries.flatMap((e) => e.kind === "MESSAGE" && e.message ? [e.message] : []);
+    const user = messages.filter((m) => m.origin === "USER")
+      .map((m) => m.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n"));
+    const reply = lastVisibleNote(messages) ?? "";
+    const index = entries.findLast((e) => e.kind === "COMPACT_BOUNDARY" && e.compactSummary?.recoveryIndexRefs?.length);
+    const progress = row.status === "FAILED"
+      ? contextProgress(index?.compactSummary ? [...messages, index.compactSummary] : messages,
+        readRunFacts(entries)?.contextStopIndexRef) : undefined;
     if (!user.length) user.push(row.task);
     let truncated = user.length > 4 || artifacts.length > 4;
     const take = (text: string, limit: number): string => {
@@ -152,6 +154,7 @@ export class Conversations {
       status: row.status,
       user: [user[0]!, ...user.slice(1).slice(-3)].map((text) => take(text, 512)),
       reply: take(reply, 2048),
+      ...(progress ? { progress } : {}),
       artifacts: artifacts.slice(-4).map((a) => take(a.path ?? a.logicalId, 256)),
       truncated,
     };

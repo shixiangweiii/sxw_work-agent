@@ -23,6 +23,7 @@ import type {
   ApprovalDecision,
   PreparedAction,
   RunEvent,
+  RunSpec,
   RunId,
   TraceSinkPort,
   TranscriptEntry,
@@ -30,7 +31,6 @@ import type {
 import {
   NullTraceSink,
   asId,
-  executionPrivilegeOf,
   readBudgetLimits,
   readRunFacts,
 } from "@workagent/harness-runtime";
@@ -81,7 +81,7 @@ import {
   type EndpointChoice,
 } from "./endpoints.js";
 import { assertKnownArgs, argValue, parseSkillsDir, RUN_VALUE_FLAGS } from "./entry-args.js";
-import { FileTraceSink } from "./trace/file-sink.js";
+import { FileTraceSink, traceRunFields } from "./trace/file-sink.js";
 import { finishRendering, renderEvent } from "./render.js";
 import { executionPlan, readExecutionPreferences, parseBudgetOptions } from "./execution-budgets.js";
 import { requestBudget, parseBudgetDecision, START_BUDGET_FLAGS, RESUME_BUDGET_FLAGS } from "./budget-prompt.js";
@@ -768,12 +768,8 @@ async function main(): Promise<void> {
     },
   });
 
-  // thunk 只在第一个事件到达时被读，那时下面这两个变量都已赋值。
-  let profileRef = "unknown";
-  let modelId = "unknown";
-  let traceTask = args.task;
-  let traceTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  let traceExecutionPrivilege: ExecutionPrivilege = args.sandbox;
+  // 第一个事件发生前已绑定本次创建或恢复的规格。预算追加开启的新执行段共用它。
+  let traceSpec: RunSpec;
   const traceTarget = args.trace;
   const newSink = () => traceTarget
     ? new FileTraceSink(
@@ -787,18 +783,11 @@ async function main(): Promise<void> {
           ...gitProvenance(),
           nodeVersion: process.version,
           entry: "cli",
-          endpointProfile: profileRef,
-          modelId,
-          task: traceTask,
+          ...traceRunFields(traceSpec),
           workspaceRoot: args.workspace,
-          // 【定】trace header 要能独立回答「这一段当时有没有沙箱」（P2-5）。
-          // 事件流里 RunStarted 也带了它 —— 两处不是重复：header 描述的是
-          // **这个段**的装配，事件描述的是**这个 Run** 冻结的那一份，
-          // 而 resume 换档会被闸门拒，所以两者必然一致（不一致本身就是信号）。
-          executionPrivilege: traceExecutionPrivilege,
-          timezone: traceTimezone,
           startedAt: new Date().toISOString(),
         }),
+        (warning) => { finishRendering(); console.warn(warning); },
       )
     : undefined;
   // 互动追加会在同一进程创建新执行段。每段独立写 header / footer。
@@ -911,8 +900,6 @@ async function main(): Promise<void> {
       ? (a: PreparedAction) => composed.computer!.describeForApproval(a)
       : undefined;
     interjectInto = (runId, text) => composed.runtime.interject(asId<RunId>(runId), text);
-    profileRef = `${composed.profile.id}@${composed.profile.observedAt}`;
-    modelId = composed.profile.modelId;
 
     /**
      * S1：把**解析后**的端点如实打出来。
@@ -964,9 +951,7 @@ async function main(): Promise<void> {
       console.log(`resume   : ${runId}（上次状态 ${snapshot.status}，已跑 ${snapshot.turnCount} 轮）`);
       const frozenSpec = await composed.ports.runs.getRunSpec(asId<RunId>(runId));
       if (!frozenSpec) throw new Error(`Run ${runId} 有状态但缺少 RunSpec`);
-      traceTask = frozenSpec.input.task;
-      traceTimezone = frozenSpec.agentSpec.timezone;
-      traceExecutionPrivilege = executionPrivilegeOf(frozenSpec.agentSpec);
+      traceSpec = frozenSpec;
       console.log("budget   : " + snapshot.budget.policy.mode + " · 启动时冻结的预算及已批准的增量（第 " +
         snapshot.budget.revision + " 次调整）" +
         snapshot.budget.axes.map((a) => a.axis + " " + a.used + "/" + (a.limit ?? "不限")).join("，"));
@@ -984,9 +969,7 @@ async function main(): Promise<void> {
       console.log();
       const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget, thinkingEffort: args.thinkingEffort });
       if (spec.agentSpec.model.parameters.thinkingEffort) console.log("思考档位 " + spec.agentSpec.model.parameters.thinkingEffort);
-      traceTask = spec.input.task;
-      traceTimezone = spec.agentSpec.timezone;
-      traceExecutionPrivilege = executionPrivilegeOf(spec.agentSpec);
+      traceSpec = spec;
       gen = composed.runtime.start(spec) as typeof gen;
     }
 
@@ -1083,7 +1066,7 @@ async function main(): Promise<void> {
           budgetUsage: readLastBudget(entries),
           finishedAt: new Date().toISOString(),
         });
-        console.log(`trace     : ${fileSink.filePath}`);
+        if (!fileSink.warning) console.log(`trace     : ${fileSink.filePath}`);
         const traceId = await fileSink.published;
         if (traceId) console.log("Langfuse  " + traceId);
       }

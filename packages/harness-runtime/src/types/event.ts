@@ -17,7 +17,7 @@ import type {
   Timestamp,
 } from "./ids.js";
 import type { Continue, Terminal } from "./loop.js";
-import type { ContextFrame, TokenCount } from "./context.js";
+import type { CompactionCompletion, CompactionEvaluation, ContextComposition, ContextFrame, TokenCount } from "./context.js";
 import type { AppliedBudgetDecision, BudgetCheckpoint } from "../budget/policy.js";
 import type { ExecutionPrivilege, ModelUsage, RunOutcome } from "./run.js";
 import type { RuntimeErrorRecord } from "./error.js";
@@ -68,12 +68,34 @@ export type RunEvent =
         invocationId: ModelInvocationId;
         items: number;
         totalTokens: number;
+        turn: number;
+        source: TokenCount["source"];
+        accuracy: TokenCount["accuracy"];
+        baseTokens: number;
+        fallbackReason?: TokenCount["fallbackReason"];
+        softLimit: number;
+        hardLimit: number;
+        targetTokens: number;
+        reservedOutputTokens: number;
+        composition: ContextComposition;
         fixedOverheadTokens: number;
         compacted: boolean;
         history?: ContextFrame["history"];
         skills?: ContextFrame["skills"];
         trust: { hasExternalUntrusted: boolean; untrustedItems: number };
       }>
+  | Ev<"ContextCompactionEvaluated", CompactionEvaluation>
+  | Ev<"ContextCompactionCompleted", CompactionCompletion>
+  | Ev<"ContextPressure", {
+      noticeCount?: TokenCount;
+      turn: number;
+      progress?: string;
+      reason: "APPROACHING" | "STALLED" | "ESCALATED" | "PROGRESS";
+      used: number;
+      soft: number;
+      limit: number;
+      notifiedModel: boolean;
+    }>
   | Ev<"ContextCompacted",
       {
         freedTokens: number;
@@ -143,6 +165,24 @@ export type RunEvent =
    * 与「工具本来就只返回了这么点」在盘上无法区分，而两者对读 trace 的人
    * 意义完全不同：前者有几百 KB 内容躺在 ResourceStore 里等着被取回。
    */
+  | Ev<"ToolResultBudgetEvaluated", {
+      turn: number;
+      actionId: ActionId;
+      toolName: string;
+      remainingTokens?: number;
+      modelOutputTokens?: number;
+      headroomTokens?: number;
+      reservedSkillTokens?: number;
+      batchLimitTokens?: number;
+      singleLimitTokens?: number;
+      batchUsedBeforeTokens: number;
+      originalTokens: number;
+      visibleTokens: number;
+      externalized: boolean;
+      indexed: boolean;
+      reason: "INLINE" | "SINGLE_LIMIT" | "BATCH_LIMIT" | "HEADROOM";
+      failure?: "TOO_LARGE" | "RESULT_WRITE" | "INDEX_WRITE" | "RESULT_AND_INDEX_WRITE";
+    }>
   | Ev<"ToolResultExternalized",
       { actionId: ActionId; toolName: string; ref: string; sizeBytes: number; approxTokens: number }>
   | Ev<"ToolResourceRefsExternalized",
@@ -200,7 +240,7 @@ export type RunEvent =
   | Ev<"BudgetSoftLimitReached", { axis: string; used: number; limit: number; ratio: number }>
   | Ev<"BudgetHardLimitReached", {
       axis: string; used: number; limit: number;
-      context?: Pick<TokenCount, "source" | "accuracy" | "baseTokens"> & { reservedOutputTokens: number; irreducibleTokens?: number };
+      context?: Pick<TokenCount, "source" | "accuracy" | "baseTokens" | "fallbackReason"> & { reservedOutputTokens: number; irreducibleTokens?: number };
     }>
   | Ev<"RecoveryRequired", { items: number }>
   | Ev<"ProgressWarning", ProgressSignal>

@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
   RedactionPort,
+  ResourceStorePort,
   RunEvent,
   ToolSnapshot,
   ToolExecutionContext,
@@ -29,7 +30,7 @@ import {
   executeBatch,
   renderToolResultForModel,
 } from "@workagent/harness-runtime";
-import { RandomIdGenerator, approveExcept } from "@workagent/testkit";
+import { RandomIdGenerator, approveExcept, strictFakeProfile } from "@workagent/testkit";
 import {
   CommonArtifactChecker,
   CommonToolHandler,
@@ -38,6 +39,8 @@ import {
   executeMaterializeResource,
   executeReadResource,
   materializeResourceSnapshot,
+  readFileSnapshot,
+  readResourceSnapshot,
 } from "@workagent/tools-common";
 import {
   SqliteArtifactStore,
@@ -50,6 +53,7 @@ import {
   ScriptedModelPort,
   banner,
   fact,
+  makeUsage,
   runVerify,
   section,
   tempWorkspace,
@@ -319,6 +323,93 @@ async function main(): Promise<void> {
       "多个单项低于 8k 的结果在累计超过 12k 时外置，且只外置按顺序越线的结果",
     );
 
+    section("E2. 接近上下文硬限时，计入预览与引用后的完整回执仍须收紧");
+    const one = { contextHeadroomTokens: 795 - 250, markers: ["a"], length: 16_569 };
+    const narrow = await runAggregateBatch(ws.root, resources, one);
+    const last = narrow.results[0];
+    const handle = last?.type === "tool_result" ? last.resourceRefs?.[0] : undefined;
+    const restored = handle && await resources.readForMaterialization(handle.ref);
+    const shown = visibleTexts(narrow.results)[0]!;
+    fact("输入余量 / 本轮输出 / 可见回执估算", [795, 250, Math.ceil(shown.length / 2.5)]);
+    fact("原文字符 / 恢复字节", [one.length, restored?.content.byteLength]);
+    // 去掉 fitResultToHeadroom 的紧凑回执，原本外置后的长预览就会耗尽余量。
+    verdict(!!handle && shown.includes(handle.ref) && Math.ceil(shown.length / 2.5) <= 68 &&
+      Buffer.from(restored?.content ?? []).toString() === "a".repeat(one.length),
+    "不足单条静态上限的回执在低余量下外置，短引用仍能逐字恢复原文");
+
+    const crowded = await runAggregateBatch(ws.root, resources, { contextHeadroomTokens: 1_200, length: 300 });
+    const costs = visibleTexts(crowded.results).map((text) => Math.ceil(text.length / 2.5));
+    fact("同批三项原本各 120，收紧后", costs);
+    // resultHeadroom 分母若固定为 2，三项共 360 token 会绕过 300 的整批上限。
+    verdict(costs.length === 3 && costs.every((cost) => cost <= 100) &&
+      crowded.events.filter((e) => e.type === "ToolResultExternalized").length === 3,
+    "逐项都能容纳时仍为同批其他调用留出空间");
+
+    const failedStore = await runAggregateBatch(ws.root, throwingStore, { ...one, contextHeadroomTokens: 0 });
+    const failure = visibleTexts(failedStore.results)[0]!;
+    const failedCalls = failedStore.events.filter((e) => e.type === "AttemptCompleted");
+    fact("零余量持久化失败", failure.slice(0, 100));
+    // 把 resultHeadroom 的 undefined 判断改为 !available 会把零余量当成不限。
+    verdict(failedCalls.length === 1 && failedCalls[0]?.payload.status === "SUCCEEDED" &&
+      failedStore.events.some((e) => e.type === "ResourcePersistenceFailed") &&
+      failure.includes("未保存") && !failure.includes("resultRef") && failure.length <= 100,
+    "零余量下外置失败明确说明缺失，不虚构引用、不改变工具执行事实或重跑");
+
+    const multiline = ["首行", "转义\t😀\"".repeat(900), "", "尾行"].join("\n");
+    const long = await resources.put({
+      kind: "text", mediaType: "text/plain", label: "分页夹具",
+      content: multiline, redactionDisposition: "TEXT_REDACTED",
+    });
+    const paged = await readAllResourcePages(long.ref, ws.root, resources, 320);
+    fact("低余量分页次数 / 最长页面字符", [paged.pageCount, paged.longest]);
+    // read_resource 若忽略传入额度，长行即使可分页也会再次被外置。
+    verdict(paged.pageCount > 1 && paged.longest <= 800 && paged.lines.join("\n") === multiline,
+      "低余量读取仍能按游标逐字恢复多行、转义字符及长单行，不产生外置套外置");
+
+    section("E3. 从真实循环传递余量，同一长行能否按预算回到下一帧");
+    const ample = await runPageAtUsage(ws.root, 10_000);
+    const tight = await runPageAtUsage(ws.root, 99_205);
+    fact("普通 / 临界页长", [ample.length, tight.length]);
+    fact("临界回执预算事件", JSON.stringify(tight.budgets[0]));
+    // 去掉 run-loop.ts 传给 executeRunBatch 的 contextHeadroomTokens，临界帧将无法请求模型。
+    verdict(ample.complete && ample.length === 12_000 && ample.next === 12_000 &&
+      tight.complete && tight.length > 0 && tight.next === tight.length &&
+      tight.tokens <= Math.floor((100_000 - 99_205 - 250) / 8) && tight.externalized === 0,
+    "正常读取仍用原始页长，临近硬限扣除模型输出后缩页，下一轮模型收到原始内容和续读游标");
+    const measured = tight.budgets[0];
+    // 注入 E4：run-batch 遗漏 modelOutputTokens 的透传。
+    verdict(tight.budgets.length === 1 && measured?.turn === 1 && measured.actionId === tight.pageAction &&
+      measured.toolName === "read_resource" && measured.remainingTokens === 795 && measured.modelOutputTokens === 250 &&
+      measured.headroomTokens === 545 && measured.batchLimitTokens === 136 && measured.singleLimitTokens === 68 &&
+      measured.originalTokens === tight.tokens && measured.visibleTokens === tight.tokens && measured.reason === "INLINE",
+    "实际循环的预算事件关联到同轮动作，入帧余量、输出、可用空间和已渲染页长逐项相符");
+
+    // 第一项占掉约 7,700，第二项仍按 12k 均分会拿到约 4,900 的页面，再次外置。
+    writeFileSync(join(ws.root, "prior.txt"), ("p".repeat(3_800) + "\n").repeat(5));
+    const mixed = await runPageAtUsage(ws.root, 10_000, true);
+    const [before, after] = mixed.budgets;
+    fact("同批首项 / 第二项可见量 / 新游标", [before?.visibleTokens, after?.visibleTokens, mixed.next]);
+    // 注入 E5：把分页提示中的 previousCostBound 置零。
+    verdict(mixed.complete && mixed.externalized === 0 && mixed.next === mixed.length && mixed.length > 0 &&
+      mixed.length < ample.length && !!before && !!after && before.visibleTokens > 7_500 &&
+      before.visibleTokens === after.batchUsedBeforeTokens && after.visibleTokens === mixed.tokens &&
+      after.singleLimitTokens === 12_000 - before.visibleTokens &&
+      before.visibleTokens + after.visibleTokens <= 12_000,
+    "前序大回执已经占用批额度时，后序分页直接缩页并继续返回原始数据");
+
+    const ordinary = resultBudgets(aggregate.events);
+    const constrained = resultBudgets(narrow.events)[0];
+    const failed = resultBudgets(failedStore.events)[0];
+    fact("常规 / 临界 / 存储失败判定", [...ordinary.map((e) => e.reason), constrained?.reason, failed?.failure]);
+    // 注入 E6：将外置前原始计数错误替换为 visibleTokens。
+    verdict(ordinary.map((e) => e.reason).join() === "INLINE,INLINE,BATCH_LIMIT" &&
+      ordinary[2]?.batchUsedBeforeTokens === 8_800 && ordinary[2]?.externalized &&
+      constrained?.reason === "HEADROOM" && constrained.originalTokens === 6_628 &&
+      constrained.visibleTokens === Math.ceil(shown.length / 2.5) && constrained.externalized && !constrained.indexed &&
+      failed?.failure === "RESULT_WRITE" && !failed.externalized && failed.headroomTokens === 0 &&
+      !/aaaaaa|res_|INJECTED_STORE_FAILURE/.test(JSON.stringify([ordinary, constrained, failed])),
+    "每个回执区分单批、上下文余量与外置失败，事件不附带原文、引用或异常内容");
+
     section("F. ResourceRefs 元数据本身超限时形成可恢复索引");
     const many = await runManyResourcesBatch(ws.root, resources);
     const manyResult = many.results[0];
@@ -391,6 +482,22 @@ async function main(): Promise<void> {
       "索引超过一页时分页落在行边界上：每一页都由完整的条目组成，读一页用一页",
     );
 
+    const tiny = await runManyResourcesBatch(ws.root, resources, 0);
+    const tinyIndex = tiny.events.find((e) => e.type === "ToolResourceRefsExternalized")?.payload;
+    const tinyBody = visibleTexts(tiny.results)[0]!;
+    const tinyRead = tinyIndex && await readAllResourcePages(tinyIndex.indexRef, ws.root, resources);
+    fact("零余量索引回执", tinyBody.slice(0, 100));
+    // 去掉 renderToolResultForModel 中对 omitInlineMetadata 的过滤会重复附加整份元数据。
+    verdict(!!tinyIndex && tinyBody.includes(tinyIndex.indexRef) && tinyBody.length <= 100 &&
+      tinyRead?.lines.length === 122 && tiny.results[0]?.type === "tool_result" &&
+      tiny.results[0].resourceRefs?.[0]?.ref === tinyIndex.indexRef,
+    "极小回执保留索引入口，类型化引用及原文、附件仍可恢复");
+    const indexedBudget = resultBudgets(tiny.events)[0];
+    // 注入 F3：预算事件漏记 packed.indexReference。
+    verdict(indexedBudget?.indexed === true && indexedBudget.externalized &&
+      indexedBudget.reason === "SINGLE_LIMIT" && indexedBudget.visibleTokens === Math.ceil(tinyBody.length / 2.5),
+    "同一项既外置正文又外置附件索引时，两种结果分别可观测，可见量只算最终短引用");
+
     section("G. fetch_url 流式上限与转换后 Resource 元数据");
     const html = await executeFetchUrl(
       { url: "https://8.8.8.8/page.html" },
@@ -459,6 +566,52 @@ async function main(): Promise<void> {
   }
 }
 
+/** 只替换模型的前缀计数与回复，真正读取 SQLite 里的长行。下一帧按实际协议正文计增量。 */
+async function runPageAtUsage(workspaceRoot: string, used: number, precedingFile = false) {
+  const trace = new CollectingTraceSink();
+  const input = { ref: "" };
+  const toolBodies = (body: unknown) => {
+    type Request = { messages: Array<{ content: Array<{ type: string; tool_use_id?: string; content?: string }> }> };
+    return (body as Request | undefined)?.messages.flatMap((m) => m.content)
+      .filter((block) => block.type === "tool_result") ?? [];
+  };
+  const model = new ScriptedModelPort([
+    { reasoning: "夹具", toolCalls: [
+      ...(precedingFile ? [{ toolCallId: "prior", name: "read_file", input: { path: "prior.txt" } }] : []),
+      { toolCallId: "page", name: "read_resource", input },
+    ] },
+    { text: "已收到部分数据", toolCalls: [] },
+  ], (body) => {
+    const results = toolBodies(body);
+    return used + (results.length ? 250 : 0) +
+      results.reduce((sum, r) => sum + Math.ceil((r.content?.length ?? 0) / 2.5), 0);
+  }, 0, makeUsage(used, 250));
+  const c = compose({
+    workspaceRoot, dbPath: ":memory:", approvalDecider: approveExcept([]), trace,
+    profileOverride: strictFakeProfile(), modelPortOverride: model, tools: [readResourceSnapshot, readFileSnapshot],
+  });
+  try {
+    input.ref = (await c.ports.resources.put({
+      kind: "text", mediaType: "text/plain", label: "大回执",
+      content: "a".repeat(16_569), redactionDisposition: "TEXT_REDACTED",
+    })).ref;
+    for await (const _ of c.runtime.start(c.makeRunSpec("读取一页并结束"))) { /* 驱动运行 */ }
+    const text = toolBodies(model.requestBodies[1]).find((block) => block.tool_use_id === "page")?.content;
+    const page = JSON.parse(text ?? "{}") as { content?: string; nextLineOffset?: number };
+    return {
+      complete: model.turnsConsumed === 2 && trace.byType("LoopTerminated")[0]?.payload.outcome?.kind === "SUCCESS",
+      length: page.content?.length ?? 0, next: page.nextLineOffset,
+      tokens: Math.ceil((text?.length ?? 0) / 2.5), externalized: trace.byType("ToolResultExternalized").length,
+      budgets: resultBudgets(trace.events),
+      pageAction: trace.byType("AttemptStarted").find((e) => e.payload.toolName === "read_resource")?.payload.actionId,
+    };
+  } finally { c.db.close(); }
+}
+
+function resultBudgets(events: readonly RunEvent[]) {
+  return events.flatMap((e) => e.type === "ToolResultBudgetEvaluated" ? [e.payload] : []);
+}
+
 /**
  * 像模型那样用 read_resource 一页页读完一个文本 Resource，把行拼回来。
  * 续读用工具自己给的 nextStartLine / nextLineOffset —— 判据不替它算游标，
@@ -468,18 +621,21 @@ async function readAllResourcePages(
   ref: string,
   workspaceRoot: string,
   resources: SqliteResourceStore,
-): Promise<{ lines: string[]; pageCount: number; splitLines: number }> {
+  inlineResultLimitTokens?: number,
+): Promise<{ lines: string[]; pageCount: number; splitLines: number; longest: number }> {
   const lines: string[] = [];
   let pageCount = 0;
+  let longest = 0;
   let splitLines = 0;
   let startLine = 1;
   let lineOffset = 0;
   for (let guard = 0; guard < 1_000; guard += 1) {
     const outcome = await executeReadResource(
       { ref, start_line: startLine, line_offset: lineOffset },
-      context(workspaceRoot),
+      { ...context(workspaceRoot), inlineResultLimitTokens },
       resources,
     );
+    longest = Math.max(longest, outcome.output.length);
     if (!outcome.ok) throw new Error(`read_resource 失败：${outcome.error?.safeMessage}`);
     const page = JSON.parse(outcome.output) as {
       content: string;
@@ -496,7 +652,7 @@ async function readAllResourcePages(
       lines[lines.length - 1] += pieces.shift() ?? "";
     }
     lines.push(...pieces);
-    if (!page.truncated) return { lines, pageCount, splitLines };
+    if (!page.truncated) return { lines, pageCount, splitLines, longest };
     startLine = page.nextStartLine ?? startLine;
     lineOffset = page.nextLineOffset ?? 0;
   }
@@ -506,6 +662,7 @@ async function readAllResourcePages(
 async function runManyResourcesBatch(
   workspaceRoot: string,
   resources: SqliteResourceStore,
+  contextHeadroomTokens?: number,
 ): Promise<Awaited<ReturnType<typeof drainBatch>>> {
   const snapshot: ToolSnapshot = {
     toolId: asId("tool_many_resources_fixture"),
@@ -539,6 +696,7 @@ async function runManyResourcesBatch(
       [{ toolCallId: "many_1", name: "many_resources_fixture", input: {} }],
       {
         runId: asId("run_many_resources"),
+        contextHeadroomTokens,
         invocationId: "inv_many_resources",
         registry: new ToolRegistry([snapshot]),
         tools: {
@@ -709,9 +867,14 @@ function readTreeText(root: string): string {
   return out;
 }
 
+function visibleTexts(results: Awaited<ReturnType<typeof drainBatch>>["results"]): string[] {
+  return results.flatMap((r) => r.type === "tool_result" ? [renderToolResultForModel(r.content, r.resourceRefs)] : []);
+}
+
 async function runAggregateBatch(
   workspaceRoot: string,
-  resources: SqliteResourceStore,
+  resources: ResourceStorePort,
+  options: { contextHeadroomTokens?: number; markers?: string[]; length?: number } = {},
 ): Promise<{ events: RunEvent[]; results: Awaited<ReturnType<typeof drainBatch>>["results"] }> {
   const snapshot: ToolSnapshot = {
     toolId: asId("tool_resource_batch_fixture"),
@@ -746,13 +909,14 @@ async function runAggregateBatch(
     },
   };
   const generator = executeBatch(
-    ["a", "b", "c"].map((marker, index) => ({
+    (options.markers ?? ["a", "b", "c"]).map((marker, index) => ({
       toolCallId: `aggregate_${index}`,
       name: "resource_batch_fixture",
       input: { marker },
     })),
     {
       runId: asId("run_resource_aggregate"),
+      contextHeadroomTokens: options.contextHeadroomTokens,
       invocationId: "inv_resource_aggregate",
       registry: new ToolRegistry([snapshot]),
       tools: {
@@ -760,7 +924,7 @@ async function runAggregateBatch(
           ok: true,
           output: String(
             (action.normalizedInput as Record<string, unknown>)["marker"] ?? "x",
-          ).repeat(11_000),
+          ).repeat(options.length ?? 11_000),
           sideEffectState: "NO_EFFECT" as const,
         }),
       },

@@ -422,8 +422,8 @@ async function outcomes() {
   const event = hard.trace.byType("BudgetHardLimitReached")[0]?.payload;
   fact("硬限事件", JSON.stringify(event));
   // 注入 A09a：将硬限 used 改回 compiled.irreducibleTokens。
-  verdict(exhausted.terminal.reason === "CONTEXT_EXHAUSTED" && event?.used === 5005 && event.limit === 1000 &&
-    event.context?.source === "REMOTE" && event.context.baseTokens === 5 &&
+  verdict(exhausted.terminal.reason === "CONTEXT_EXHAUSTED" && event?.used === 5000 && event.limit === 1000 &&
+    event.context?.source === "REMOTE" && event.context.baseTokens === 0 &&
     event.context.reservedOutputTokens === DEFAULT_CONTEXT_POLICY.reservedOutputTokens,
   "A09a 事件报告触发硬限的原始值、来源、底数与输出预留");
   const usage = [];

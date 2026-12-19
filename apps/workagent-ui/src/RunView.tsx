@@ -162,7 +162,7 @@ function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expa
     </div>,
   ];
   let steps: UiTranscriptEntry[] = [];
-  let hasReply = false;
+  let lastReply = "";
   function flush() {
     if (!steps.length) return;
     messages.push(<Steps key={steps[0]!.id} entries={steps} />);
@@ -171,27 +171,32 @@ function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expa
   for (const entry of detail.timeline) {
     if (entry.kind === "SYSTEM_NOTICE" && ["RunStarted", "LoopTerminated"].includes(entry.eventType)) continue;
     if (entry.kind === "USER_MESSAGE" && entry.origin === "TASK") continue;
-    if (entry.kind === "USER_MESSAGE" && entry.origin === "INTERJECTION") {
+    if (entry.kind === "SYSTEM_NOTICE" && entry.eventType === "ContextPressure") {
+      flush();
+      messages.push(<p className={entry.severity === "INFO" ? "rv-muted" : "rv-warning"} role="status" key={entry.id}>{entry.text}</p>);
+    } else if (entry.kind === "USER_MESSAGE" && entry.origin === "INTERJECTION") {
       flush();
       messages.push(<div className="rv-user" key={entry.id}>{entry.text}</div>);
     } else if (entry.kind === "ASSISTANT_MESSAGE" && entry.text.trim()) {
       flush();
-      hasReply = true;
+      lastReply = entry.text.trim();
       messages.push(<div className="rv-answer" key={entry.id}><Answer text={entry.text} /></div>);
     } else {
       steps.push(entry);
     }
   }
   flush();
-  if (!hasReply && detail.outcome?.summary) {
-    messages.push(<div className="rv-answer" key="summary"><Answer text={detail.outcome.summary} /></div>);
+  // 有阶段性回复的任务仍可能因触顶停止。保留交接，正常收尾的同一份正文只画一次。
+  const summary = detail.outcome?.summary?.trim();
+  if (summary && summary !== lastReply) {
+    messages.push(<div className="rv-answer" key="summary"><Answer text={summary} /></div>);
   }
   return messages;
 }
 
 const results: Record<string, string> = {
   SUCCESS: "已完成", COMPLETED_WITH_LIMITS: "仍有事项待确认", USER_REJECTED: "部分操作已拒绝",
-  BUDGET_EXHAUSTED: "已因预算或资源保护停止", CONTEXT_EXHAUSTED: "对话上下文已满", QUOTA_EXHAUSTED: "模型配额已用尽",
+  BUDGET_EXHAUSTED: "已因预算或资源保护停止", CONTEXT_EXHAUSTED: "因上下文限制停止", QUOTA_EXHAUSTED: "模型配额已用尽",
   CANCELLED: "已取消", FAILED: "执行失败",
 };
 const statuses: Record<string, string> = {
@@ -223,13 +228,14 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
   const usage = detail.snapshot.budgetUsage;
   const waiting = history ? [] : pending.filter((entry) => entry.runId === runId);
   const last = detail.timeline.findLast((entry) => entry.kind === "ASSISTANT_MESSAGE" && entry.text.trim());
-  const reply = last?.kind === "ASSISTANT_MESSAGE" ? last.text : outcome?.summary;
+  const reply = outcome?.summary || (last?.kind === "ASSISTANT_MESSAGE" ? last.text : undefined);
   const live = !history && detail.liveInThisProcess;
   const caution = outcome && !["SUCCESS", "CANCELLED"].includes(outcome.kind);
   return <article className="rv-run" data-run-id={runId}>
     <Messages detail={detail} expand={expand} expanding={expanding} />
     {live && stream && <div className="rv-answer rv-stream"><Answer text={stream} /></div>}
     {live && <LiveExecution detail={detail} act={act} waiting={waiting.length > 0} streaming={!!stream} />}
+    {detail.traceWarning && <p className="rv-warning" role="status">{detail.traceWarning}</p>}
     {detail.serviceError && <p className="rv-danger rv-error" role="alert">{detail.serviceError}</p>}
     {waiting.map((item) => <PendingAction key={item.pendingId} item={item} privilege={spec.executionPrivilege} act={act} />)}
     {outcome && (outcome.incompleteItems.length > 0 || outcome.recoveryItems.length > 0) &&
@@ -335,7 +341,8 @@ export function RunDrawer({ detail, onClose, inspect, executionPrivilege }: Draw
               {entry.truncated && <span className="rv-warning">已截断</span>}
             </summary>
             <p>{entry.user.join("\n")}</p>
-            <p>{entry.reply}</p>
+            {entry.reply && <p>{entry.reply}</p>}
+            {entry.progress && <p>{entry.progress}</p>}
             {entry.artifacts.length > 0 && <p>产物 · {entry.artifacts.join("、")}</p>}
             <p className="rv-muted">{entry.status} · {entry.runId}</p>
           </details>)}

@@ -81,11 +81,16 @@ async function main(): Promise<void> {
   const billingRejected = mismatch(original, {
     ...original, tokens: { ...original.tokens, billedInputFormula: "INPUT_ONLY" },
   })?.includes("冻结时指纹") === true;
+  const rotationRejected = mismatch(original, {
+    ...original, context: { ...original.context, historyRotation: "CHECKPOINT" },
+  })?.includes("冻结时指纹") === true;
   fact("逐项变化后可恢复的观测", allowed.join("、"));
-  fact("观测原布局放行 / 仅调键序放行 / 改计费拒绝", [oldLayoutAccepted, reordered, billingRejected]);
+  fact("观测原布局放行 / 仅调键序放行 / 改计费拒绝 / 改换段策略拒绝",
+    [oldLayoutAccepted, reordered, billingRejected, rotationRejected]);
   // 注入：将 observations 纳入 behaviorFingerprint 会阻断六个正例；整段比较 protocol 会误拒旧布局。
-  verdict(allowed.length === 6 && oldLayoutAccepted && reordered && billingRejected,
-    "恢复指纹区分探针观测、JSON 键序与计费行为");
+  // 删除 behaviorFingerprint 中的 historyRotation，改变换段策略也能恢复。
+  verdict(allowed.length === 6 && oldLayoutAccepted && reordered && billingRejected && rotationRejected,
+    "恢复指纹区分探针观测、JSON 键序、计费行为与换段策略");
 
   const live = process.argv.includes("--live");
 
@@ -304,8 +309,7 @@ async function main(): Promise<void> {
       workspaceRoot: ws.root,
       approvalDecider: async () => ({ approved: true }),
       trace,
-      // 声明「token 精确」但没有本地补估，而脚本化模型的两个常量对不上 ——
-      // 这正是「声明与实际不符」的形状。
+      // 主动制造远端计数 150 与实收 100 的漂移，不能依赖本地底数被错误叠加。
       profileOverride: {
         ...lenient,
         tokens: { ...lenient.tokens, countTokensAccuracy: "EXACT" },
@@ -313,7 +317,7 @@ async function main(): Promise<void> {
       modelPortOverride: new ScriptedModelPort([
         { text: "先看看", toolCalls: [{ toolCallId: "t1", name: "list_dir", input: { path: "." } }] },
         { text: "好了", toolCalls: [] },
-      ]),
+      ], () => 150),
     });
 
     const gen = composed.runtime.start(composed.makeRunSpec("触发漂移"));

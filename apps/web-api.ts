@@ -183,6 +183,8 @@ export type UiTranscriptEntry =
 export interface UiTurn {
   turn: number;
   startedAtSequence: number;
+  /** 按原事件顺序直接转述。即使未构帧或还未发出模型请求，也可定位压缩为何没生效。 */
+  contextDiagnostics?: Array<{ sequence: number; type: string; text: string }>;
   /** 主行展示同一轮最后一次编译帧；每次调用的精确帧在 modelCalls[].frame。 */
   frame?: UiModelFrame;
   /**
@@ -234,6 +236,19 @@ export interface UiModelCall {
 }
 
 export interface UiModelFrame {
+  /** 旧 Trace 没有以下诊断字段，不能拿当前服务配置补齐。 */
+  source?: string;
+  accuracy?: string;
+  fallbackReason?: string;
+  baseTokens?: number;
+  softLimit?: number;
+  hardLimit?: number;
+  targetTokens?: number;
+  reservedOutputTokens?: number;
+  composition?: {
+    system: number; notices: number; user: number; assistant: number; reasoning: number;
+    toolCalls: number; toolResults: number; images: number; toolDefinitions: number;
+  };
   /** 已编译进入这一帧的技能。完整目录和版本见该帧的 Trace。 */
   skills?: {
     availableCount: number;
@@ -560,6 +575,7 @@ export interface UiHistoryEntry {
   status: string;
   user: string[];
   reply: string;
+  progress?: string;
   artifacts: string[];
   truncated: boolean;
 }
@@ -679,6 +695,8 @@ export interface UiRunDetail {
   };
   /** 投影时两条轨道各读到多少条。缺口一眼可见（比如 `--no-trace` 跑的 Run）。 */
   tracks: { transcriptEntries: number; events: number; traceFile?: string };
+  /** 本服务观察到的诊断文件写入失败，不改变任务状态。 */
+  traceWarning?: string;
   /**
    * 服务侧驱动这个 Run 时抛出的错误原文（多半来自 `resume()` 的闸门）。
    *

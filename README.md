@@ -317,6 +317,20 @@ Web 和日常 CLI 共用本机 `.workagent-state/workspaces.json` 中的 `prefer
 - **转为长任务**解除本 Run 的累计预算。**稍后处理**保留当前检查点。**结束本次执行**保留已有文件，按预算耗尽结算为终态。旧版本已经进入 `FAILED` 的任务不会被重新激活。
 - **长任务**不设累计轮次、时长、模型调用、工具调用、计费输入及输出上限，仍然计量，模型调用可能持续产生费用。连续失败保护默认保留，可在长任务中单独关闭。无进展检测、人工停止、操作审批、沙箱、上下文窗口、单步超时与外部服务限制继续生效。一次仅运行一个前台任务。关闭服务会中断执行。
 
+#### 长工具任务的上下文
+
+重跑上次的日志调查可按[第三次实测如何启动](sxw_aicoding/第三次实测如何启动.md)准备工作区、启动服务、核对参数和保存排查记录。
+
+DeepSeek Flash 的新任务按 1,000,000 总窗口分配本地额度。**输入到 400k 提醒，到 500k 尝试压缩，整理目标 200k，输入硬限 900k**。窗口同时容纳输入与输出，实际输入上限还取决于本次输出预留和显式小窗口。未声明模型容量的端点默认仍用 100k 硬限。累计执行预算与这些单次请求限制独立。
+
+- 在支持检查点的模型上，连续 12 轮纯工具调用也会提示记录阶段进展，不用等到 400k。普通推理请求同时承担阶段汇报，不另开付费模型请求。没有正文时提供已配对工具和证据入口，不把模型推理当结论。
+- 带思考的历史在完整配对后整体换段，保留原始用户要求、插话、计划、技能、阶段正文、近期观察与可查回执。原始历史留在 SQLite。换段不重放工具，不重置 Run ID、累计用量或审批。刚收到的截图优先送入模型，容量临界时换段并提醒重新观察。
+- 连续三次未释放空间时升级提醒，收紧新回执。重复产生等大或更大的候选时暂缓两轮再试。临近硬限时允许提前重试。触顶仍以 `CONTEXT_EXHAUSTED` 停止，保存进度与证据索引。追问使用新 Run，不继承审批。
+- 在白盒的逐轮详情查看“上下文与回执预算”。主 Trace 段头 `contextDiagnosticsVersion: 1` 记录实际策略。`ContextFrameCompiled` 含计数来源、精度、回退原因与本地分项估算。每次越线核对 `ContextCompactionEvaluated` 与 `ContextCompactionCompleted`，每个回执核对 `ToolResultBudgetEvaluated`。注意 `ContextPressure` 会限频，不能用其条数推算压缩次数。Trace 写失败会提示，执行可继续。
+- 更新后重启服务并新建任务，旧版 DeepSeek 的恢复指纹与新声明不一致。第三次实测如果沿用上一次约 106k 的规模，未到软限时压缩次数为零符合预期。需要诊断时保留实际工作区内的 `.workagent` 目录和脱敏后的启动信息，勿公开凭证、会话 URL 及原始审计记录。
+
+见[调研、设计与实测判读](sxw_aicoding/架构设计/Atlas长工具任务上下文接续.md)。日志场景可组合[日志排查示例技能](examples/skills/log-investigation/SKILL.md)与已审阅的查询技能。示例技能不提供生产数据访问，也不会自动启用。
+
 #### 命令行与调试
 
 ```bash
@@ -379,7 +393,8 @@ npm run verify:budget-resume       # 同 Run 持久检查点、追加、竞态�
 npm run verify:budget-cli          # CLI 子进程与本地回环 Provider
 npm run verify:budget-workspace    # 双视图浏览器预算流程
 npm run verify:long-run            # 1,000 轮、重启、压缩、分页与回放
-npm run verify:long-context        # DeepSeek 协议保留上下文硬限
+npm run verify:long-context        # DeepSeek 形状千轮换段、取消和重启续跑
+npm run verify:context-checkpoint  # 已配对检查点、预警与不可压缩时的硬限
 npm run verify:all                 # 运行全部已注册脚本，每条打印可读证据与判据合计
 ```
 
@@ -397,7 +412,8 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:budget-cli` | 默认模型、命令行预算与跨进程追加不一致 |
 | `verify:budget-workspace` | 工作台或白盒的设置、预算决策、多轴与跨页提示失效 |
 | `verify:long-run` | 千轮执行的计量、压缩、分页、取消或恢复失效 |
-| `verify:long-context` | 长任务错误忽略模型上下文硬限，或误报为可以追加的预算 |
+| `verify:long-context` | 带推理的工具历史无法换段、重启重复执行或缺少最后一页答复 |
+| `verify:context-checkpoint` | 旧推理进入新前缀、丢失工具证据、无收益仍提交、触顶当成可追加预算 |
 | `verify:crash` | 三个崩溃窗口 × 三条恢复分支有缺口 |
 | `verify:drift` | 端点漂移检测或 resume 端点一致性闸门失效 |
 | `verify:tools` | 边界破了，或工具声明与实现对不上 |

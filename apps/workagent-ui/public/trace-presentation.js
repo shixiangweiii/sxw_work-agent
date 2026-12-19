@@ -11,6 +11,9 @@ const TRACE_EVENT_META = {
   LoopTerminated: { label: "循环终止", category: "lifecycle", tone: "flow", important: true },
   ResumeStarted: { label: "恢复执行", category: "lifecycle", tone: "flow", important: true },
   ContextFrameCompiled: { label: "上下文帧已编译", category: "model", tone: "model" },
+  ContextCompactionEvaluated: { label: "压缩评估", category: "model", tone: "model" },
+  ContextCompactionCompleted: { label: "压缩结果", category: "model", tone: "model" },
+  ContextPressure: { label: "上下文预警", category: "model", tone: "warn", important: true },
   ContextCompacted: { label: "上下文已压缩", category: "model", tone: "warn", important: true },
   ModelStreamDelta: { label: "模型流式增量", category: "model", tone: "muted" },
   ModelInvocationCompleted: { label: "模型调用完成", category: "model", tone: "model" },
@@ -26,6 +29,7 @@ const TRACE_EVENT_META = {
   InteractionCompleted: { label: "人工接管结束", category: "human", tone: "warn", important: true },
   InterjectionAccepted: { label: "插话已接收", category: "human", tone: "warn", important: true },
   ToolResultExternalized: { label: "工具结果已外置", category: "tool", tone: "tool", important: true },
+  ToolResultBudgetEvaluated: { label: "回执预算", category: "tool", tone: "tool" },
   ToolResourceRefsExternalized: { label: "ResourceRefs 已索引", category: "tool", tone: "tool", important: true },
   ResourceStored: { label: "Resource 已保存", category: "tool", tone: "tool", important: true },
   ResourcePersistenceFailed: { label: "Resource 保存失败", category: "diagnostic", tone: "bad", important: true },
@@ -127,10 +131,55 @@ function traceEventPresentation(line) {
       break;
     case "ContextFrameCompiled":
       summary = (payload.items ?? "?") + " 项 · " + (payload.totalTokens ?? "?") + " token" +
+        (payload.source ? " · " + payload.source + " / " + payload.accuracy : "") +
+        (payload.fallbackReason ? " · 回退 " + payload.fallbackReason : "") +
+        (payload.hardLimit !== undefined ? " · 输入上限 " + payload.hardLimit : "") +
         (payload.compacted ? " · 已压缩" : "") +
         (payload.trust && payload.trust.hasExternalUntrusted
           ? " · 外部不可信项 " + payload.trust.untrustedItems
           : "");
+      break;
+    case "ContextCompactionEvaluated":
+      summary = payload.strategy + " · " + (payload.eligible ? "可尝试" : "跳过") + " · " + payload.reason +
+        " · 输入 " + payload.inputTokens + " · 软限 " + payload.softLimit + " · 硬限 " + payload.hardLimit +
+        " · 目标 " + payload.targetTokens + " · " + payload.source + " / " + payload.accuracy +
+        (payload.fallbackReason ? " · 回退 " + payload.fallbackReason : "");
+      break;
+    case "ContextCompactionCompleted":
+      abnormal = payload.status === "FAILED" || payload.status === "NO_GAIN" || !!payload.escalated;
+      important = abnormal || payload.status === "APPLIED";
+      diagnostic = abnormal;
+      if (abnormal) tone = payload.status === "FAILED" ? "bad" : "warn";
+      summary = payload.strategy + " · " + payload.status + " · " + payload.reason + " · " +
+        payload.beforeTokens + " → " + payload.afterTokens + " token · 释放 " + payload.freedTokens +
+        " · 连续未释放 " + payload.consecutiveNoGain + " 次 · " + traceDuration(payload.durationMs) +
+        (payload.targetReached ? " · 达到目标" : " · 未达目标") + (payload.escalated ? " · 已升级保护" : "") +
+        (payload.retryAfterTurn !== undefined ? " · 第 " + payload.retryAfterTurn + " 轮可重试" : "");
+      break;
+    case "ContextPressure": {
+      const progress = payload.reason === "PROGRESS";
+      const escalated = payload.reason === "ESCALATED";
+      abnormal = payload.reason === "STALLED" || escalated;
+      diagnostic = abnormal;
+      if (progress) tone = "flow";
+      summary = (progress ? "连续多轮只有工具调用" : escalated ? "连续压缩未释放空间"
+        : abnormal ? "压缩未释放空间" : "接近整理阈值") +
+        " · 输入 " + (payload.used ?? "?") + " token · 整理阈值 " + (payload.soft ?? "?") +
+        " · 上限 " + (payload.limit ?? "?") +
+        (payload.notifiedModel ? " · 已提示模型记录进展" : " · 未加入额外提示") +
+        (payload.progress ? " · " + traceClip(payload.progress, 180) : "");
+      break;
+    }
+    case "ToolResultBudgetEvaluated":
+      abnormal = Boolean(payload.failure);
+      important = abnormal || payload.reason !== "INLINE";
+      diagnostic = important;
+      if (abnormal) tone = "bad";
+      summary = (payload.toolName || "工具") + " · " + payload.reason +
+        " · 本地估算 " + payload.originalTokens + " → " + payload.visibleTokens + " token" +
+        (payload.headroomTokens !== undefined ? " · 可用额度 " + payload.headroomTokens : "") +
+        (payload.externalized ? " · 已外置" : "") + (payload.indexed ? " · 已建索引" : "") +
+        (payload.failure ? " · 保存异常 " + payload.failure : "");
       break;
     case "ContextCompacted":
       summary = "释放 " + (payload.freedTokens ?? "?") + " token · 移出 " +
@@ -317,9 +366,10 @@ function traceEventPresentation(line) {
   }
 
   const sequence = Number(line && line.sequence);
+  const label = type === "ContextPressure" && payload.reason === "PROGRESS" ? "阶段进展提醒" : base.label;
   const searchText = [
     type,
-    base.label,
+    label,
     Number.isFinite(sequence) ? "#" + sequence : "",
     summary,
     traceJson(payload, false),
@@ -330,7 +380,7 @@ function traceEventPresentation(line) {
     payload,
     sequence: Number.isFinite(sequence) ? sequence : undefined,
     occurredAt: Number(line && line.occurredAt),
-    label: base.label,
+    label,
     category: base.category,
     tone,
     summary: summary || "查看原始 payload",

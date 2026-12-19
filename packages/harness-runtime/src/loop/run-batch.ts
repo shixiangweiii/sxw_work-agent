@@ -1,7 +1,7 @@
 /** 首次执行和恢复重放共用工具契约、审批、落盘与事件编号。 */
 import type { ContextMessage } from "../types/transcript.js";
 import { modelSkills } from "../context/skills.js";
-import { executeBatch, type BatchOutcome, type ToolCallRequest } from "../action/settle-batch.js";
+import { executeBatch, type BatchOutcome, type ToolCallRequest, type BatchTokenUsage } from "../action/settle-batch.js";
 import type { RuntimePorts } from "../ports/index.js";
 import type { ToolRegistry } from "../tool-runtime/index.js";
 import { makeActionFactEntry, makeReceiptEntry } from "../transcript/index.js";
@@ -22,7 +22,7 @@ export function copyEvidence(facts: ResumableRunFacts): Evidence {
   };
 }
 
-interface RunBatchContext {
+interface RunBatchContext extends BatchTokenUsage {
   messages: ContextMessage[];
   runId: RunId;
   spec: RunSpec;
@@ -63,6 +63,10 @@ export async function* executeRunBatch(
       sequence = await ports.transcript.append(makeActionFactEntry(runId, fact));
     },
     resources: ports.resources,
+    turn: ctx.turn,
+    remainingTokens: ctx.remainingTokens,
+    modelOutputTokens: ctx.modelOutputTokens,
+    contextHeadroomTokens: ctx.contextHeadroomTokens,
     inlineResultLimitTokens: agentSpec.contextPolicy.inlineToolResultLimitTokens,
     inlineResultsPerBatchLimitTokens: agentSpec.contextPolicy.inlineToolResultsPerBatchLimitTokens,
     artifacts: ports.artifacts, artifactChecks: ports.artifactChecks,

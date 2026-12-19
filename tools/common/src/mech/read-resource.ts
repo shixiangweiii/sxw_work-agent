@@ -8,6 +8,7 @@
 
 import type {
   ResourceStorePort,
+  ResourceTextPage,
   ToolDefinition,
   ToolExecutionContext,
   ToolExecutionOutcome,
@@ -55,7 +56,7 @@ export const readResourceDefinition: ToolDefinition = {
 
 export async function executeReadResource(
   input: { ref: string; start_line?: number; limit?: number; line_offset?: number },
-  _ctx: ToolExecutionContext,
+  ctx: ToolExecutionContext,
   resources: ResourceStorePort | undefined,
 ): Promise<ToolExecutionOutcome> {
   if (!resources) return storeAbsent();
@@ -138,14 +139,39 @@ export async function executeReadResource(
   }
   return {
     ok: true,
-    output: JSON.stringify({
-      ...page,
-      ...(page.truncated
-        ? { nextStartLine: page.nextStartLine, nextLineOffset: page.nextLineOffset }
-        : {}),
-    }),
+    output: renderPage(page, ctx.inlineResultLimitTokens),
     sideEffectState: "NO_EFFECT",
   };
+}
+
+/** 外置结果的分页若再被外置，下一轮可能永远拿不到正文。按最终 JSON 缩小页，
+ * 优先保留完整行；行内偏移以原文为准，不能拿转义后的字符数当游标。
+ */
+function renderPage(page: ResourceTextPage, tokens?: number): string {
+  const full = JSON.stringify(page);
+  if (tokens === undefined || full.length <= tokens * 2.5) return full;
+  const { ref, startLine, lineOffset, endLine, totalLines, truncated, nextStartLine, nextLineOffset, content } = page;
+  // 极小额度先让出行数统计，避免行号变长后连一个转义字符和续读游标都挤不下。
+  const fields = tokens < 100 ? { ref, lineOffset } : { ref, startLine, lineOffset, totalLines };
+  const minimal = JSON.stringify({ ...fields, endLine, truncated, nextStartLine, nextLineOffset, content });
+  if (minimal.length <= tokens * 2.5) return minimal;
+
+  for (let size = content.length; size > 1;) {
+    size = Math.floor(size / 2);
+    const newline = content.lastIndexOf("\n", size);
+    const piece = newline >= 0 ? content.slice(0, newline) : content.slice(0, size).replace(/[\uD800-\uDBFF]$/, "");
+    if (!piece && newline < 0) break;
+    const last = startLine + piece.split("\n").length - 1;
+    const partial = JSON.stringify({
+      ...fields, endLine: last, truncated: true,
+      nextStartLine: newline >= 0 ? last + 1 : startLine,
+      nextLineOffset: newline >= 0 ? 0 : lineOffset + piece.length,
+      content: piece,
+    });
+    if (partial.length <= tokens * 2.5) return partial;
+  }
+  // 已无法容纳一次分页的最小元数据。保留原引用，不能返回虚假的末页或不前进的游标。
+  return JSON.stringify({ ref, truncated: true, note: "上下文不足，保留原引用后续读取。" });
 }
 
 function storeReadFailure(ref: string, err: unknown): ToolExecutionOutcome {

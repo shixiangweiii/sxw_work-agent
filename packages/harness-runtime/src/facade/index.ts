@@ -34,6 +34,7 @@ import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
 import { applyDecision, budgetNotice, budgetSnapshot, BudgetDecisionConflict, readBudgetState, type BudgetDecision } from "../budget/policy.js";
 import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { ModelContent } from "../types/context.js";
+import { lastVisibleNote } from "../context/checkpoint.js";
 import { readProgressCheckpoint } from "../loop/progress-guard.js";
 import { runLoop } from "../loop/run-loop.js";
 import { settleWallOutcome } from "../verification/settle-outcome.js";
@@ -295,6 +296,9 @@ export class HarnessRuntime {
       const entries = await ports.transcript.readAll(runId);
       const usedToolCallIds = priorToolCallIds(entries);
       const messages = rebuildFromEntries(entries);
+      // 压缩后的消息窗口不一定包含上一次可见正文。交接从追加日志读取，避免工具轮冲掉它。
+      const lastNote = lastVisibleNote(entries.flatMap((e) =>
+        e.kind === "MESSAGE" && e.message?.origin === "MODEL" ? [e.message] : []));
       const lastSeq = entries.at(-1)?.sequence ?? 0;
       let budget = readBudgetState(spec, entries);
       if (!!budget.checkpoint !== (current === "BUDGET_REQUIRED")) {
@@ -387,11 +391,9 @@ export class HarnessRuntime {
       const stopped = budget.decisions.at(-1)?.decision === "STOP";
       if (stopped || (budget.summaryOnly && !opts.budgetDecision)) {
         const terminal: Terminal = { reason: "BUDGET_EXHAUSTED" };
-        const text = messages.findLast((m) => m.origin === "MODEL" && m.content.some((c) => c.type === "text"));
-        const summary = text?.content.flatMap((c) => c.type === "text" ? [c.text] : []).join("\n");
         const outcome = settleWallOutcome("BUDGET_EXHAUSTED", {
           verifications, recoveryItems, artifactChecks, completionSignals,
-          summary: [stopped ? "用户选择结束本次执行。" : "一次性总结已中断，不重复提交。", summary].filter(Boolean).join("\n"),
+          summary: [stopped ? "用户选择结束本次执行。" : "一次性总结已中断，不重复提交。", lastNote].filter(Boolean).join("\n"),
         });
         if (!stopped) await this.setStatus(runId, "FAILED");
         yield await emit("LoopTerminated", { terminal, outcome });
@@ -520,7 +522,7 @@ export class HarnessRuntime {
           const batch = yield* executeRunBatch(
             [{ toolCallId: u.toolCallId, name: u.toolName, input: u.input }],
             asId<ModelInvocationId>(ports.ids.next("inv")), {
-              runId, spec, ports, registry, evidence, lastSequence, messages,
+              turn, runId, spec, ports, registry, evidence, lastSequence, messages,
               signal: interrupts.signal, approvalDecider: this.deps.approvalDecider, workspaceRoot: this.deps.workspaceRoot,
               onEvent: async (event) => {
                 lastSequence = event.sequence;
@@ -637,6 +639,7 @@ export class HarnessRuntime {
         approvalDecider: this.deps.approvalDecider,
         workspaceRoot: this.deps.workspaceRoot,
         initialMessages: messages,
+        initialNote: lastNote,
         usedToolCallIds,
         initialProgress: readProgressCheckpoint(entries),
         resumeFrom: facts,

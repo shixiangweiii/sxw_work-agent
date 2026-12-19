@@ -33,16 +33,11 @@ export interface ProtocolEnforcement {
   honorsDisableParallelToolCalls: boolean;
 }
 
-/**
- * 上下文治理的硬约束。
- *
- * reasoningBlockRule 三档的来源是实测：DeepSeek 的 Anthropic 形状要求
- * assistant 回合必须带 thinking 块，但内容可以是任意合成文本、signature 可以是空串。
- * 根因是 DeepSeek 服务端按 id 持有推理内容 —— 「推理块可丢弃」在别处成立，
- * 是因为那些端点无状态，不是因为协议宽松。
- */
+/** 同一消息历史中的推理回传约束，与能否从检查点建立新上下文分别声明。 */
 export interface ContextCapability {
   reasoningBlockRule: "DROPPABLE" | "PLACEHOLDER_REQUIRED" | "VERBATIM_REQUIRED";
+  /** 仅在已完成工具配对的边界换段，不授权删改仍在回传的推理块。 */
+  historyRotation?: "CHECKPOINT";
   hasExplicitBlockCloseEvent: boolean;
   supportsExplicitCacheBreakpoints: boolean;
 }
@@ -79,7 +74,7 @@ export interface TokenAccountingCapability {
    * 【定】true 时，凡是含推理块的帧，count_tokens 的返回值都是**下界**，不是实际值。
    */
   countTokensExcludesReasoning?: boolean;
-  /** 每请求固定底数。百炼 5，DeepSeek 84 —— 差 17 倍，是端点属性不是模型属性。 */
+  /** 仅在本地估算时补入的请求模板开销。远端计数已包含模板。 */
   perRequestBaseTokens: number;
   /**
    * 计费输入公式。只读 input_tokens 会在缓存命中时低估达 85%，
@@ -166,8 +161,9 @@ export interface VisionCapability {
   preferredScreenshotLongEdgePx: number;
 }
 
-/** 组合时收紧上下文策略、生成可观测提示的端点限制。 */
+/** 端点窗口与应用内预算分别保留，避免将策略限额误认为供应商限制。 */
 export interface EndpointLimits {
+  /** 输入与输出合计的上下文窗口。 */
   maxContextTokens?: number;
   observedMaxSingleRequestTokens?: number;
   /** 实测：百炼 OpenAI 形状对 60 万 token 返回 429，同平台 Anthropic 形状接受。 */

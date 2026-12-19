@@ -31,9 +31,10 @@ import type {
 } from "../types/tool.js";
 import type { SkillActivation, SkillSnapshot } from "../types/skill.js";
 import type { ModelContent } from "../types/context.js";
-import type { ResourceReference } from "../types/resource.js";
+import { MAX_RESOURCE_BYTES, type ResourceReference } from "../types/resource.js";
 import {
-  materializeToolResult, modelVisibleTokens, packResourceReferences, persistProducedResources,
+  fitResultToHeadroom, materializeToolResult, modelVisibleTokens, packResourceReferences, persistProducedResources,
+  MIN_RECEIPT_TOKENS, resultLimits,
   type MaterializationDeps,
 } from "./tool-results.js";
 import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, RecoveryItem } from "../types/run.js";
@@ -61,7 +62,15 @@ import { requestApproval } from "./approval.js";
 import { evaluatePolicy } from "./policy.js";
 import type { ApprovalPolicySnapshot } from "../types/run.js";
 
-export interface BatchDeps extends MaterializationDeps {
+export interface BatchTokenUsage {
+  turn?: number;
+  /** 恢复未配对调用时没有这一笔入帧计数，禁止用零或累计使用量冒充。 */
+  remainingTokens?: number;
+  modelOutputTokens?: number;
+  contextHeadroomTokens?: number;
+}
+
+export interface BatchDeps extends MaterializationDeps, BatchTokenUsage {
   jobs?: import("../loop/jobs.js").SegmentJobs;
   activeSkills?: readonly SkillActivation[];
   skillSnapshots?: readonly SkillSnapshot[];
@@ -126,6 +135,10 @@ export async function* executeBatch(
   deps: BatchDeps,
 ): AsyncGenerator<RunEvent, BatchOutcome> {
   const batchId = asId<ActionBatchId>(deps.ids.next("batch"));
+  let reservedSkillTokens = 0;
+  let previousCostBound = 0;
+  const available = () => deps.contextHeadroomTokens === undefined ? undefined
+    : Math.max(0, deps.contextHeadroomTokens - reservedSkillTokens);
 
   const prepared: PreparedAction[] = [];
   const verifications: VerificationResult[] = [];
@@ -161,6 +174,15 @@ export async function* executeBatch(
       ...(skillActivation ? { skillActivation } : {}),
       ...(resourceRefs && resourceRefs.length > 0 ? { resourceRefs } : {}),
     });
+    // 激活正文在成帧时才拼入，独立预留。前序回执尚未外置，按可见量上界
+    // 给后续分页提示，避免第一项较大时，第二项读到的页面又被整批上限外置。
+    if (skillActivation) {
+      reservedSkillTokens += Math.ceil(("\n[已激活的技能指导]\n".length + skillActivation.text.length) / 2.5);
+    }
+    if (calls.length > 1) {
+      const { single } = resultLimits(deps, available(), calls.length);
+      previousCostBound += Math.min(modelVisibleTokens(content, resourceRefs), Math.max(single, MIN_RECEIPT_TOKENS));
+    }
   };
 
   /**
@@ -407,8 +429,12 @@ export async function* executeBatch(
       const stepSignal =
         stepMs > 0 ? AbortSignal.any([deps.signal, AbortSignal.timeout(stepMs)]) : deps.signal;
       const saveReceipt = deps.recordReceipt;
+      const pageLimits = resultLimits(deps, available(), calls.length);
+      const pageLimit = Math.min(pageLimits.single,
+        Math.max(0, Math.floor((pageLimits.batch - previousCostBound) / (calls.length - i))));
       const ctx: ToolExecutionContext = {
         activeSkills,
+        ...(Number.isFinite(pageLimit) ? { inlineResultLimitTokens: pageLimit } : {}),
         signal: stepSignal,
         humanApproval,
         recordReceipt: saveReceipt && ((receipt) => saveReceipt({ ...receipt, toolCallId: call.toolCallId })),
@@ -729,6 +755,10 @@ export async function* executeBatch(
     }
     // 【定】所有出口都经过这里。缺失的 result 在此补齐。
     finalize(calls, ledger, deps.signal.aborted || aborted, skipRemaining, yielded);
+    // 未执行的调用也要有能关联验证和预算的内部编号，不能把模型提供的调用 ID 拼进事件。
+    for (const c of calls) {
+      if (!actionIdByCall.has(c.toolCallId)) actionIdByCall.set(c.toolCallId, asId<ActionId>(deps.ids.next("act")));
+    }
     // 【定】result 补齐了，事实也必须补齐 —— 两者是同一条不变量的两面。
     recordUnmetRequired(calls, deps, ledger, verifiedCallIds, actionIdByCall, verifications, causeByCall);
   }
@@ -737,38 +767,64 @@ export async function* executeBatch(
    * 单条与批量 inline 预算统一在**调用顺序**上执行。
    * 放在 ledger 已完整之后，所有失败、拒绝与补齐结果都不会绕过同批累计上限。
    */
+  const headroomTokens = available();
+  const { single, batch: batchLimit } = resultLimits(deps, headroomTokens, calls.length);
   let inlineTokensInBatch = 0;
-  for (const call of calls) {
+  for (const [index, call] of calls.entries()) {
     const result = ledger.get(call.toolCallId)!;
     if (result.type !== "tool_result") continue;
+    // 当前结果即使太大也要给后续每条配对留出一个最小引用位。
+    const reserved = (calls.length - index - 1) * MIN_RECEIPT_TOKENS;
+    const freeBatch = Math.max(0, batchLimit - reserved);
+    const materialization = {
+      ...deps, inlineResultLimitTokens: single, inlineResultsPerBatchLimitTokens: freeBatch,
+    };
     const materialized = await materializeToolResult(
       result.content,
       result.resourceRefs,
-      deps,
+      materialization,
       inlineTokensInBatch,
     );
-    const actionId =
-      actionIdByCall.get(call.toolCallId) ??
-      asId<ActionId>(`act_unsettled_${call.toolCallId}`);
-    let refs = materialized.externalized
+    const actionId = actionIdByCall.get(call.toolCallId)!;
+    const refs = materialized.externalized
       ? [...(result.resourceRefs ?? []), materialized.reference!]
       : [...(result.resourceRefs ?? [])];
     const packed = await packResourceReferences(
       materialized.text,
       refs,
-      deps,
+      materialization,
       inlineTokensInBatch,
     );
-    refs = packed.resourceRefs;
+    const limit = Math.max(0, Math.min(single, freeBatch - inlineTokensInBatch));
+    const visible = fitResultToHeadroom(materialized, packed, limit);
     ledger.set(call.toolCallId, {
       ...result,
-      content: packed.text,
+      content: visible.text,
       ...(!result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint === "PLAN"
         ? { planCheckpoint: result.content }
         : {}),
-      ...(refs.length > 0 ? { resourceRefs: refs } : {}),
+      ...(visible.resourceRefs.length > 0 ? { resourceRefs: visible.resourceRefs } : {}),
     });
-    inlineTokensInBatch += modelVisibleTokens(packed.text, refs);
+    const visibleTokens = modelVisibleTokens(visible.text, visible.resourceRefs);
+    const originalTokens = materialized.approxTokens;
+    const reason = originalTokens <= limit ? "INLINE"
+      : originalTokens > (deps.inlineResultLimitTokens ?? Infinity) ? "SINGLE_LIMIT"
+        : originalTokens + inlineTokensInBatch + reserved > (deps.inlineResultsPerBatchLimitTokens ?? Infinity)
+          ? "BATCH_LIMIT" : "HEADROOM";
+    const failure = materialized.failureReason
+      ? packed.failureReason ? "RESULT_AND_INDEX_WRITE"
+        : materialized.sizeBytes > MAX_RESOURCE_BYTES ? "TOO_LARGE" : "RESULT_WRITE"
+      : packed.failureReason ? "INDEX_WRITE" : undefined;
+    yield ev(deps, "ToolResultBudgetEvaluated", {
+      turn: deps.turn ?? 0, actionId, toolName: deps.registry.get(call.name)?.definition.name ?? "UNKNOWN_TOOL",
+      remainingTokens: deps.remainingTokens, modelOutputTokens: deps.modelOutputTokens,
+      headroomTokens, reservedSkillTokens, batchUsedBeforeTokens: inlineTokensInBatch,
+      batchLimitTokens: Number.isFinite(batchLimit) ? batchLimit : undefined,
+      singleLimitTokens: Number.isFinite(limit) ? limit : undefined,
+      originalTokens, visibleTokens, externalized: materialized.externalized,
+      indexed: !!packed.indexReference, reason, ...(failure ? { failure } : {}),
+    });
+    inlineTokensInBatch += visibleTokens;
     if (materialized.failureReason) {
       yield ev(deps, "ResourcePersistenceFailed", {
         actionId,
@@ -951,8 +1007,7 @@ function recordUnmetRequired(
     const settledText = settled?.type === "tool_result" ? settled.content : "无结算记录";
     verifications.push({
       id: `ver_unmet_${c.toolCallId}`,
-      actionId:
-        actionIdByCall.get(c.toolCallId) ?? asId<ActionId>(`act_unsettled_${c.toolCallId}`),
+      actionId: actionIdByCall.get(c.toolCallId)!,
       mode: def.verification.mode,
       required: true,
       status: "FAILED",

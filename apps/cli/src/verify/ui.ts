@@ -25,6 +25,7 @@
 import { pathToFileURL } from "node:url";
 import { webCommand } from "./fixtures/web-command.js";
 import { verifyWorkbenchContract } from "./workbench-contract.js";
+import { verifyTraceContext } from "./trace-context.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -711,6 +712,7 @@ async function main(): Promise<void> {
   );
 
   await verifyWorkbenchContract();
+  await verifyTraceContext();
   await verifyModelSelection();
   await verifyAlternateDesktop();
   if (process.argv.includes("--models")) return;

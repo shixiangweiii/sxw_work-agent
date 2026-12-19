@@ -44,6 +44,10 @@ export function parseProfile(raw: Record<string, unknown>): EndpointCapabilityPr
 
   const effort = (raw.protocol as Record<string, unknown> | undefined)?.supportsThinkingEffort;
   if (effort !== undefined && typeof effort !== "boolean") throw new Error("supportsThinkingEffort 必须是布尔值");
+  const rotation = (raw.context as Record<string, unknown> | undefined)?.historyRotation;
+  if (rotation !== undefined && rotation !== "CHECKPOINT") {
+    throw new Error("端点能力声明的 context.historyRotation 只能是 CHECKPOINT");
+  }
   const tokens = raw["tokens"] as Record<string, unknown>;
   const usageFieldMap = tokens?.["usageFieldMap"];
   if (!usageFieldMap || typeof usageFieldMap !== "object" || Array.isArray(usageFieldMap)) {
@@ -247,6 +251,7 @@ function behaviorFingerprint(p: EndpointCapabilityProfile): string {
     } satisfies ProtocolEnforcement,
     context: {
       reasoningBlockRule: p.context.reasoningBlockRule,
+      historyRotation: p.context.historyRotation,
       hasExplicitBlockCloseEvent: p.context.hasExplicitBlockCloseEvent,
       supportsExplicitCacheBreakpoints: p.context.supportsExplicitCacheBreakpoints,
     } satisfies ContextCapability,

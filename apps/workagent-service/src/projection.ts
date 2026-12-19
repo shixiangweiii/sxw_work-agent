@@ -34,6 +34,7 @@ import {
   type RunEvent,
   type TranscriptEntry,
 } from "@workagent/harness-runtime";
+import { contextDiagnostic } from "../../cli/src/context-diagnostics.js";
 import type {
   UiApproval,
   UiSource,
@@ -402,6 +403,8 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
           (ev.payload.outcome.summary ? `\n${ev.payload.outcome.summary}` : ""),
         ev.payload.outcome.kind === "SUCCESS" ? "INFO" : "WARN",
       );
+    case "ContextPressure":
+      return mk(contextDiagnostic(ev), ev.payload.reason === "PROGRESS" ? "INFO" : "WARN");
     case "ContextCompacted":
       return mk(
         `上下文压缩：释放 ${ev.payload.freedTokens} token；` +
@@ -446,6 +449,9 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
     case "BudgetExecutionResumed":
       return mk("已从预算检查点继续 · " + ev.payload.checkpointId);
     case "BudgetHardLimitReached":
+      if (ev.payload.axis === "contextTokens") {
+        return mk(`输入为 ${ev.payload.used} token，超过上下文硬限 ${ev.payload.limit}。追加执行预算无法扩大上下文。`, "ERROR");
+      }
       return mk(`预算硬墙 ${ev.payload.axis}：${ev.payload.used} / ${ev.payload.limit}`, "ERROR");
     case "ProgressWarning":
       return mk(`已提示模型换一种策略。每 ${ev.payload.cycleLength} 批操作重复一次。`, "WARN");
@@ -573,6 +579,13 @@ export function projectTurns(input: ProjectionInput): UiTurn[] {
       case "TurnStarted":
         ensure(ev.payload.turn, ev.sequence);
         break;
+      case "ContextCompactionEvaluated":
+      case "ContextCompactionCompleted":
+      case "ToolResultBudgetEvaluated": {
+        const t = ensure(ev.payload.turn, ev.sequence);
+        (t.contextDiagnostics ??= []).push({ sequence: ev.sequence, type: ev.type, text: contextDiagnostic(ev) });
+        break;
+      }
       case "ContextFrameCompiled": {
         const t = ensure(current?.turn ?? 0, ev.sequence);
         const skills = ev.payload.skills;
@@ -580,6 +593,15 @@ export function projectTurns(input: ProjectionInput): UiTurn[] {
           ...(skills ? { skills: { availableCount: skills.available.length, active: skills.active } } : {}),
           items: ev.payload.items,
           totalTokens: ev.payload.totalTokens,
+          source: ev.payload.source,
+          accuracy: ev.payload.accuracy,
+          fallbackReason: ev.payload.fallbackReason,
+          baseTokens: ev.payload.baseTokens,
+          softLimit: ev.payload.softLimit,
+          hardLimit: ev.payload.hardLimit,
+          targetTokens: ev.payload.targetTokens,
+          reservedOutputTokens: ev.payload.reservedOutputTokens,
+          composition: ev.payload.composition,
           fixedOverheadTokens: ev.payload.fixedOverheadTokens,
           hasExternalUntrusted: ev.payload.trust.hasExternalUntrusted,
           untrustedItems: ev.payload.trust.untrustedItems,

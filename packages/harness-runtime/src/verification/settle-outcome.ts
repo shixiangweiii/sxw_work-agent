@@ -333,25 +333,18 @@ function deterministicWallHandoff(
   const passedActions = input.verifications
     .filter((v) => v.status === "PASSED")
     .map((v) => String(v.actionId));
-  const lines = [`Run 因${wall[kind]}停止；以下 handoff 由已落盘事实生成。`];
-  lines.push(
-    passedActions.length > 0
-      ? `已通过验证的 Action：${passedActions.join("、")}。`
-      : "没有已通过验证的 Action。",
-  );
-  lines.push(
-    deliveredArtifactIds.length > 0
-      ? `已验证交付物：${deliveredArtifactIds.join("、")}。`
-      : "没有已验证交付物。",
-  );
+  const lines = [`本次执行因${wall[kind]}停止。`];
+  if (input.summary?.trim()) lines.push(input.summary.trim());
+  if (passedActions.length) lines.push(`已通过验证的操作有 ${passedActions.join("、")}。`);
+  // 大量调查工具不要求独立验证。把 SKIPPED 混称为“没有操作通过”会让人误以为执行失败。
+  const optionalSkipped = input.verifications.filter((v) => !v.required && v.status === "SKIPPED").length;
+  if (optionalSkipped) lines.push(`有 ${optionalSkipped} 项操作无需单独验证。`);
+  if (deliveredArtifactIds.length) lines.push(`已验证的交付物有 ${deliveredArtifactIds.join("、")}。`);
   if (incompleteItems.length > 0) {
-    lines.push(`未完成或待确认：${incompleteItems.map((i) => `${i.what}（${i.why}）`).join("；")}。`);
+    lines.push(`以下事项待核实或未完成。\n${incompleteItems.map((i) => `- ${i.what}（${i.why}）`).join("\n")}`);
   } else {
     lines.push("未登记到结构化未完成项或未知副作用。");
   }
-  lines.push(
-    "Runtime 没有任务级完成契约；以上事实不能据此证明自然语言目标已全部完成。",
-  );
-  if (input.summary?.trim()) lines.push(`停止前记录：${input.summary.trim()}`);
-  return lines.join("\n");
+  lines.push("以上仅为停止时的记录，不能据此证明自然语言目标已全部完成。");
+  return lines.join("\n\n");
 }

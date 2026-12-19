@@ -115,6 +115,8 @@ export function compactMessages(
    */
   const selfProtected = (m: ContextMessage, idx: number): boolean =>
     (idx === plan?.index && !plan.replacement) ||
+    // 没有业务历史可移出时，不能单独拿提醒换一个更大的空索引。
+    m.contextWarning !== undefined ||
     recentTurns.has(m.turn) ||
     isUserInput(m) ||
     (reasoningProtected && m.content.some((c) => c.type === "reasoning"));
@@ -207,7 +209,7 @@ export function compactMessages(
 }
 
 /** 倒序找最后一次成功更新。保持工具来源，避免模型写的计划升格为用户授权或系统事实。 */
-function latestPlan(messages: ContextMessage[]): { index: number; replacement?: ContextMessage } | undefined {
+export function latestPlan(messages: ContextMessage[]): { index: number; replacement?: ContextMessage } | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]!;
     if (message.origin !== "TOOL") continue;

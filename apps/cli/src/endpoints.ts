@@ -214,19 +214,27 @@ export function prepareEndpoint(
     ? readSelectedProfile(cfg, opts.profileOverride)
     : readConnectedProfile(cfg, opts.profileOverride);
   if (opts.computer && opts.computer.config.level !== "off") requireVision(profile);
-  const requestedContextPolicy = opts.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
   const endpointContextLimit = profile.limits?.maxContextTokens;
   const contextPolicy = (() => {
-    if (endpointContextLimit === undefined ||
-        endpointContextLimit >= requestedContextPolicy.hardInputLimitTokens) {
-      return requestedContextPolicy;
+    if (endpointContextLimit === undefined) return opts.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
+    // 按声明总窗口分配本地预算，预留 10% 给输出和估算误差。实需预留更大时继续收紧。
+    // 显式小窗口保留独立的软限和整理目标，不能因换模型而自动扩大。
+    const requested = opts.contextPolicy ?? {
+      ...DEFAULT_CONTEXT_POLICY,
+      hardInputLimitTokens: Math.floor(endpointContextLimit * 0.9),
+      softInputLimitTokens: Math.floor(endpointContextLimit * 0.5),
+      compactTargetTokens: Math.floor(endpointContextLimit * 0.2),
+    };
+    const hard = Math.min(requested.hardInputLimitTokens, endpointContextLimit - requested.reservedOutputTokens);
+    if (hard <= 0) {
+      throw new EndpointConfigError("端点上下文窗口不足以容纳预留输出和输入");
     }
-    const ratio = endpointContextLimit / requestedContextPolicy.hardInputLimitTokens;
+    const ratio = Math.min(1, hard / requested.hardInputLimitTokens);
     return {
-      ...requestedContextPolicy,
-      hardInputLimitTokens: endpointContextLimit,
-      softInputLimitTokens: Math.max(1, Math.floor(requestedContextPolicy.softInputLimitTokens * ratio)),
-      compactTargetTokens: Math.max(1, Math.floor(requestedContextPolicy.compactTargetTokens * ratio)),
+      ...requested,
+      hardInputLimitTokens: hard,
+      softInputLimitTokens: Math.max(1, Math.floor(requested.softInputLimitTokens * ratio)),
+      compactTargetTokens: Math.max(1, Math.floor(requested.compactTargetTokens * ratio)),
     };
   })();
   const notices: Notice[] = [
@@ -236,8 +244,9 @@ export function prepareEndpoint(
     ...(endpointContextLimit !== undefined
       ? [{
           text:
-            `端点声明的上下文上限为 ${endpointContextLimit} tokens；` +
-            `本次输入硬限采用 ${contextPolicy.hardInputLimitTokens}。`,
+            `端点声明的总窗口为 ${endpointContextLimit} tokens，预留输出 ${contextPolicy.reservedOutputTokens}，` +
+            `输入软限 ${contextPolicy.softInputLimitTokens}，硬限 ${contextPolicy.hardInputLimitTokens}，` +
+            `整理目标 ${contextPolicy.compactTargetTokens}。`,
         }]
       : []),
     ...(profile.limits?.observedMaxSingleRequestTokens !== undefined

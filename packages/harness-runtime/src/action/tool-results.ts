@@ -12,6 +12,27 @@ export interface MaterializationDeps {
   redaction: RedactionPort;
 }
 
+export const MIN_RECEIPT_TOKENS = 40;
+
+/**
+ * 留给模型续做、协议包装和估算误差的空间不能被当前批次占满。至多分出余量的
+ * 1/4 给这批，各调用均分，单次最多用 1/8。极窄时仍要容纳最短的 JSON 引用，
+ * 不能把 0 当作不限，也不能为了省 token 丢弃配对。能否继续请求由下一帧复核。
+ */
+export function resultHeadroom(available: number | undefined, calls: number): number | undefined {
+  return available === undefined ? undefined : Math.max(MIN_RECEIPT_TOKENS, Math.floor(available / 4 / Math.max(2, calls)));
+}
+
+/** 同一组上限同时驱动工具分页、外置、短回执和诊断。没有计数的恢复分支只应用静态上限。 */
+export function resultLimits(deps: MaterializationDeps, available: number | undefined, calls: number) {
+  const perCall = resultHeadroom(available, calls);
+  const perBatch = available === undefined ? Infinity : Math.max(MIN_RECEIPT_TOKENS * calls, Math.floor(available / 4));
+  return {
+    single: Math.min(perCall ?? Infinity, deps.inlineResultLimitTokens ?? Infinity),
+    batch: Math.min(perBatch, deps.inlineResultsPerBatchLimitTokens ?? Infinity),
+  };
+}
+
 export async function materializeToolResult(
   text: string,
   resourceRefs: ResourceReference[] | undefined,
@@ -29,15 +50,15 @@ export async function materializeToolResult(
   // 本地估算，与 Context 层的 `estimatedTokens` 同一个系数。精确值要发一次
   // count_tokens，而这里每个 tool_result 都要判一次 —— 不值得。
   const approxTokens = modelVisibleTokens(text, resourceRefs);
-  const singleLimit = deps.inlineResultLimitTokens ?? 0;
-  const batchLimit = deps.inlineResultsPerBatchLimitTokens ?? 0;
-  const exceedsSingle = singleLimit > 0 && approxTokens > singleLimit;
-  const exceedsBatch = batchLimit > 0 && inlineTokensInBatch + approxTokens > batchLimit;
+  const singleLimit = deps.inlineResultLimitTokens ?? Infinity;
+  const batchLimit = deps.inlineResultsPerBatchLimitTokens ?? Infinity;
+  const exceedsSingle = approxTokens > singleLimit;
+  const exceedsBatch = inlineTokensInBatch + approxTokens > batchLimit;
 
   if ((exceedsSingle || exceedsBatch) && sizeBytes > MAX_RESOURCE_BYTES) {
     const failureReason =
       `工具结果 ${sizeBytes} 字节超过单个 Resource 的 ${MAX_RESOURCE_BYTES} 字节上限；` +
-      `只保留元数据与 preview，没有产生不可用引用。`;
+      `无法持久化完整正文。`;
     return {
       text: JSON.stringify({
         status: "RESOURCE_TOO_LARGE",
@@ -55,11 +76,12 @@ export async function materializeToolResult(
     };
   }
 
-  if (!deps.resources || (!exceedsSingle && !exceedsBatch)) {
+  if (!exceedsSingle && !exceedsBatch) {
     return { text, externalized: false, sizeBytes, approxTokens };
   }
 
   try {
+    if (!deps.resources) throw new Error("ResourceStorePort 未装配");
     const reference = await deps.resources.put({
       kind: "text",
       mediaType: "application/vnd.workagent.tool-result+text; charset=utf-8",
@@ -113,7 +135,7 @@ export async function materializeToolResult(
     };
   } catch {
     /**
-     * 【定】外置失败就 inline，不要把这次调用变成失败。
+     * 外置失败保持执行状态。余量充足时回退 inline，临界时另行缩短并说明缺失。
      *
      * 工具已经成功执行了，副作用也已经发生。因为「存不下大结果」而把它
      * 报成失败，会让模型去重做一件已经做完的事 —— 对非幂等工具就是双写。
@@ -122,8 +144,7 @@ export async function materializeToolResult(
     return {
       text,
       externalized: false,
-      failureReason:
-        "工具结果外置失败，已回退 inline",
+      failureReason: "工具结果外置失败，无法按引用取回完整正文。",
       sizeBytes,
       approxTokens,
     };
@@ -151,13 +172,8 @@ export async function packResourceReferences(
   failureReason?: string;
 }> {
   const approxTokensBefore = modelVisibleTokens(text, resourceRefs);
-  const exceedsSingle =
-    (deps.inlineResultLimitTokens ?? 0) > 0 &&
-    approxTokensBefore > (deps.inlineResultLimitTokens ?? 0);
-  const exceedsBatch =
-    (deps.inlineResultsPerBatchLimitTokens ?? 0) > 0 &&
-    inlineTokensInBatch + approxTokensBefore >
-      (deps.inlineResultsPerBatchLimitTokens ?? 0);
+  const exceedsSingle = approxTokensBefore > (deps.inlineResultLimitTokens ?? Infinity);
+  const exceedsBatch = inlineTokensInBatch + approxTokensBefore > (deps.inlineResultsPerBatchLimitTokens ?? Infinity);
   if (!deps.resources || resourceRefs.length <= 1 || (!exceedsSingle && !exceedsBatch)) {
     return {
       text,
@@ -227,6 +243,38 @@ export async function packResourceReferences(
         "ResourceRefs 索引外置失败，已保留原引用",
     };
   }
+}
+
+/**
+ * 即使外置成功，预览、元数据或索引附录本身也可能大于剩余空间。只使用刚写入
+ * ResourceStore 得到的引用构造短回执，不从不可信工具正文猜测 ref 或执行结果。
+ */
+export function fitResultToHeadroom(
+  materialized: Awaited<ReturnType<typeof materializeToolResult>>,
+  packed: Awaited<ReturnType<typeof packResourceReferences>>,
+  limit: number | undefined,
+): { text: string; resourceRefs: ResourceReference[] } {
+  if (limit === undefined || modelVisibleTokens(packed.text, packed.resourceRefs) <= limit) return packed;
+
+  const resourceRefs = packed.resourceRefs.map((r) => ({ ...r, omitInlineMetadata: true as const }));
+  const resultRef = materialized.reference?.ref;
+  const resourceIndexRef = packed.indexReference?.ref;
+  if (!resultRef) {
+    // 正文失败、附件索引成功仍须说明缺口；不能把附件句柄错当成正文引用。
+    const note = packed.failureReason ? "正文未保存，附件索引失败，勿重做。" : "正文未保存，勿重做原操作。";
+    return { text: JSON.stringify({ status: "NOT_STORED", note, resourceIndexRef }), resourceRefs };
+  }
+  const notice = resourceIndexRef
+    ? { status: "EXTERNALIZED_INDEX", resourceIndexRef }
+    : { status: "EXTERNALIZED", resultRef };
+  // 附件索引失败时原始类型化 refs 仍在 transcript，不能承诺模型能看到附件。
+  if (packed.failureReason) {
+    return { text: JSON.stringify({ ...notice, note: "附件索引失败，勿重复执行。" }), resourceRefs };
+  }
+  // 用少量开销保留正文入口，即使它也已在附件索引里。空间极小时只留索引入口。
+  const withHint = JSON.stringify({ ...notice, resultRef, retrieval: "按需用 read_resource 分页，勿重做原操作。" });
+  const text = modelVisibleTokens(withHint, resourceRefs) <= limit ? withHint : JSON.stringify(notice);
+  return { text, resourceRefs };
 }
 
 function appendResourceIndexNotice(

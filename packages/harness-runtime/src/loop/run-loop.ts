@@ -25,7 +25,10 @@ import type { ContextMessage } from "../types/transcript.js";
 import type { ModelContent } from "../types/context.js";
 import type { RunId } from "../types/ids.js";
 import type { RuntimePorts } from "../ports/index.js";
-import { compileFrame } from "../context/compile.js";
+import { compileFrame, persistStopIndex } from "../context/compile.js";
+import { contextComposition } from "../context/diagnostics.js";
+import { lastVisibleNote, NO_GAIN_LIMIT } from "../context/checkpoint.js";
+import { contextProgress } from "../context/progress.js";
 import { copyEvidence, executeRunBatch } from "./run-batch.js";
 import { settleOutcome, settleWallOutcome } from "../verification/settle-outcome.js";
 import { ToolRegistry } from "../tool-runtime/index.js";
@@ -49,6 +52,7 @@ export interface RunLoopDeps {
   workspaceRoot: string;
   /** resume() 时传入已重建的 messages；start() 时为空。 */
   initialMessages?: ContextMessage[];
+  initialNote?: string;
   /** 恢复时按完整历史初始化。Compact 只影响模型可见上下文，不改变回执归属。 */
   usedToolCallIds?: Set<string>;
   initialProgress?: ProgressCheckpoint;
@@ -120,10 +124,12 @@ export async function* runLoop(
   };
 
   const initial = deps.resumeFrom ?? initialRunFacts(spec.createdAt);
+  let consecutiveNoGain = initial.consecutiveNoGain ?? 0;
+  let compactionRetryTurn = initial.compactionRetryTurn;
   const evidence = copyEvidence(initial);
   const { verifications, recoveryItems, artifactChecks, completionSignals } = evidence;
   // 自然语言仅供交接，结算使用结构化事实。
-  let lastAssistantText: string | undefined;
+  let lastAssistantText = deps.initialNote ?? lastVisibleNote(deps.initialMessages ?? []);
 
   // 活跃时间只累计本段执行，审批与人工接管的成对事件标出等待区间。
   const segmentStartedAt = now();
@@ -168,6 +174,7 @@ export async function* runLoop(
     checkpoint: Pick<LoopState, "turnCount" | "budgetUsage" | "consecutiveFailures"> = state,
   ): ResumableRunFacts => ({
     pendingJobs: interrupts.jobs.pending(),
+    consecutiveNoGain, compactionRetryTurn,
     turnCount: checkpoint.turnCount,
     consecutiveFailures: checkpoint.consecutiveFailures,
     budgetUsage: checkpoint.budgetUsage,
@@ -220,10 +227,24 @@ export async function* runLoop(
     if (!completed) {
       await closeJobs();
     }
+    const contextStop = terminal.reason === "CONTEXT_EXHAUSTED";
+    const stopIndex = contextStop ? await persistStopIndex(state.messages, ports.resources) : undefined;
+    const summary = contextStop
+      ? [lastAssistantText, contextProgress(state.messages, stopIndex?.ref), stopIndex?.warning].filter(Boolean).join("\n\n")
+      : lastAssistantText;
     const outcome = completed ?? settleWallOutcome(wallKind(terminal), {
-      verifications, recoveryItems, artifactChecks, completionSignals, summary: lastAssistantText,
+      verifications, recoveryItems, artifactChecks, completionSignals, summary,
     });
-    const committed = completed !== undefined;
+    const durableStop = contextStop ||
+      (terminal.reason === "MODEL_ERROR" && terminal.error.code === "CONTEXT_MATERIALIZATION_FAILED");
+    if (durableStop) {
+      // 没有最后一条回复可以捎带终态。交接和 FAILED 同一事务，重启不依赖 Trace。
+      lastSequence = await ports.transcript.append({
+        ...makeRunFactsEntry(runId, { ...snapshotFacts(), finalOutcome: outcome, contextStopIndexRef: stopIndex?.ref }, now()),
+        budgetTransition: { from: "RUNNING", to: "FAILED" },
+      });
+    }
+    const committed = completed !== undefined || durableStop;
     yield await emit("LoopTerminated", { terminal, outcome });
     if (!committed) await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     return { terminal, outcome, ...(committed ? { statusCommitted: true } : {}) };
@@ -428,7 +449,11 @@ export async function* runLoop(
     const outputReserve = summaryOnly && budgets.maxOutputTokens !== undefined
       ? Math.min(spec.agentSpec.contextPolicy.reservedOutputTokens, budgets.maxOutputTokens - state.budgetUsage.outputTokens)
       : state.maxOutputTokensOverride;
+    // 先向独立 Trace 写入决策。索引 IO 若中断，能区分未尝试与开始后未返回。
+    let evaluation: RunEvent | undefined;
     const compiled = await compileFrame(state.messages, {
+      turn: state.turnCount + 1, consecutiveNoGain, retryTurn: compactionRetryTurn, clockNow: now,
+      onEvaluation: async (payload) => { evaluation = await emit("ContextCompactionEvaluated", payload); },
       protocol: ports.protocol,
       ids: ports.ids,
       policy: spec.agentSpec.contextPolicy,
@@ -437,6 +462,7 @@ export async function* runLoop(
       toolSnapshots: spec.agentSpec.toolSnapshots,
       skillSnapshots: spec.agentSpec.skillSnapshots,
       explicitSkills: spec.input.explicitSkills,
+      pendingJobIds: interrupts.jobs.list().map((job) => job.id),
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
       timezone: spec.agentSpec.timezone,
@@ -457,68 +483,90 @@ export async function* runLoop(
       timeFactAt: segmentStartedAt,
     });
 
-    if (compiled.compactionApplied.length > 0) {
-      /**
-       * R-6 的落地点：把压缩结果真的写进 transcript 与 state.messages。
-       *
-       * 修复前这两件事都没做 —— ContextCompacted 事件照发，但 state.messages
-       * 原封不动，下一轮又从完整历史开始。事件流上看压缩生效了，实际没有。
-       *
-       * ── 顺序：原子落 boundary snapshot，再改内存 ─────────────────
-       *
-       * 与循环纪律第 3 条同构。崩在中间时，transcript 只可能与内存一致或领先，
-       * 反过来则会丢掉一段只存在于内存里的压缩结果。
-       *
-       * 【定】summary 与 kept 必须住在**同一条** COMPACT_BOUNDARY payload。
-       * 拆成「先 boundary、再逐条 append kept」会产生一个真实崩溃窗口：最新
-       * boundary 已经遮蔽旧历史，而 kept 只写了一部分。单条 SQLite INSERT
-       * 要么完整出现、要么完全不出现，resume 才只会看到旧世界或完整新世界。
-       */
-      if (compiled.compactedMessages) {
-        /**
-         * 【定】只有**真的丢了消息**（compactSummary 存在）才写 boundary。
-         *
-         * boundary 的语义是「它之前的内容已被摘要取代」。没丢任何消息时
-         * 没有东西被取代，写它是错的。
-         *
-         * 那「只剥了推理块」这种情况怎么办？答案是**什么都不用做**：
-         * transcript 保留完整原文（§18.5「boundary 之前的原文保留供 Trace 与
-         * Replay 使用」本来就是这个意思），而剥离是一个纯粹的预算决定，
-         * resume 之后 compileFrame 会按当时的阈值重新算一遍。
-         * 把它记进 transcript 反而是把一次临时决定固化成了历史事实。
-         */
-        if (compiled.compactSummary && compiled.compactKept) {
+    const completion = compiled.compaction?.completed;
+    const previousNoGain = consecutiveNoGain;
+    const previousRetry = compactionRetryTurn;
+    consecutiveNoGain = completion?.consecutiveNoGain ?? 0;
+    compactionRetryTurn = completion?.retryAfterTurn;
+    if (compiled.compactedMessages) {
+      // 边界、保留集和停滞计数同事务。只剥离可丢推理时不写边界，恢复会重新编译。
+      if (compiled.compactSummary && compiled.compactKept) {
+        try {
           lastSequence = await ports.transcript.append({
-            runId,
-            kind: "COMPACT_BOUNDARY",
-            compactSummary: compiled.compactSummary,
-            compactKept: compiled.compactKept,
-            createdAt: now(),
+            runId, kind: "COMPACT_BOUNDARY", compactSummary: compiled.compactSummary,
+            compactKept: compiled.compactKept, createdAt: now(), pairedFacts: snapshotFacts(),
           });
-        }
-        state = { ...state, messages: compiled.compactedMessages };
-        // 只有恢复索引、boundary 与内存状态都成功后，才宣告 Compact 已提交。
-        for (const rec of compiled.compactionApplied) {
-          yield await emit("ContextCompacted", {
-            freedTokens: rec.freedTokens,
-            reason: rec.reason,
-            removedMessageCount: rec.removedMessageCount ?? 0,
-            removedToolResultCount: rec.removedToolResultCount ?? 0,
-            ...(rec.recoveryIndexRef === undefined
-              ? {}
-              : { recoveryIndexRef: rec.recoveryIndexRef }),
-          });
+        } catch {
+          // append 抛错也可能只是丢了提交回执。用本轮唯一索引查证，未确认前绝不删除。
+          const ref = compiled.compactSummary.recoveryIndexRefs?.[0];
+          const entries = await ports.transcript.readAll(runId).catch(() => undefined);
+          const committed = ref && entries?.some((e) =>
+            e.kind === "COMPACT_BOUNDARY" && e.compactSummary?.recoveryIndexRefs?.includes(ref));
+          if (!committed) {
+            let detail = "未能确认边界提交，保留临时索引以便核对。";
+            if (entries && ref && compiled.stagedCompactionRefs && ports.resources) {
+              try {
+                await ports.resources.discardUncommitted(compiled.stagedCompactionRefs);
+                detail = "边界未提交，原历史不变，已回收候选资源。";
+              } catch {
+                detail = "边界未提交，原历史不变，候选资源清理失败。";
+              }
+            }
+            consecutiveNoGain = previousNoGain + 1;
+            compactionRetryTurn = previousRetry;
+            if (evaluation) yield evaluation;
+            if (completion) yield await emit("ContextCompactionCompleted", {
+              ...completion, status: "FAILED", reason: "BOUNDARY_WRITE_FAILED", afterTokens: completion.beforeTokens,
+              consecutiveNoGain, escalated: consecutiveNoGain >= NO_GAIN_LIMIT, freedTokens: 0,
+              removedMessages: 0, removedToolResults: 0, recoveryIndexCreated: false, targetReached: false,
+            });
+            const error = makeError({
+              code: "CONTEXT_MATERIALIZATION_FAILED", source: "CONTEXT", category: "INTERNAL",
+              retryability: "AFTER_USER_ACTION", sideEffectState: "NO_EFFECT", safeMessage: detail,
+            });
+            yield await emit("RuntimeErrorOccurred", { error });
+            return yield* finish({ reason: "MODEL_ERROR", error });
+          }
         }
       }
+      state = { ...state, messages: compiled.compactedMessages };
+    }
+    // 停滞与退避也是恢复事实。先持久化再开放 generator 的中断点，不依赖下一次模型回复。
+    if (!compiled.compactSummary &&
+        (previousNoGain !== consecutiveNoGain || previousRetry !== compactionRetryTurn)) {
+      lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
+    }
+    if (evaluation) yield evaluation;
+    if (completion) yield await emit("ContextCompactionCompleted", completion);
+    // 只有恢复索引、boundary 与内存状态都成功后，才宣告 Compact 已提交。
+    for (const rec of compiled.compactionApplied) {
+      yield await emit("ContextCompacted", {
+        freedTokens: rec.freedTokens, reason: rec.reason,
+        removedMessageCount: rec.removedMessageCount ?? 0,
+        removedToolResultCount: rec.removedToolResultCount ?? 0,
+        ...(rec.recoveryIndexRef === undefined ? {} : { recoveryIndexRef: rec.recoveryIndexRef }),
+      });
+    }
+
+    const inputLimit = compiled.inputLimit ?? spec.agentSpec.contextPolicy.hardInputLimitTokens;
+    if (compiled.pressure) {
+      const { reason, notice } = compiled.pressure;
+      if (notice) state = { ...state, messages: await appendAndPush(state.messages, notice, undefined, snapshotFacts()) };
+      yield await emit("ContextPressure", {
+        turn: state.turnCount + 1, noticeCount: compiled.noticeCount,
+        progress: contextProgress(state.messages),
+        reason, used: compiled.count.tokens, soft: spec.agentSpec.contextPolicy.softInputLimitTokens,
+        limit: inputLimit, notifiedModel: !!notice,
+      });
     }
 
     if (compiled.status === "COMPACTION_INSUFFICIENT") {
       // 用同一笔计数判定和解释硬限。不可压缩估计只用于诊断，不能冒充实际用量。
-      const { source, accuracy, baseTokens } = compiled.count;
+      const { source, accuracy, baseTokens, fallbackReason } = compiled.count;
       yield await emit("BudgetHardLimitReached", {
-        axis: "contextTokens", used: compiled.count.tokens, limit: spec.agentSpec.contextPolicy.hardInputLimitTokens,
+        axis: "contextTokens", used: compiled.count.tokens, limit: inputLimit,
         context: {
-          source, accuracy, baseTokens, irreducibleTokens: compiled.irreducibleTokens,
+          source, accuracy, baseTokens, fallbackReason, irreducibleTokens: compiled.irreducibleTokens,
           reservedOutputTokens: outputReserve ?? spec.agentSpec.contextPolicy.reservedOutputTokens,
         },
       });
@@ -558,6 +606,12 @@ export async function* runLoop(
       invocationId: frame.invocationId,
       items: frame.items.length,
       totalTokens: compiled.count.tokens,
+      turn: state.turnCount + 1,
+      source: compiled.count.source, accuracy: compiled.count.accuracy,
+      baseTokens: compiled.count.baseTokens, fallbackReason: compiled.count.fallbackReason,
+      softLimit: spec.agentSpec.contextPolicy.softInputLimitTokens, hardLimit: inputLimit,
+      targetTokens: spec.agentSpec.contextPolicy.compactTargetTokens, reservedOutputTokens: frame.reservedOutputTokens,
+      composition: contextComposition(frame),
       fixedOverheadTokens: frame.fixedOverheadTokens,
       compacted: compiled.compactionApplied.length > 0,
       ...(frame.history ? { history: frame.history } : {}),
@@ -845,7 +899,7 @@ export async function* runLoop(
         code: invocation.replyIssue, source: "MODEL_PROVIDER", category: "PROTOCOL",
         retryability: "AFTER_USER_ACTION", sideEffectState: "NO_EFFECT", safeMessage,
       });
-      lastAssistantText = textOf(invocation.content);
+      lastAssistantText = textOf(invocation.content) ?? lastAssistantText;
       yield await emit("RuntimeErrorOccurred", { error, invocationId: frame.invocationId });
       return yield* finish({ reason: "MODEL_ERROR", error });
     }
@@ -978,7 +1032,17 @@ export async function* runLoop(
     }
 
     // ── ④ 执行 ActionBatch。等人不计入 active，进度事件仅供展示。
+    // 余量扣除当前模型响应。换段前逐渐缩小回执，同时保证软限附近仍能取回有效的分页。
+    // 额外两倍单条预算让临近软限时仍有约四分之一单条额度，真正的硬限始终优先。
+    const untilRotation = compiled.untilRotation === undefined ? Infinity
+      : compiled.untilRotation + 2 * spec.agentSpec.contextPolicy.inlineToolResultLimitTokens;
+    // 连续无收益时限制新增回执，优先让出空间给阶段交接及后续真实测量。
+    const headroom = Math.max(0, Math.min(untilRotation, inputLimit - compiled.count.tokens) - usage.outputTokens);
     const batchOutcome = yield* executeRunBatch(invocation.toolCalls, frame.invocationId, {
+      turn: batchCheckpoint.turnCount,
+      remainingTokens: Math.max(0, inputLimit - compiled.count.tokens),
+      modelOutputTokens: usage.outputTokens,
+      contextHeadroomTokens: consecutiveNoGain >= NO_GAIN_LIMIT ? Math.min(headroom, 8_192) : headroom,
       runId, spec, ports, registry, evidence, lastSequence, messages: state.messages,
       signal: interrupts.signal, jobs: interrupts.jobs, approvalDecider: deps.approvalDecider, workspaceRoot: deps.workspaceRoot,
       onEvent(event) {

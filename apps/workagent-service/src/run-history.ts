@@ -14,7 +14,7 @@ import { projectTimeline, projectTurns } from "./projection.js";
 import { loadTraceEvents, loadTraceOutcome } from "./trace-window.js";
 import type { LiveRun, RunHostOptions } from "./run-host.js";
 
-type Recent = Pick<LiveRun, "events" | "segmentActive" | "outcome" | "recoveryItems" | "error">;
+type Recent = Pick<LiveRun, "events" | "segmentActive" | "outcome" | "recoveryItems" | "error" | "traceWarning">;
 
 export class RunHistory {
   constructor(
@@ -26,6 +26,16 @@ export class RunHistory {
 
   traceFileFor(runId: string): string {
     return resolve(this.opts.traceDir, `${runId}.jsonl`);
+  }
+
+  // 写入失败的同一路径可能连读取都失败。不能让取诊断文件的异常遮住写入告警与 SQLite 终态。
+  private readTrace<T>(runId: string, read: (path: string) => T, fallback: T): T {
+    try {
+      return read(this.traceFileFor(runId));
+    } catch {
+      if (this.runs.get(runId)?.traceWarning) return fallback;
+      throw new Error("本地 Trace 无法读取，请检查文件权限或存储状态。");
+    }
   }
 
   async detail(runId: string, recentTurns?: number): Promise<UiRunDetail | undefined> {
@@ -69,7 +79,7 @@ export class RunHistory {
     const settled = status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
     // 暂停后可改用 CLI 执行后续段，旧 Web 缓冲的取消结果必须让位给最新 footer。
     const facts = readRunFacts(entries);
-    const outcome = settled ? facts?.finalOutcome ?? live?.outcome ?? loadTraceOutcome(traceFile) : undefined;
+    const outcome = settled ? facts?.finalOutcome ?? live?.outcome ?? this.readTrace(runId, loadTraceOutcome, undefined) : undefined;
     const recoveryItems: RecoveryItem[] =
       status === "RECOVERY_REQUIRED"
         ? (facts?.recoveryItems ?? live?.recoveryItems ?? [])
@@ -162,6 +172,7 @@ export class RunHistory {
         ...(existsSync(traceFile) ? { traceFile } : {}),
       },
       ...(live?.error ? { serviceError: live.error } : {}),
+      ...(live?.traceWarning ? { traceWarning: live.traceWarning } : {}),
       cursor,
     };
   }
@@ -179,7 +190,7 @@ export class RunHistory {
   traceLines(runId: string): unknown[] {
     const path = this.traceFileFor(runId);
     if (!existsSync(path)) return [];
-    return readJsonl(path);
+    return this.readTrace(runId, readJsonl, []);
   }
 
   // 必须先证明本次调用属于该执行，再核对审计文件的身份，避免展示别的执行正文。
@@ -335,7 +346,8 @@ export class RunHistory {
     const live = this.runs.get(runId)?.events ?? [];
     // 内存窗口足够覆盖游标时，实时 UI 可直接取尾段。重启后或更早的请求回到 JSONL。
     if (!this.runs.get(runId)?.segmentActive || !live.length || !since || live[0]!.sequence > since) {
-      for (const e of loadTraceEvents(this.traceFileFor(runId), since, tail)) merged.set(e.sequence, e);
+      const events = this.readTrace(runId, (path) => loadTraceEvents(path, since, tail), []);
+      for (const e of events) merged.set(e.sequence, e);
     }
     for (const e of live) if (e.sequence > since) merged.set(e.sequence, e);
     const result = [...merged.values()].sort((a, b) => a.sequence - b.sequence);

@@ -375,11 +375,7 @@ export function compose(opts: ComposeOptions): Composed {
 
   const protocol = createAnthropicProtocol({
     profile,
-    countTokensFn: async (body) => {
-      const n = await model.countTokens({ body, modelId: profile.modelId });
-      if (n === undefined) throw new Error("端点未返回 token 计数");
-      return n;
-    },
+    countTokensFn: (body) => model.countTokens({ body, modelId: profile.modelId }),
   });
 
   const ports: RuntimePorts = {

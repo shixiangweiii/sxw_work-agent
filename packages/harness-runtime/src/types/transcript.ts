@@ -38,6 +38,11 @@ export interface ContextMessage {
   recoveryIndexRefs?: string[];
   /** 被移出协议组的技能正文随压缩边界原子保存，下次压缩仍须转存。 */
   retainedSkills?: SkillActivation[];
+  /** 只保存最近一次可见正文。观察摘录保持外部来源，重压缩时不递归复制。 */
+  checkpointNote?: string;
+  checkpointObservations?: string;
+  /** 进度提醒随 transcript 重建。同一窗口只提示一次，换段后再启用。 */
+  contextWarning?: "APPROACHING" | "STALLED" | "ESCALATED" | "PROGRESS";
   /** 该消息是哪一轮产生的。用于 Trace 与 resume 时的定位。 */
   turn: number;
 }

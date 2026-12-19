@@ -64,6 +64,8 @@ export interface ProducedResource {
 
 /** 已持久化的不可变 Resource 句柄。它可以安全进入 Transcript 与模型请求。 */
 export interface ResourceReference {
+  /** 紧凑回执已给出取回路径。保留完整类型化事实供恢复和审计，不在模型正文重复元数据。 */
+  omitInlineMetadata?: true;
   ref: string;
   contentHash: string;
   sizeBytes: number;
@@ -184,8 +186,9 @@ export function renderToolResultForModel(
   content: string,
   refs: ResourceReference[] | undefined,
 ): string {
-  if (!refs || refs.length === 0) return content;
-  const rendered = JSON.parse(renderResourceReferences(refs)) as {
+  const visible = refs?.filter((r) => !r.omitInlineMetadata);
+  if (!visible?.length) return content;
+  const rendered = JSON.parse(renderResourceReferences(visible)) as {
     resourceRefs: unknown[];
   };
   try {

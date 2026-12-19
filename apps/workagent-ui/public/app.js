@@ -579,6 +579,7 @@ function renderRunbar() {
    * 所以点 resume 的那次 POST 是 200 —— 不显示的话，用户看到的是
    * 「点了没反应」，而错误只存在于服务端一个没人读的字段里。
    */
+  if (d.traceWarning) bar.appendChild(el("div", { class: "warn", text: d.traceWarning }));
   if (d.serviceError) {
     bar.appendChild(el("div", { class: "err-banner", text: "服务侧错误：" + d.serviceError }));
   }
@@ -769,6 +770,20 @@ function renderTurns(view, d) {
       ]),
     );
     for (const call of calls) tb.appendChild(renderModelCallRow(t, call));
+    if (t.contextDiagnostics?.length) {
+      // 在途 SSE 会重绘逐轮表。按首个事件序号记住展开选择，避免用户检查计数时被自动折叠。
+      const expanded = S.modelAuditUi.expanded;
+      const key = "diagnostics:" + t.contextDiagnostics[0].sequence;
+      const details = el("details", { open: expanded.has(key) }, [
+        el("summary", { text: "上下文与回执预算 · " + t.contextDiagnostics.length + " 条" }),
+        ...t.contextDiagnostics.map((item) => el("div", { class: "kv", text: "#" + item.sequence + " " + item.text })),
+      ]);
+      details.addEventListener("toggle", () => {
+        if (details.open) expanded.add(key);
+        else expanded.delete(key);
+      });
+      tb.appendChild(el("tr", {}, [el("td", {}), el("td", { colspan: 8 }, [details])]));
+    }
     for (const c of t.compaction) {
       tb.appendChild(
         el("tr", {}, [
@@ -807,6 +822,8 @@ function modelCallSummary(call) {
     parts.push((call.billedInputTokens ?? "?") + "→" + (call.outputTokens ?? "?"));
   }
   if (call.stopReason) parts.push(call.stopReason);
+  if (call.frame?.source) parts.push(call.frame.source + " / " + call.frame.accuracy);
+  if (call.frame?.fallbackReason) parts.push("回退 " + call.frame.fallbackReason);
   if (call.frame?.skills) {
     const { active, availableCount } = call.frame.skills;
     parts.push("可用技能 " + availableCount + " 个");
@@ -875,6 +892,20 @@ function renderModelCallRow(turn, call) {
 
 function renderModelAuditPanel(panel, call, entry) {
   clear(panel);
+  // 这些数字来自运行事件，即使审计侧录失败，仍可区别远程计数与本地估算。
+  const f = call.frame;
+  if (f?.composition) {
+    const c = f.composition;
+    panel.appendChild(el("div", { class: "kv" }, [
+      el("div", { text: "输入 " + f.totalTokens + " token · 底数 " + f.baseTokens +
+        " · 软限 " + f.softLimit + " · 硬限 " + f.hardLimit +
+        " · 压缩目标 " + f.targetTokens + " · 输出预留 " + f.reservedOutputTokens }),
+      el("div", { text: "分项为本地估算（token） · 系统 " + c.system + " · 提示 " + c.notices +
+        " · 用户 " + c.user + " · 助手 " + c.assistant + " · 推理 " + c.reasoning +
+        " · 工具定义 " + c.toolDefinitions + " · 工具调用 " + c.toolCalls +
+        " · 工具回执 " + c.toolResults + " · 图像 " + c.images }),
+    ]));
+  }
   if (entry.status === "idle") {
     panel.appendChild(el("p", { class: "muted", text: "展开后按 invocationId 懒加载审计文件。" }));
     return;
@@ -1338,6 +1369,14 @@ function renderTraceEvent(event) {
   ]);
 }
 
+function traceContextPolicy(header) {
+  const policy = header.contextPolicy;
+  if (!policy || header.contextDiagnosticsVersion === undefined) return null;
+  return el("span", { class: "chip", text: "上下文诊断 v" + header.contextDiagnosticsVersion +
+    " · 软限 " + policy.softInputLimitTokens + " · 硬限 " + policy.hardInputLimitTokens +
+    (header.historyRotation ? " · " + header.historyRotation : "") });
+}
+
 function renderTraceBoundary(line, kind) {
   const isHeader = kind === "header";
   const index = Number.isFinite(Number(line.segmentIndex)) ? Number(line.segmentIndex) : "?";
@@ -1351,6 +1390,7 @@ function renderTraceBoundary(line, kind) {
         : null,
       line.commit ? el("span", { class: "chip mono", text: "commit " + String(line.commit).slice(0, 10) }) : null,
       line.gitDirty === true ? el("span", { class: "chip warn", text: "gitDirty true" }) : null,
+      isHeader ? traceContextPolicy(line) : null,
       line.terminal && line.terminal.reason ? el("span", { class: "chip", text: line.terminal.reason }) : null,
       line.outcome && line.outcome.kind ? el("span", { class: "chip", text: line.outcome.kind }) : null,
     ]),
@@ -1371,7 +1411,7 @@ function traceTurnTone(turn) {
 function tracePhaseBar(turn) {
   const phases = [];
   const has = (fn) => turn.events.some(fn);
-  if (has((e) => e.type === "ContextFrameCompiled" || e.type === "ContextCompacted")) phases.push(["上下文", "model"]);
+  if (has((e) => e.type.startsWith("Context"))) phases.push(["上下文", "model"]);
   if (has((e) => e.type === "ModelInvocationCompleted" || e.type === "ModelStreamDelta")) phases.push(["模型", "model"]);
   if (has((e) => e.category === "human")) phases.push(["审批/交互", "warn"]);
   if (turn.actions.length || turn.batches.length) phases.push(["工具执行", "tool"]);
@@ -1528,6 +1568,7 @@ function renderTraceSegmentHeader(segment) {
       : null,
     h.commit ? el("span", { class: "chip mono", text: "commit " + String(h.commit).slice(0, 10) }) : null,
     h.gitDirty === true ? el("span", { class: "chip warn", text: "gitDirty true" }) : null,
+    traceContextPolicy(h),
     el("span", { class: "muted", text: [h.startedAt, h.endpointProfile].filter(Boolean).join(" · ") }),
   ]);
 }
@@ -1999,7 +2040,7 @@ function renderRecovery(view, d) {
     }
   }
   if (d.outcome && d.outcome.summary) {
-    view.appendChild(el("h4", { text: "模型最后说了什么（outcome.summary）" }));
+    view.appendChild(el("h4", { text: "结果与交接（outcome.summary）" }));
     view.appendChild(el("pre", { text: d.outcome.summary }));
   }
 }

@@ -167,13 +167,77 @@ export interface CompactionRecord {
 
 export interface TokenCount {
   tokens: number;
+  /** 只记录分类，不写入错误原文、地址或请求。 */
+  fallbackReason?: "REMOTE_ERROR" | "INVALID_COUNT" | "UNAVAILABLE";
   source: "REMOTE" | "REMOTE_WITH_ESTIMATES" | "LOCAL";
   baseTokens: number;
   /** EXACT 来自端点的 count_tokens；ESTIMATED 是本地估算。 */
   accuracy: "EXACT" | "ESTIMATED";
 }
 
+/** 内容分类为本地估算，不能与供应商整帧读数混用。 */
+export interface ContextComposition {
+  system: number;
+  notices: number;
+  user: number;
+  assistant: number;
+  reasoning: number;
+  toolCalls: number;
+  toolResults: number;
+  images: number;
+  toolDefinitions: number;
+}
+
+export type CompactionSkipReason =
+  | "INVALID_PAIRING" | "NO_TOOL_HISTORY" | "TOO_FEW_TURNS" | "RECENT_IMAGE"
+  | "PROTECTED_HISTORY" | "NOTHING_REMOVABLE" | "BACKOFF" | "INVALID_PROTOCOL";
+
+export interface CompactionEvaluation extends Omit<TokenCount, "tokens"> {
+  turn: number;
+  inputTokens: number;
+  softLimit: number;
+  hardLimit: number;
+  targetTokens: number;
+  strategy: "CHECKPOINT" | "COMPACT";
+  eligible: boolean;
+  reason: "SOFT_LIMIT_EXCEEDED" | "HARD_LIMIT_EXCEEDED" | CompactionSkipReason;
+  consecutiveNoGain: number;
+  composition: ContextComposition;
+}
+
+export interface CompactionCompletion {
+  turn: number;
+  strategy: CompactionEvaluation["strategy"];
+  beforeTokens: number;
+  afterTokens: number;
+  candidateCount?: TokenCount;
+  candidateCounts?: TokenCount[];
+  retryAfterTurn?: number;
+  freedTokens: number;
+  removedMessages: number;
+  removedToolResults: number;
+  recoveryIndexCreated: boolean;
+  durationMs: number;
+  status: "APPLIED" | "SKIPPED" | "NO_GAIN" | "FAILED";
+  reason: CompactionSkipReason | "REDUCED" | "NOT_SMALLER" | "OVER_HARD_LIMIT" |
+    "MATERIALIZATION_FAILED" | "BOUNDARY_WRITE_FAILED";
+  consecutiveNoGain: number;
+  escalated: boolean;
+  targetReached: boolean;
+}
+
 export interface ContextFrameOutcome {
+  compaction?: { evaluated: CompactionEvaluation; completed: CompactionCompletion };
+  /** 若加入提醒后超限，则仅记录这笔候选计数，不改变原帧。 */
+  noticeCount?: TokenCount;
+  /** 本次实际输入上限，含端点总窗口对重试输出预留的约束。 */
+  inputLimit?: number;
+  pressure?: {
+    reason: "APPROACHING" | "STALLED" | "ESCALATED" | "PROGRESS";
+    notice?: ContextMessage;
+  };
+  /** 距下次计划压缩的空间，作为批内回执额度的额外依据。 */
+  untilRotation?: number;
   /** 判定输入上限的同一笔计数，包括计数来源和底数。 */
   count: TokenCount;
   status:
@@ -200,4 +264,6 @@ export interface ContextFrameOutcome {
   compactSummary?: ContextMessage;
   /** 与摘要一起原子写进 boundary snapshot 的保留消息。 */
   compactKept?: ContextMessage[];
+  /** 只供提交失败时回收本轮新建引用。不得清理从旧索引继承的资源。 */
+  stagedCompactionRefs?: string[];
 }

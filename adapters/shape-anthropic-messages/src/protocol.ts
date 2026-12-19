@@ -32,7 +32,7 @@ import { readAnthropicErrorFacts, type AnthropicErrorFacts } from "./error-facts
 export interface AnthropicProtocolDeps {
   profile: EndpointCapabilityProfile;
   /** 端点的 count_tokens 调用。没有该能力时传 undefined。 */
-  countTokensFn?: (body: unknown) => Promise<number>;
+  countTokensFn?: (body: unknown) => Promise<number | undefined>;
 }
 
 export function createAnthropicProtocol(deps: AnthropicProtocolDeps): ModelProtocolPort {
@@ -117,56 +117,43 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
   // ───────────────────────────────────────────────────── countTokens
 
   async countTokens(frame: ContextFrame): Promise<TokenCount> {
-    if (this.profile.tokens.hasCountTokensEndpoint && this.deps.countTokensFn) {
-      const body = this.buildRequest(frame).body as Record<string, unknown>;
-      // count_tokens 端点不接受 stream / max_tokens
-      const { stream: _s, max_tokens: _m, ...countable } = body;
-      try {
-        const tokens = await this.deps.countTokensFn(countable);
-
-        /**
-         * 端点声明 count_tokens 不算推理块时，本地补一个估算（D-3）。
-         *
-         * 实测（probe:reasoning-tokens，2026-08-25）：同一个 body 加不加 thinking 块，
-         * count_tokens 返回 765 / 765 —— 差 0，端点对推理块完全视而不见；
-         * 而同一 body 的真实 inference usage.input_tokens 是 888。
-         *
-         * 【定】不补的话，返回值对含推理块的帧是**下界而非实际值**，
-         * 而 Context 阈值判定拿它当实际值用 —— 实跑里 4 轮就低估了 393 token，
-         * 且随轮次放大。宁可估得糙，也不能让阈值基准系统性偏向「还够用」那一侧。
-         *
-         * 补完之后精度降级为 ESTIMATED：这一帧的数已经不是端点给的了。
-         */
-        const reasoning = this.profile.tokens.countTokensExcludesReasoning
-          ? estimateReasoningTokens(frame)
-          : 0;
-        /**
-         * 端点的 count_tokens 不计图像时，本地补上（ADR-0013）。
-         *
-         * 实测（Spike 1 P-3）：百炼带一张 1280×800 的图，count_tokens 只多 3，
-         * 而真实计费多 1000。不补的话，带截图的帧每张少算约一千 token，
-         * Context 的阈值判定会系统性偏向「还够用」—— 与上面推理块那条同一个形状。
-         */
-        const images =
-          this.profile.vision && !this.profile.vision.countTokensIncludesImages
-            ? liveImageTokens(frame)
-            : 0;
-
-        return {
-          tokens: tokens + this.profile.tokens.perRequestBaseTokens + reasoning + images,
-          source: reasoning || images ? "REMOTE_WITH_ESTIMATES" : "REMOTE",
-          baseTokens: this.profile.tokens.perRequestBaseTokens,
-          accuracy:
-            this.profile.tokens.countTokensAccuracy === "EXACT" && reasoning === 0 && images === 0
-              ? "EXACT"
-              : "ESTIMATED",
-        };
-      } catch {
-        // 端点侧失败时退回本地估算，而不是让整个帧编译失败。
-      }
+    const local = (fallbackReason: NonNullable<TokenCount["fallbackReason"]>): TokenCount => {
+      const baseTokens = this.profile.tokens.perRequestBaseTokens;
+      return {
+        tokens: estimateTokens(frame) + baseTokens, accuracy: "ESTIMATED", source: "LOCAL", baseTokens,
+        fallbackReason,
+      };
+    };
+    if (!this.profile.tokens.hasCountTokensEndpoint || !this.deps.countTokensFn) {
+      return local("UNAVAILABLE");
     }
-    const baseTokens = this.profile.tokens.perRequestBaseTokens;
-    return { tokens: estimateTokens(frame) + baseTokens, accuracy: "ESTIMATED", source: "LOCAL", baseTokens };
+
+    const body = this.buildRequest(frame).body as Record<string, unknown>;
+    // 只捕获计数调用的异常。构造请求失败必须向上报告，不能伪装成本地估算成功。
+    const { stream: _s, max_tokens: _m, ...countable } = body;
+    let tokens: number | undefined;
+    try {
+      tokens = await this.deps.countTokensFn(countable);
+    } catch {
+      // SDK 异常或原始响应可能含密钥与请求正文，诊断只保留固定枚举。
+      return local("REMOTE_ERROR");
+    }
+    // 实际帧一定包含指令。零值、负数或无效值都不能作为硬限判断依据。
+    if (tokens === undefined || !Number.isSafeInteger(tokens) || tokens <= 0) {
+      return local("INVALID_COUNT");
+    }
+
+    // 仅补端点声明明确漏计的内容。模板底数已在远端返回值中。
+    const reasoning = this.profile.tokens.countTokensExcludesReasoning ? estimateReasoningTokens(frame) : 0;
+    const images = this.profile.vision && !this.profile.vision.countTokensIncludesImages
+      ? liveImageTokens(frame) : 0;
+    return {
+      tokens: tokens + reasoning + images,
+      source: reasoning || images ? "REMOTE_WITH_ESTIMATES" : "REMOTE",
+      baseTokens: 0,
+      accuracy: this.profile.tokens.countTokensAccuracy === "EXACT" && reasoning === 0 && images === 0
+        ? "EXACT" : "ESTIMATED",
+    };
   }
 
   // ──────────────────────────────────────────────────── validateFrame

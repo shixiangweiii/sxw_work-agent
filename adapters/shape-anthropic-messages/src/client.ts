@@ -237,9 +237,10 @@ class AnthropicModelPort implements ModelPort {
       const r = (await this.client.messages.countTokens(
         request.body as Anthropic.MessageCountTokensParams,
       )) as { input_tokens?: number };
-      return r.input_tokens;
+      return r?.input_tokens;
     } catch {
-      return undefined;
+      // 抛出无敏错误以区分调用失败和成功响应缺字段。不要把 SDK 异常内容带入诊断。
+      throw new Error("模型输入计数请求失败");
     }
   }
 }

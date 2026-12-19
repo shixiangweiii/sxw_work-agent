@@ -27,7 +27,6 @@ import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   asId,
-  executionPrivilegeOf,
   type BudgetDecision,
   ToolRegistry,
   type ExecutionPrivilege,
@@ -48,7 +47,7 @@ import {
 import { autoGrantVerdict, describeModes, fullAccessWarning, type ApprovalMode } from "../../cli/src/execution-policy.js";
 import { hostOf, type EndpointChoice } from "../../cli/src/endpoints.js";
 import { executionPlan, type BudgetOptions, type NewRunBudget } from "../../cli/src/execution-budgets.js";
-import { FileTraceSink } from "../../cli/src/trace/file-sink.js";
+import { FileTraceSink, traceRunFields } from "../../cli/src/trace/file-sink.js";
 import type {
   UiExecutionPreferences,
   UiPending,
@@ -132,6 +131,8 @@ export interface LiveRun {
   pump?: Promise<void>;
   /** 本段的 trace sink（写 header / event / footer 三种行，与 CLI 同一个契约）。 */
   sink?: FileTraceSink;
+  /** 仅供诊断，不能将写入故障标成执行失败。 */
+  traceWarning?: string;
   /**
    * 停在 `RECOVERY_REQUIRED` 时那些状态未知的副作用。
    *
@@ -274,7 +275,7 @@ export class RunHost {
        * 忘记开的那次恰恰是最想回看的那次。
        */
       trace: {
-        emit: (e: RunEvent) => this.onEvent(e, composed.profile),
+        emit: (e: RunEvent) => this.onEvent(e),
       },
       ...(opts.composeOverrides ?? {}),
       // 只复用已绑定的 DWS。服务本身的 MCP 进程生命周期保持不变。
@@ -768,7 +769,7 @@ export class RunHost {
    * 事件入口。由 compose 注入的 TraceSinkPort 调用 —— 也就是说
    * **所有**事件都经过这里，包括 `executeBatch` 内部那些在主循环里补号的。
    */
-  private onEvent(e: RunEvent, profile: Composed["profile"]): void {
+  private onEvent(e: RunEvent): void {
     const runId = String(e.runId);
     const rec = this.ensureRecord(runId);
     /**
@@ -783,38 +784,31 @@ export class RunHost {
       if (rec.events.length > 4096) rec.events.splice(0, 1024);
     }
     for (const fn of this.listeners.get(runId) ?? []) fn(e);
-    try {
-      this.sinkFor(rec, profile).emit(e);
-    } catch {
-      // 【定】trace 写失败不打断 Run。它是诊断轨道，不是恢复来源
-      // （与 facade 里「投影写失败不打断 Run」同一条理由）。
-    }
+    // Trace 写失败只保留一次脱敏告警，执行与 SSE 仍按原流程继续。
+    this.sinkFor(rec).emit(e);
   }
 
   /** 复用 CLI 的段编号、header 和 footer，使纯 Web 和跨入口轨迹可一起查询。 */
-  private sinkFor(rec: LiveRun, profile: Composed["profile"]): FileTraceSink {
+  private sinkFor(rec: LiveRun): FileTraceSink {
     if (rec.sink) return rec.sink;
     const spec = this.foregroundSpec;
-    if (!spec) throw new Error("缺少 Trace 所需的前台运行规格");
     const created = new FileTraceSink(
       (runId) => this.history.traceFileFor(runId),
-      () => ({
-        ...gitProvenance(),
-        nodeVersion: process.version,
-        endpointProfile: `${profile.id}@${profile.observedAt}`,
-        modelId: profile.modelId,
-        // header 描述这一执行段，但任务与时区等 Run 语义必须读冻结的 RunSpec。
-        task: spec.input.task,
-        workspaceRoot: this.opts.workspaceRoot,
-        // 【定】与 CLI header 同一个字段（P2-5）。两个入口的 trace 要能
-        // 用同一套字段读，否则「Web 段有没有沙箱」得去翻另一处。
-        executionPrivilege: executionPrivilegeOf(spec.agentSpec),
-        timezone: spec.agentSpec.timezone,
-        startedAt: new Date().toISOString(),
-        // 【定】标出这一段是谁跑的。CLI 段与 Web 段在同一个文件里，
-        // 事后要能分得清「这几轮是在浏览器里点出来的」。
-        entry: "web",
-      }),
+      () => {
+        if (!spec) throw new Error("缺少 Trace 所需的前台运行规格");
+        return {
+          ...gitProvenance(),
+          ...traceRunFields(spec),
+          nodeVersion: process.version,
+          workspaceRoot: this.opts.workspaceRoot,
+          startedAt: new Date().toISOString(),
+          entry: "web",
+        };
+      },
+      (warning) => {
+        rec.traceWarning = warning;
+        console.warn(warning);
+      },
     );
     rec.sink = created;
     return created;
@@ -825,16 +819,12 @@ export class RunHost {
     if (!rec.sink) return;
     const sink = rec.sink;
     rec.sink = undefined;
-    try {
-      sink.finish({
-        terminal: rec.terminalReason ? { reason: rec.terminalReason } : null,
-        outcome: rec.outcome ?? null,
-        ...(rec.error ? { serviceError: rec.error } : {}),
-        ...(rec.recoveryItems ? { recoveryItems: rec.recoveryItems } : {}),
-        finishedAt: new Date().toISOString(),
-      });
-    } catch {
-      /* 同上：诊断轨道写失败不影响任何执行事实 */
-    }
+    sink.finish({
+      terminal: rec.terminalReason ? { reason: rec.terminalReason } : null,
+      outcome: rec.outcome ?? null,
+      ...(rec.error ? { serviceError: rec.error } : {}),
+      ...(rec.recoveryItems ? { recoveryItems: rec.recoveryItems } : {}),
+      finishedAt: new Date().toISOString(),
+    });
   }
 }

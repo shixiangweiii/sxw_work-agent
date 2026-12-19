@@ -176,8 +176,13 @@ export interface BudgetUsage {
 export interface ResumableRunFacts {
   /** 活句柄仅在原执行段有效。中断后不得据此重启外部操作。 */
   pendingJobs?: RecoveryItem[];
-  /** 仅在末条回复与 COMPLETED 同事务提交时写入，进程中断不依赖 Trace 尾行。 */
+  /** 末条回复或上下文停止交接与对应终态同事务提交，进程中断不依赖 Trace 尾行。 */
   finalOutcome?: RunOutcome;
+  /** 上下文停止时另存的尾段回执。新执行只继承引用，不继承旧授权。 */
+  contextStopIndexRef?: string;
+  /** 跨执行段继承，不以重启清零压缩停滞。 */
+  consecutiveNoGain?: number;
+  compactionRetryTurn?: number;
   turnCount: number;
   consecutiveFailures: number;
   budgetUsage: BudgetUsage;
@@ -290,6 +295,8 @@ export interface RunHistoryEntry {
   status: RunStatus;
   user: string[];
   reply: string;
+  /** 失败执行可带回有限的工具记录和恢复引用，不带工具入参、回执正文或授权。 */
+  progress?: string;
   artifacts: string[];
   truncated: boolean;
 }

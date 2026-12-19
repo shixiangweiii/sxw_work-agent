@@ -1,6 +1,6 @@
 {
   "_comment_purpose": "§24.6【定】阶段 2 的对照端点。选它的理由和选百炼当主力端点的理由是同一条的反面：百炼零协议兜底（缺 tool_result、错 id 一律 200 放行），用它开发能逼出自持逻辑的全部漏洞；DeepSeek 会真的校验，所以把 Runtime 产出的请求打到它上面，是一次**免费的正确性检查**。发现系统性缺陷 = 阶段 1「批内配对不变量 100% 由 Runtime 自持」这个结论有反例。",
-  "_comment_evidence": "全部字段出自 sourceEvidenceRefs 指向的 Spike 0 第三轮 raw 记录。没有一条是推测的；推测的字段一律不写，让 confidence 说话。",
+  "_comment_evidence": "早期协议探针来自 Spike 0。旧模型名现作为别名，按官网更新总窗口，采用本地检查点换段，未复测远端兼容性。",
 
   "id": "epcp_deepseek_anthropic_v4flash",
   "endpointId": "ep_deepseek_anthropic",
@@ -15,14 +15,20 @@
     "honorsDisableParallelToolCalls": false
   },
 
-  "_comment_context": "【本轮最重要的一条】DeepSeek 的推理块是**服务端状态**，不是协议字段：签名字段装的是 UUID 句柄而非加密载荷，推理正文不回传客户端，服务端按 id 索引持有。所以「推理块可删」在百炼成立不是因为协议宽松，是因为百炼服务端无状态。凭空构造的历史会被 400 拒掉 —— 故 VERBATIM_REQUIRED。缓存是严格前缀且会**部分失效**：改前缀后回落到 tools+system 的公共前缀 384 token（该数恰好等于 P4 独立测得的固定前缀，不是噪声）。",
+  "_comment_context": "Spike 0 P9 观察到真实与合成工具 ID 在缺少推理块时响应不同。同一工具历史继续原样回传推理块和签名。",
   "context": {
     "reasoningBlockRule": "VERBATIM_REQUIRED",
+    "historyRotation": "CHECKPOINT",
     "hasExplicitBlockCloseEvent": true,
     "supportsExplicitCacheBreakpoints": true
   },
 
-  "_comment_tokens": "每请求固定底数 84（百炼是 5，差 17 倍）—— 这个数出自本端点本形状的探针，与 D-1 记的那个错配不是一回事。含推理块时的 count_tokens 行为**未测**（D-3 的探针只在百炼上跑过），所以 countTokensAccuracy 与 countTokensExcludesReasoning 都不写：宁可留空让本地估算兜底，也不写一个没有证据的精确声明 —— U-1 的漂移规则 3 会当场把这种谎言变成 FAIL_FAST。",
+  "_comment_limits": "2026-12-19 官网标注 1M，旧别名与 deepseek-flash 同路由。https://api-docs.deepseek.com/zh-cn/quick_start/pricing/ 与 https://api-docs.deepseek.com/zh-cn/api/create-message/ 说明输入输出共用窗口，未实测极限。",
+  "limits": {
+    "maxContextTokens": 1000000,
+    "quotaBeforeContextLimit": false
+  },
+  "_comment_tokens": "84 是 Spike 0 P4 OpenAI 形状探针测得的单字符请求开销，只用于本地估算。Anthropic 形状按 count_tokens 的返回值计数。2026-12-19 本地复核中，deepseek-flash 的 57 个帧计数扣除重复添加的 84 后，逐一等于含缓存的总输入。",
   "tokens": {
     "hasCountTokensEndpoint": true,
     "perRequestBaseTokens": 84,
@@ -46,11 +52,10 @@
     "reasoningIsServerSideStateful": true,
     "cacheMatching": "STRICT_PREFIX"
   },
-  "observedAt": 1787000000000,
+  "observedAt": 1797638400000,
   "probeSuiteVersion": "s0-r3",
   "sourceEvidenceRefs": [
     "spikes/s0-provider-protocol/raw/p*-deepseek-anthropic-shape-*.jsonl"
   ],
-  "_comment_confidence": "PROBED：协议、上下文、token 三组的每个已写字段都能追溯到第三轮的一次具体探针。未测的字段没有写 —— 那是 confidence 之外的第二道纪律。",
-  "confidence": "PROBED"
+  "confidence": "ASSUMED"
 }

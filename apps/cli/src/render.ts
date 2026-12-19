@@ -6,6 +6,7 @@
  */
 
 import type { RunEvent } from "@workagent/harness-runtime";
+import { contextDiagnostic } from "./context-diagnostics.js";
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -62,8 +63,23 @@ export function renderEvent(e: RunEvent): void {
       }
       console.log(
         `${DIM}  ContextFrame: ${e.payload.items} 项 / ${e.payload.totalTokens} tokens ` +
-          `（固定开销 ${e.payload.fixedOverheadTokens}）${e.payload.compacted ? " [已压缩]" : ""}${RESET}`,
+          `（固定开销 ${e.payload.fixedOverheadTokens}）${e.payload.compacted ? " [已压缩]" : ""}` +
+          ` · ${e.payload.source} / ${e.payload.accuracy} · 输入上限 ${e.payload.hardLimit}` +
+          (e.payload.fallbackReason ? ` · 回退原因 ${e.payload.fallbackReason}` : "") + RESET,
       );
+      break;
+
+    case "ContextPressure":
+    case "ContextCompactionEvaluated":
+    case "ContextCompactionCompleted":
+      console.log(`${tag("Context", YELLOW)} ${contextDiagnostic(e)}`);
+      break;
+
+    case "ToolResultBudgetEvaluated":
+      // 逐条正常回执留在 Trace；只主动显示受限、外置和异常回执。
+      if (e.payload.reason !== "INLINE" || e.payload.externalized || e.payload.indexed || e.payload.failure) {
+        console.log(`  ${DIM}${contextDiagnostic(e)}${RESET}`);
+      }
       break;
 
     case "ContextCompacted":

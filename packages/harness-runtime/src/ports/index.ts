@@ -294,6 +294,8 @@ export interface ToolJobs {
 
 export interface ToolExecutionContext {
   jobs?: ToolJobs;
+  /** 可分页工具在生成结果前按此收紧页面，避免读取外置结果又产生一层外置。 */
+  inlineResultLimitTokens?: number;
   /** 在 JSON 编码前对有边界的原始文本脱敏，编码后仍会复核。 */
   redactText?: (raw: string) => string;
   activeSkills?: readonly SkillActivation[];

@@ -629,6 +629,50 @@ async function main(): Promise<void> {
     );
   }
 
+  section("D2. 换段前让模型看到刚产生的截图，临界时优先保护窗口");
+  {
+    const ws = tempWorkspace();
+    cleanups.push(ws.cleanup);
+    const inspect = async (hardInputLimitTokens: number) => {
+      const script: ScriptedTurn[] = [
+        { name: "now", input: {} }, { name: "list_dir", input: { path: "." } },
+        shot("image"), { name: "now", input: {} },
+      ].map((call, i) => ({ reasoning: "观察", toolCalls: [{ ...call, toolCallId: "step_" + i }] }));
+      const r = rig({ ws: ws.root, driver: new FakeGuiDriver(), profile: DEEPSEEK, script: [...script, END] });
+      try {
+        // 第三批截图后的输入为 40k，跨越 35k 软限。换段后不再回传旧模型消息。
+        r.model.countTokens = async ({ body }) => 10_000 + 10_000 *
+          (body as { messages: Array<{ role: string }> }).messages.filter((m) => m.role === "assistant").length;
+        const spec = r.composed.makeRunSpec("观察图像");
+        spec.agentSpec.contextPolicy = {
+          ...DEFAULT_CONTEXT_POLICY, hardInputLimitTokens, softInputLimitTokens: 35_000, compactTargetTokens: 20_000,
+        };
+        await drain(r.composed.runtime.start(spec), (e) => {
+          if (e.type === "ActionBatchSettled" && r.model.turnsConsumed === 3) {
+            r.composed.runtime.interject(e.runId, "截图后的补充");
+          }
+        });
+        const next = r.model.requestBodies[3];
+        const images = imagesInToolResults(next);
+        const frames = r.trace.byType("ContextFrameCompiled");
+        return {
+          png: images.length === 1 && images[0] === b64(solidPng(1792, 1120, 1)),
+          steered: JSON.stringify(next)?.includes("截图后的补充"),
+          reobserve: JSON.stringify(next)?.includes("请先重新截图核对"),
+          rotated: frames.flatMap((f, i) => f.payload.compacted ? [i + 1] : []),
+        };
+      } finally { r.composed.db.close(); }
+    };
+    const normal = await inspect(100_000);
+    const urgent = await inspect(48_000);
+    fact("常规 / 临界的截图、插话和换段轮次", JSON.stringify([normal, urgent]));
+    // 把 checkpointSelection 的 findLast(TOOL) 换成 at(-1)，插话会遮住截图。
+    // 去掉 !urgent 则临界时也要等到第五轮才换段。
+    verdict(normal.png && normal.steered && normal.rotated.join() === "5" &&
+      !urgent.png && urgent.steered && urgent.reobserve && urgent.rotated.join() === "4",
+    "D2 插话不遮蔽最新 PNG，普通工具回合后换段，接近硬限时立即换段");
+  }
+
   // ════════════════════════════════════════════════════ E. 坐标换算
   section("E. 坐标：0–1000 → 显示器逻辑点（三个坐标系两两不等）");
   console.log(

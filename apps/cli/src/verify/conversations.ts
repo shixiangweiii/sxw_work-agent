@@ -1,9 +1,9 @@
 /** 使用临时项目、真实 HTTP 和 SQLite。模型替身记录发送给 Provider 的最终协议体。 */
 import { webCommand } from "./fixtures/web-command.js";
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { asId, freezeWorkspace, type AgentSpecId, type RunEvent, type RunId, type RunSpecId } from "@workagent/harness-runtime";
+import { asId, readRunFacts, freezeWorkspace, type AgentSpecId, type RunEvent, type RunId, type RunSpecId } from "@workagent/harness-runtime";
 import { openDb, SqliteRunStore } from "@workagent/store-sqlite";
 import { startService, type RunningService } from "../../../workagent-service/src/server.js";
 import type { UiRunDetail, UiStateResponse, UiWorkspace } from "../../../web-api.js";
@@ -176,10 +176,10 @@ async function verifyCompiledHistory(id: string) {
     const calls = provider.messageBodies;
     const audit = await service.host.history.modelInvocationAudit(rid, frames.at(-1)!.invocationId);
     fact("计数请求 / 模型请求 / 恢复后审计", [counts.length, calls.length, audit?.state]);
-    // 注入 D2：run-loop.ts 恢复时给编译器传空 history，恢复后的真实请求不再含历史块。
+    // 注入 D2：protocol.ts 在远端计数上再叠加本地估算底数，回环端点的 13 会被多算。
     verdict(calls.length === 5 && counts.length >= calls.length && [...counts, ...calls].every(valid) &&
       audit?.state === "COMPLETE" && valid(audit.request?.body) &&
-      frames.at(-1)?.totalTokens === 13 + endpoint.profile.tokens.perRequestBaseTokens,
+      frames.at(-1)?.totalTokens === 13,
     "D2 计数、调用和恢复后的审计都只有一份历史，位于用户原文之前，角色交替且没有进入系统指令");
 
     const modelId = catalog.get("deepseek").profile.modelId;
@@ -308,6 +308,81 @@ async function verifySharedStorage(runId: string) {
   // 注入 F1：去掉单条 Run 的 workspaceId 比较，ID 仍在库中，五个查询都会泄漏。
   verdict(own.every((code) => code === 200) && [...foreign, ...actions].every((code) => code === 404),
     "F1 同一执行只在原项目可见，同库异项目的单条查询、订阅与命令均按不存在处理");
+}
+
+/** 停止时保留的是可定位的调查记录。重启后追问时仅在模型主动读取后返回工具原文。 */
+async function verifyFailedFollowUp() {
+  await service.close();
+  const catalog = loopbackModelCatalog(temp.root, "bailian", {
+    bailian: "http://127.0.0.1:1", deepseek: "http://127.0.0.1:1",
+  }, { textOnly: true });
+  const endpoint = catalog.get("bailian");
+  endpoint.contextPolicy = {
+    ...endpoint.contextPolicy, softInputLimitTokens: 1, compactTargetTokens: 1, inlineToolResultLimitTokens: 1_000,
+  };
+  const local = (modelPortOverride: ScriptedModelPort) => startService({
+    workspaceRoot, endpoint: "bailian", modelCatalog: catalog, approvalMode: "DEFAULT",
+    composeOverrides: {
+      modelPortOverride,
+      tools: DEFAULT_TOOLS.filter((t) => ["now", "stat", "read_file", "read_resource"].includes(t.definition.name)),
+    },
+  });
+  const path = "旧调用参数.txt";
+  const note = "第一段仅确认了样本时间，仍需核实范围。";
+  const secret = "工具原文仅按需恢复";
+  const scratch = "不应继承的推理";
+  writeFileSync(join(workspaceRoot, path), (secret + "\n").repeat(800));
+  service = await local(new ScriptedModelPort([
+    { text: note, toolCalls: [{ toolCallId: "start", name: "now", input: {} }] },
+    { toolCalls: [{ toolCallId: "check", name: "stat", input: { path } }] },
+    { reasoning: scratch, toolCalls: [{ toolCallId: "read", name: "read_file", input: { path } }] },
+    { toolCalls: [], throwError: { status: 400, message: "context too long" } },
+  ]));
+  activeWorkspaceId = (await state()).activeWorkspaceId;
+  const run = (await submit("核对现场样本")).data;
+  const stopped = await waitForRun(run.runId);
+  const entries = await service.host.history.transcriptEntries(run.runId);
+  const index = entries.findLast((e) => e.compactSummary?.recoveryIndexRefs?.length)?.compactSummary?.recoveryIndexRefs?.[0];
+  const stopIndex = readRunFacts(entries)?.contextStopIndexRef;
+  const result = entries.findLast((e) => e.message?.origin === "TOOL")?.message?.content[0];
+  const ref = result?.type === "tool_result" && result.resourceRefs?.[0]?.ref;
+  if (!ref || !index) throw new Error("失败样本缺少外置回执或压缩索引");
+  fact("终态 / 回执 / 索引", [stopped.status, ref, index]);
+  await service.close();
+  // 移走临时项目的诊断副本。若 SQLite 未与终态一起提交交接，重启后便无从取回。
+  renameSync(join(workspaceStorage(workspaceRoot).traceDir, run.runId + ".jsonl"), join(temp.root, "held.jsonl"));
+  const next = new ScriptedModelPort([
+    { toolCalls: [{ toolCallId: "recover", name: "read_resource", input: { ref, limit: 1 } }] },
+    { text: "已复核", toolCalls: [] },
+  ]);
+  service = await local(next);
+  activeWorkspaceId = (await state()).activeWorkspaceId;
+  const reopened = await waitForRun(run.runId);
+  const follow = (await submit("继续核对", run.conversationId)).data;
+  const reply = await waitForRun(follow.runId);
+  const prior = reply.history?.at(-1);
+  const firstRequest = JSON.stringify(next.requestBodies[0]);
+  fact("实际继承的正文 / 进展", [prior?.reply, prior?.progress]);
+  // 注入 G1：Conversations.excerpt 只向 lastVisibleNote 传最后一个 MODEL，丢失先前正文。
+  verdict(stopped.status === "FAILED" && stopped.outcome?.kind === "CONTEXT_EXHAUSTED" &&
+    stopped.outcome.summary?.includes("3 项操作无需单独验证") === true &&
+    follow.runId !== run.runId && prior?.runId === run.runId && prior.reply === note &&
+    firstRequest.includes(note) && reply.turns[0]?.frame?.hasExternalUntrusted === true,
+  "G1 失败后的新执行继承最后一份非空阶段正文，标记为不可信历史，交接区分跳过验证与失败");
+  // 注入 G2：Conversations.excerpt 只向 contextProgress 传原始消息，不附加恢复索引。
+  verdict(!!stopIndex && firstRequest.includes(stopIndex) &&
+    prior?.progress?.includes("3 对工具调用与回执") === true &&
+    [ref, index, "第 3 轮 read_file", "仍需核实"].every((s) => firstRequest.includes(s)) &&
+    ![path, secret, scratch].some((s) => firstRequest.includes(s)) &&
+    JSON.stringify(next.requestBodies[1]).includes(secret),
+  "G2 配对记录和恢复索引在压缩、失败、重启后仍可用。旧命令和推理不传，回执正文仅在主动读取后返回");
+  const handoff = reopened.outcome?.summary ?? "";
+  fact("无 Trace 时从已保存的停止记录读取的交接", handoff);
+  // 注入 G3：run-loop.finish 保存上下文停止事实时去掉 finalOutcome 字段。
+  verdict(reopened.status === "FAILED" && reopened.outcome?.kind === "CONTEXT_EXHAUSTED" &&
+    handoff === stopped.outcome?.summary && [note, ref, index].every((s) => handoff.includes(s)) &&
+    ![path, secret, scratch].some((s) => handoff.includes(s)),
+  "G3 上下文停止交接随失败终态保存，重启无 Trace 仍可查到阶段正文和证据引用");
 }
 
 await runVerify(async () => {
@@ -445,6 +520,8 @@ await runVerify(async () => {
   await verifyTabConflicts(id);
   section("F. 同库不同项目的单条执行访问");
   await verifySharedStorage(first.runId);
+  section("G. 有阶段正文、后续只调工具的失败调查");
+  await verifyFailedFollowUp();
 }, async () => {
   await service?.close();
   temp.cleanup();

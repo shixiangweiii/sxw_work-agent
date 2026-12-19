@@ -36,7 +36,7 @@
  *     npm run probe:reasoning-tokens -- --profile bailian-anthropic.json   # 换一份声明（同一组凭证）
  *
  * 【定】端点声明里**没有** `countTokensAccuracy` 时，这条探针问的问题不成立 ——
- * 那个端点不走远端 count_tokens，Context 层用本地估算。此时如实打印「不适用」并退出 0，
+ * 此探针只验证精度声明，未声明精度时打印「不适用」并退出 0，
  * 不打 ✗：qwen3.8-flash 成为默认端点之后，原来的写法每次都报「端点没有返回结果」，
  * 读起来像端点坏了，而实际是声明刻意关掉了它（2026-10-16 验收批撞到的）。
  * ══════════════════════════════════════════════════════════════════════
@@ -90,22 +90,17 @@ async function main(): Promise<void> {
   fact("profile 文件", profilePath.split("/").pop());
   fact("endpointId", String(profile.endpointId));
   fact("modelId", profile.modelId);
-  fact("countTokensAccuracy", profile.tokens.countTokensAccuracy ?? "（未声明 —— 不走远端 count_tokens）");
+  fact("countTokensAccuracy", profile.tokens.countTokensAccuracy ?? "（未声明精度）");
   fact("perRequestBaseTokens", profile.tokens.perRequestBaseTokens);
   fact("reasoningBlockRule", profile.context.reasoningBlockRule);
   if (profile.tokens.countTokensAccuracy === undefined) {
     console.log(
-      "\n   不适用：这份声明没有 countTokensAccuracy，Context 层用本地估算，" +
-        "\n   「count_tokens 算不算推理块」在这个端点上不是一个会影响任何判定的问题。" +
+      "\n   不适用：这份声明没有 countTokensAccuracy，不能据此验证精度承诺。" +
         "\n   要复测 qwen3.7-plus 那份声明：加 --profile bailian-anthropic.json",
     );
     return;
   }
-  console.log(
-    "\n   注意：下面三个数都是**端点原始返回值**，没有叠加 perRequestBaseTokens。\n" +
-      "   protocol.countTokens() 会额外 ＋" + profile.tokens.perRequestBaseTokens +
-      "，那是 D-1 单独的问题，这里不掺进来。",
-  );
+  console.log("\n   远端 count_tokens 与含缓存总输入直接对比，perRequestBaseTokens 仅用于本地估算。");
 
   // ── 两个只差一个 thinking 块的 body。
   //    形状与 protocol.ts 的 toBlock() 一致 —— 探针要测的是生产路径真会发出去的东西。
@@ -134,10 +129,10 @@ async function main(): Promise<void> {
   fact("(b) count_tokens  无 thinking", b);
   fact("    (a) − (b)", a - b);
 
-  // (c) 同一个 body 发一次真实 inference，读 usage.input_tokens。
+  // (c) 同一个 body 发一次真实 inference，读含缓存的总输入。
   //     max_tokens 给小值 —— 我们只要 input 侧的数，输出多少无所谓。
   const c = await realInputTokens(model, withThinking, profile.modelId);
-  fact("(c) 真实 usage.inputTokens", c ?? "（取不到）");
+  fact("(c) 真实 usage.billedInputTokens", c ?? "（取不到）");
 
   if (c === undefined) {
     verdict(false, "真实调用没拿到 usage.input_tokens —— 探针无法继续");
@@ -286,7 +281,7 @@ async function realInputTokens(
   const stream = model.invoke({ body, modelId }, ac.signal, NULL_MODEL_INVOCATION_OBSERVER);
   let r = await stream.next();
   while (!r.done) r = await stream.next();
-  return r.value.usage.inputTokens || undefined;
+  return r.value.usage.billedInputTokens || undefined;
 }
 
 main().catch((e) => {

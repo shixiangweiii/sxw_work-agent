@@ -152,14 +152,15 @@ async function exercise() {
     fact("SQLite 主库与 WAL 字节", size(paths.dbPath) + size(paths.dbPath + "-wal"));
     fact("总耗时", Math.round(performance.now() - start) + "ms");
     if (endpoint === "deepseek") {
-      // 该声明要求保留工具轮的推理块，刻意缩小夹具的物理上下文，验证不会将其当成可追加的预算。
-      const last = svc.host.history.eventsFor(runId, 0).findLast((e) => e.type === "BudgetHardLimitReached");
-      fact("上限类别 / 结算", [last?.payload.axis, final.outcome?.kind]);
-      // 注入 C1：上下文硬限事件改成 outputTokens，错误地把请求容量标成累计预算。
-      verdict(usage.turns > 40 && final.status === "FAILED" && !final.budget.checkpoint &&
-        final.outcome?.kind === "CONTEXT_EXHAUSTED" && last?.payload.axis === "contextTokens" &&
-        final.budgetAxes.every((a) => a.limit === undefined), "DeepSeek 协议长任务保留真实上下文硬限，触顶不出现预算追加");
-      return;
+      const boundaries = raw.filter((e) => e.kind === "COMPACT_BOUNDARY");
+      const renewed = boundaries.filter((e) => e.compactSummary?.checkpointObservations &&
+        e.compactSummary.recoveryIndexRefs?.length &&
+        !e.compactKept?.some((m) => m.origin === "MODEL" || m.content.some((c) => c.type === "tool_result")));
+      fact("不重放旧推理的换段数", renewed.length);
+      // 注入 C1：去掉 historyRotation 声明，推理回合不可移出，提前触顶。
+      verdict(renewed.length === boundaries.length && renewed.length > 1 && final.status === "COMPLETED" &&
+        final.outcome?.summary?.includes("已核对末页") === true && !final.budget.checkpoint,
+      "带推理工具历史使用有索引的检查点继续，直至收到最后一页答复");
     }
     // 注入 A1：在 readBudgetAxes 跳过 UNLIMITED 分支，第一轮即被标准额度拦截。
     verdict(samples.join() === "20,40,100,500,1000" && interrupted?.status === "CANCELLED" &&

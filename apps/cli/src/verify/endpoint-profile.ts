@@ -18,12 +18,17 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
   CollectingTraceSink,
+  DEFAULT_CONTEXT_POLICY,
+  asId,
+  compileFrame,
   loadProfileFromFile,
   parseProfile,
   type ContextItem,
   type EndpointCapabilityProfile,
+  type RunId,
 } from "@workagent/harness-runtime";
 import {
+  createAnthropicModelPort,
   createAnthropicProtocol,
   emptyUsage,
   mergeUsage,
@@ -72,6 +77,9 @@ async function main(): Promise<void> {
   );
   const deepseek = loadProfileFromFile(
     resolve(REPO_ROOT, "adapters/endpoint-profiles/deepseek-anthropic.json"),
+  );
+  const flash = loadProfileFromFile(
+    resolve(REPO_ROOT, "adapters/endpoint-profiles/deepseek-anthropic-flash.json"),
   );
   const fake = strictFakeProfile();
 
@@ -225,6 +233,56 @@ async function main(): Promise<void> {
       quotaBeforeContextLimit: true,
     },
   });
+  let invalidRotationRejected = false;
+  try {
+    parseProfile({ ...flash, context: { ...flash.context, historyRotation: "DROP" } });
+  } catch (error) {
+    invalidRotationRejected = String(error).includes("historyRotation");
+  }
+  const localEndpoint = (profileOverride: EndpointCapabilityProfile, contextPolicy?: typeof DEFAULT_CONTEXT_POLICY) =>
+    prepareEndpoint(qwen37Config, { profileOverride, contextPolicy, modelPortOverride: new ScriptedModelPort([]) });
+  const defaults = [flash, deepseek].map((p) => localEndpoint(p));
+  const limits = (p: typeof DEFAULT_CONTEXT_POLICY) =>
+    [p.hardInputLimitTokens, p.softInputLimitTokens, p.compactTargetTokens].join("/");
+  const smaller = localEndpoint(fakeProfile({ limits: { maxContextTokens: 240_000 } }));
+  fact("当前、旧模型名及 240k 夹具的硬限 / 软限 / 目标",
+    [...defaults, smaller].map((e) => limits(e.contextPolicy)));
+  // 注入：parseProfile 忽略非法换段值，或把 soft 比例从 0.5 改为 0.6。
+  verdict(invalidRotationRejected && defaults.every(({ profile, contextPolicy }) =>
+    profile.context.historyRotation === "CHECKPOINT" && profile.context.reasoningBlockRule === "VERBATIM_REQUIRED" &&
+    profile.limits?.maxContextTokens === 1_000_000 && limits(contextPolicy) === "900000/500000/200000") &&
+    limits(smaller.contextPolicy) === "216000/120000/48000",
+  "按总窗口比例设置硬限、软限与目标，拒绝非法换段策略");
+
+  const atCount = (tokens: number) => compileFrame([
+    { role: "user", origin: "USER", turn: 0, content: [{ type: "text", text: "查看证据" }] },
+  ], {
+    protocol: createAnthropicProtocol({ profile: flash, countTokensFn: async () => tokens }),
+    policy: defaults[0]!.contextPolicy, ids: { next: (prefix) => prefix },
+    systemPrompt: "仅核对阈值", executionPrivilege: "SANDBOXED", toolSnapshots: [], fixedOverheadTokens: 0,
+    now: 0, timeFactAt: 0, timezone: "Asia/Shanghai", runId: asId<RunId>("run_threshold"),
+  });
+  const before = await atCount(399_999);
+  const at = await atCount(400_000);
+  fact("399999 / 400000 的阶段提醒", [before.pressure?.reason ?? "无", at.pressure?.reason]);
+  // 注入：contextPressure 用 > 代替 >= 会漏掉 400000 恰好达到提醒线的帧。
+  verdict(!!before.frame && !before.pressure && !!at.frame && at.pressure?.reason === "APPROACHING" &&
+    !!at.pressure.notice, "1M 端点在 400k 首次触发阶段提醒");
+
+  const explicit = localEndpoint(flash, { ...DEFAULT_CONTEXT_POLICY, hardInputLimitTokens: 75_000 });
+  const unknown = localEndpoint(fakeProfile());
+  let insufficient = false;
+  try {
+    localEndpoint(limitedProfile, { ...DEFAULT_CONTEXT_POLICY, reservedOutputTokens: 12_000 });
+  } catch (error) {
+    insufficient = String(error).includes("预留输出");
+  }
+  fact("显式限制 / 未声明容量 / 无输入空间时拒绝装配",
+    [explicit.contextPolicy.hardInputLimitTokens, unknown.contextPolicy.hardInputLimitTokens, insufficient]);
+  // 注入：移除 opts.contextPolicy 的优先级，显式 75k 会变为 900k。
+  verdict(limits(explicit.contextPolicy) === "75000/60000/40000" &&
+    limits(unknown.contextPolicy) === "100000/60000/40000" && insufficient,
+  "显式小窗口与未知容量保持保守值，窗口必须给输入留出空间");
   const limitWs = tempWorkspace();
   const limited = compose({
     dbPath: ":memory:",
@@ -238,9 +296,10 @@ async function main(): Promise<void> {
     const spec = limited.makeRunSpec("端点上限验收");
     const notices = limited.notices.map((notice) => notice.text).join("\n");
     fact("端点限制后的 context hard/soft", `${spec.agentSpec.contextPolicy.hardInputLimitTokens}/${spec.agentSpec.contextPolicy.softInputLimitTokens}`);
+    // 注入：端点总窗口不扣预留输出，输入硬限将错误地达到 12000。
     verdict(
-      spec.agentSpec.contextPolicy.hardInputLimitTokens === 12_000 &&
-        spec.agentSpec.contextPolicy.softInputLimitTokens < 12_000 &&
+      spec.agentSpec.contextPolicy.hardInputLimitTokens === 12_000 - DEFAULT_CONTEXT_POLICY.reservedOutputTokens &&
+        spec.agentSpec.contextPolicy.softInputLimitTokens < spec.agentSpec.contextPolicy.hardInputLimitTokens &&
         notices.includes("10000 tokens") &&
         notices.includes("QUOTA_EXHAUSTED"),
       "EndpointLimits 会收紧冻结的上下文策略，并把观测上限与 quota-before-context 处置公开给入口",
@@ -287,6 +346,8 @@ async function main(): Promise<void> {
       },
     ],
     reservedOutputTokens: 1024,
+    fixedOverheadTokens: 0,
+    liveImages: {},
   } as never;
 
   const vReal = mk(real).validateFrame(frameWithoutReasoning);
@@ -301,6 +362,63 @@ async function main(): Promise<void> {
     vReal.ok && !vFake.ok,
     "同一个帧，真实端点放行、虚拟端点拒绝 —— 校验强度来自声明而非代码",
   );
+
+  const remote = await createAnthropicProtocol({ profile: flash, countTokensFn: async () => 99_121 })
+    .countTokens(frameWithoutReasoning);
+  const fallback = await createAnthropicProtocol({
+    profile: flash, countTokensFn: async () => { throw new Error("计数不可用"); },
+  }).countTokens(frameWithoutReasoning);
+  const noBase = await mk({ ...flash, tokens: { ...flash.tokens, perRequestBaseTokens: 0 } })
+    .countTokens(frameWithoutReasoning);
+  fact("远端 / 失败回退 / 本地不加底数", [remote.tokens, fallback.tokens, noBase.tokens]);
+  // 注入：远程分支再加 perRequestBaseTokens 得到 99205，或本地清零导致回退差值消失。
+  verdict(remote.source === "REMOTE" && remote.tokens === 99_121 && remote.baseTokens === 0 &&
+    fallback.source === "LOCAL" && fallback.baseTokens === 84 && fallback.tokens - noBase.tokens === 84,
+  "仅本地估算包含请求模板底数，远端返回值不重复加 84");
+
+  const invalid = await Promise.all([0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, undefined].map(
+    (value) => createAnthropicProtocol({ profile: flash, countTokensFn: async () => value })
+      .countTokens(frameWithoutReasoning)));
+  const unavailable = await mk(qwen38).countTokens(frameWithoutReasoning);
+  fact("不支持计数 / 调用报错 / 非法响应", [
+    unavailable.fallbackReason, fallback.fallbackReason, invalid.map((n) => n.fallbackReason),
+  ]);
+  // 注入：把非正判断 <= 0 改为 < 0，零值就会绕过本地估算。
+  verdict(remote.fallbackReason === undefined && fallback.fallbackReason === "REMOTE_ERROR" &&
+    unavailable.fallbackReason === "UNAVAILABLE" && noBase.fallbackReason === "UNAVAILABLE" &&
+    invalid.every((n) => n.fallbackReason === "INVALID_COUNT" && n.source === "LOCAL" &&
+      n.tokens === fallback.tokens && n.accuracy === "ESTIMATED"),
+  "计数失败分类明确，零、负数、分数、非安全整数和缺失字段均不进入远端计数");
+
+  const ws = tempWorkspace();
+  const originalFetch = globalThis.fetch;
+  try {
+    // 只走 SDK 的计数路径。报错可能包含令牌或请求片段，不能透传这些内容。
+    let calls = 0;
+    globalThis.fetch = async () => ++calls === 1
+      ? Response.json({ error: { message: "PRIVATE_COUNT_ERROR" } }, { status: 400 })
+      : Response.json({ detail: "PRIVATE_COUNT_RESPONSE" });
+    const c = compose({
+      workspaceRoot: ws.root, dbPath: ":memory:", trace: new CollectingTraceSink(),
+      approvalDecider: async () => ({ approved: false }), profileOverride: flash,
+      modelPortOverride: createAnthropicModelPort({
+        baseUrl: "http://127.0.0.1:1", apiKey: "PRIVATE_COUNT_KEY", profile: flash,
+      }),
+    });
+    try {
+      const count = () => c.ports.protocol.countTokens(frameWithoutReasoning);
+      const error = await count();
+      const missing = await count();
+      fact("SDK 计数 HTTP 400 / 200 缺字段", [error.fallbackReason, missing.fallbackReason]);
+      // 注入：client.ts 将异常吞成 undefined，或 compose.ts 将缺字段重抛，分类就会混淆。
+      verdict(calls === 2 && error.fallbackReason === "REMOTE_ERROR" && missing.fallbackReason === "INVALID_COUNT" &&
+        !/PRIVATE_COUNT_|input_schema/.test(JSON.stringify([error, missing])),
+      "SDK 与装配层保留计数失败类别，不把响应、凭证或工具定义写入诊断");
+    } finally { c.db.close(); }
+  } finally {
+    globalThis.fetch = originalFetch;
+    ws.cleanup();
+  }
 
   // ── C2. 前缀缓存断点：system 一个，messages 末尾一个
   section("C2. U-9：cache_control 断点打在哪（前缀缓存的落点）");

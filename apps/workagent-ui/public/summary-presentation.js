@@ -65,7 +65,11 @@ function outcomePresentation(outcome) {
         detail: "请结合下方冻结预算和时间线中的终止事件确认具体原因。",
       });
     case "CONTEXT_EXHAUSTED":
-      return present({ title: "模型上下文容量已用尽", tone: "warn", detail: "任务未能继续执行。" });
+      return present({
+        title: "执行因上下文限制停止",
+        tone: "warn",
+        detail: "查看时间线和停止记录，确认触发限制的环节。追加执行预算无法扩大上下文。",
+      });
     case "QUOTA_EXHAUSTED":
       return present({ title: "模型调用配额已用尽", tone: "warn", detail: "任务未能继续执行。" });
     case "CANCELLED":
