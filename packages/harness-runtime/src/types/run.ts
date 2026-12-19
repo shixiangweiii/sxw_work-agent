@@ -2,6 +2,7 @@
  * Run 领域模型（V05 §7.7、§10）。
  */
 
+import type { SkillSnapshot, SkillActivation } from "./skill.js";
 import type {
   ActionId,
   AgentSpecId,
@@ -76,6 +77,7 @@ export interface ModelConfigurationSnapshot {
 }
 
 export interface AgentSpecSnapshot {
+  skillSnapshots?: SkillSnapshot[];
   agentSpecId: AgentSpecId;
   version: string;
   model: ModelConfigurationSnapshot;
@@ -291,6 +293,7 @@ export interface RunHistoryEntry {
 }
 
 export interface RunInput {
+  explicitSkills?: SkillActivation[];
   task: string;
   history?: RunHistoryEntry[];
   historyOmitted?: number;

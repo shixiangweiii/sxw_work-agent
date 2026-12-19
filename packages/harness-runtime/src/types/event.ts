@@ -71,6 +71,7 @@ export type RunEvent =
         fixedOverheadTokens: number;
         compacted: boolean;
         history?: ContextFrame["history"];
+        skills?: ContextFrame["skills"];
         trust: { hasExternalUntrusted: boolean; untrustedItems: number };
       }>
   | Ev<"ContextCompacted",

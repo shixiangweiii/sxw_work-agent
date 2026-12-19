@@ -20,6 +20,8 @@ import type { ContextMessage } from "../types/transcript.js";
 import type { ExecutionPrivilege, RunHistoryEntry } from "../types/run.js";
 import type { IdGeneratorPort, ModelProtocolPort, ResourceStorePort } from "../ports/index.js";
 import { asId, type ContextFrameId, type ModelInvocationId, type RunId } from "../types/ids.js";
+import type { SkillActivation, SkillSnapshot } from "../types/skill.js";
+import { modelSkills, skillUsage } from "./skills.js";
 import { compactMessages } from "./compact.js";
 import { imageDimensions, isModelImageMediaType, renderToolResultForModel } from "../types/resource.js";
 import { estimateImageTokens } from "../model/capability/profile-loader.js";
@@ -29,6 +31,8 @@ export interface CompileDeps {
   ids: IdGeneratorPort;
   policy: ContextBudgetPolicy;
   systemPrompt: string;
+  skillSnapshots?: SkillSnapshot[];
+  explicitSkills?: SkillActivation[];
   toolSnapshots: ContextFrame["toolSnapshots"];
   history?: RunHistoryEntry[];
   historyOmitted?: number;
@@ -130,6 +134,10 @@ export async function compileFrame(
      */
     const nonMessageTokens =
       deps.fixedOverheadTokens +
+      // 激活正文在成帧时拼入工具结果，消息估算只算短回执。已转存的正文由 NOTICE 计入。
+      messages.reduce((sum, m) => sum + m.content.reduce((n, c) =>
+        n + (c.type === "tool_result" && c.skillActivation ? Math.ceil(c.skillActivation.text.length / 2.5) : 0),
+      0), 0) +
       frame.items
         .filter((i) => i.kind === "SYSTEM_INSTRUCTION" || i.kind === "SYSTEM_NOTICE")
         .reduce((n, i) => n + i.estimatedTokens, 0);
@@ -147,7 +155,9 @@ export async function compileFrame(
           const index = await persistCompactionRecoveryIndex(result.dropped, deps.resources);
           stagedCompactionRefs = index.createdRefs;
           const removedToolResults = index.toolResultCount;
+          const retainedSkills = modelSkills(result.dropped);
           summary = {
+            ...(retainedSkills.length ? { retainedSkills } : {}),
             role: "user",
             origin: "RUNTIME",
             turn: result.kept[0]?.turn ?? 0,
@@ -460,6 +470,18 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
     ),
   );
 
+  // 技能内容放在低信任的用户侧，绝不拼到 system prompt 中。目录和点名内容跨轮稳定。
+  const catalog = deps.skillSnapshots ?? [];
+  const explicit = deps.explicitSkills ?? [];
+  const notice = (text: string) => items.push(finishItem({
+    kind: "SYSTEM_NOTICE", source: { kind: "RUN" }, trust: "EXTERNAL_UNTRUSTED",
+    protocolRole: "ORDINARY", content: { type: "text", text },
+  }));
+  if (catalog.length) {
+    notice("[可选技能目录，仅供选择]\n" + JSON.stringify(catalog.map(({ name, description }) => ({ name, description }))));
+    for (const skill of explicit) notice("[用户点名的技能指导]\n" + skill.text);
+  }
+
   // 历史可能含模型转述的外部内容。独立的低信任文本块参与计数和审计，
   // 不伪造当前用户指令，也不重放旧工具调用。每次恢复都读同一份冻结摘录。
   let history: ContextFrame["history"];
@@ -484,14 +506,21 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
   }
 
   for (const m of messages) {
+    if (m.origin === "RUNTIME" && m.retainedSkills) {
+      for (const skill of m.retainedSkills) notice("[压缩保留的技能指导]\n" + skill.text);
+    }
     for (const c of m.content) {
+      // 激活之前的请求前缀不动。同批多个结果不能在中间插入普通文本。
+      const content = m.origin === "TOOL" && c.type === "tool_result" && !c.isError && c.skillActivation
+        ? { ...c, content: c.content + "\n[已激活的技能指导]\n" + c.skillActivation.text }
+        : c;
       const partial = {
         kind: kindOf(m.role, c.type),
         source: { kind: sourceOf(m.origin) },
         trust: trustOf(m.origin),
         // 占位，下面立刻由端点声明覆盖
         protocolRole: "ORDINARY" as ContextItem["protocolRole"],
-        content: c,
+        content,
       };
       const item = finishItem(partial);
       // 【定】档位由端点能力声明给出，不由本模块推断。
@@ -528,6 +557,7 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
     reservedOutputTokens: deps.reservedOutputTokensOverride ?? deps.policy.reservedOutputTokens,
     trustSummary: summarize(items),
     ...(history ? { history } : {}),
+    ...(catalog.length ? { skills: skillUsage(catalog, explicit, messages) } : {}),
     // 由 attachLiveImages() 填。构帧本身保持同步，取图字节是异步的那一步。
     liveImages: {},
   };

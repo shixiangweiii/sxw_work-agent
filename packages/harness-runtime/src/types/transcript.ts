@@ -15,6 +15,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import type { SkillActivation } from "./skill.js";
 import type { RunId, Timestamp } from "./ids.js";
 import type { ModelContent } from "./context.js";
 
@@ -35,6 +36,8 @@ export interface ContextMessage {
   content: ModelContent[];
   /** Runtime Compact 摘要携带的恢复索引；旧摘要被再次压缩时写入新索引形成链。 */
   recoveryIndexRefs?: string[];
+  /** 被移出协议组的技能正文随压缩边界原子保存，下次压缩仍须转存。 */
+  retainedSkills?: SkillActivation[];
   /** 该消息是哪一轮产生的。用于 Trace 与 resume 时的定位。 */
   turn: number;
 }

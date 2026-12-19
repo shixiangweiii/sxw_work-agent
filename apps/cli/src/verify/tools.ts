@@ -94,7 +94,7 @@ interface Declaration {
 function toolSourceFiles(dirs: string[]): string[] {
   return execFileSync(
     "grep",
-    ["-rl", "--include=*.ts", "export const .*Definition: ToolDefinition", ...dirs],
+    ["-rl", "--include=*.ts", "const .*: ToolDefinition", ...dirs],
     { cwd: REPO_ROOT, encoding: "utf8" },
   )
     .split("\n")
@@ -116,7 +116,7 @@ function scanDeclarations(): Declaration[] {
     const src = readFileSync(join(REPO_ROOT, f), "utf8");
     // 头注释 = 文件开头到第一个 import 之前的部分。
     const header = src.slice(0, Math.max(0, src.indexOf("\nimport ")));
-    const name = /name:\s*"([^"]+)"/.exec(src)?.[1] ?? "(未知)";
+    const name = /name:\s*"([^"]+)"/.exec(src)?.[1] ?? f.split("/").slice(-2).join("/");
 
     if (header.includes("【场景工具】")) {
       const hasThree =
@@ -484,7 +484,8 @@ async function main(): Promise<void> {
   );
 
   // ── B4. 自家工具的 schema 必须留在标量子集内（ADR-0011 放宽的护栏）
-  section("B4. 自家工具的 inputSchema 必须留在标量子集内");
+  section("B4. 静态工具的 inputSchema 必须留在标量子集内");
+  fact("动态技能工具的名称枚举与入参校验", "另见 verify:skills B1、C2");
   console.log(
     "   ADR-0011 为了接外部 MCP，把 `JsonSchema` 放宽成了「认识的校验、不认识的原样保留」，\n" +
       "   并给两个接口都加了索引签名。代价是**编译器不再抓自家工具的关键字拼写错误**\n" +

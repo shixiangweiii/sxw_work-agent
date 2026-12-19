@@ -168,6 +168,17 @@ function renderModelInfo() {
     : model?.reason || "";
 }
 
+function renderSkillOptions() {
+  const picker = document.getElementById("skill-insert");
+  const skills = S.service?.skills;
+  picker.hidden = !skills?.length || document.getElementById("meeting").checked;
+  // 服务只给启动工作区提供技能。保持展开中的菜单，切项目时清掉选项。
+  if (!skills?.length) return clear(picker);
+  if (picker.options.length) return;
+  picker.add(new Option("插入技能名 · 不指定时由模型选择", ""));
+  for (const skill of skills) picker.add(new Option("$" + skill.name + " · " + truncate(skill.description, 80), skill.name));
+}
+
 function renderService() {
   const box = document.getElementById("svcinfo");
   clear(box);
@@ -181,6 +192,7 @@ function renderService() {
   if (!s.meetingTask && document.getElementById("meeting").checked) setMeeting(false);
   renderModelOptions(s);
   renderModelInfo();
+  renderSkillOptions();
   // 工具数 × 180 是 §16.1【定·实测】的固定开销。摆在顶栏是刻意的：
   // 它是随时可读的过拟合警报 ——「一个 Case 一套工具」会直接反映在这个数字上。
   box.appendChild(item("工具", s.toolNames.length + " 个 / 起步价 ≈ " + s.fixedOverheadTokens + " token"));
@@ -370,7 +382,9 @@ function renderWorkspaces() {
 let pendingWorkspaceAction = false;
 function lockWorkspace(locked) {
   pendingWorkspaceAction = locked || S.incompatible;
-  for (const id of ["wspicker", "wsnew", "startbtn", "meeting", "task", "runmodel"]) document.getElementById(id).disabled = pendingWorkspaceAction;
+  for (const id of ["wspicker", "wsnew", "startbtn", "meeting", "task", "runmodel", "skill-insert"]) {
+    document.getElementById(id).disabled = pendingWorkspaceAction;
+  }
 }
 // 先同步撤掉旧内容和所有可操作控件，再发新请求。详情慢或失败时，旧审批也不能留在新标题下。
 function clearRunSelection() {
@@ -748,6 +762,13 @@ function modelCallSummary(call) {
     parts.push((call.billedInputTokens ?? "?") + "→" + (call.outputTokens ?? "?"));
   }
   if (call.stopReason) parts.push(call.stopReason);
+  if (call.frame?.skills) {
+    const { active, availableCount } = call.frame.skills;
+    parts.push("可用技能 " + availableCount + " 个");
+    for (const { name, digest, source } of active) {
+      parts.push("$" + name + " · " + (source === "user" ? "用户指定" : "模型选择") + " · " + digest.slice(0, 12));
+    }
+  }
   if (call.durationMs !== undefined) parts.push(call.durationMs + "ms");
   return parts.join(" · ");
 }
@@ -2373,6 +2394,15 @@ function connectSSE(runId) {
 // ═══════════════════════════════════════════════════════════════ 启动
 
 document.getElementById("runmodel").addEventListener("change", renderModelInfo);
+document.getElementById("skill-insert").addEventListener("change", (event) => {
+  const picker = event.target;
+  const task = document.getElementById("task");
+  if (!task.readOnly && picker.value) {
+    task.value = "$" + picker.value + " " + task.value.trimStart();
+    task.focus();
+  }
+  picker.value = "";
+});
 
 let freeTask = "";
 function setMeeting(enabled) {
@@ -2382,6 +2412,7 @@ function setMeeting(enabled) {
   input.value = enabled ? S.service.meetingTask : freeTask;
   document.getElementById("meeting").checked = enabled;
   document.getElementById("meeting-help").hidden = !enabled;
+  renderSkillOptions();
 }
 document.getElementById("meeting").addEventListener("change", (e) => setMeeting(e.target.checked));
 document.getElementById("newrun").addEventListener("submit", async (ev) => {

@@ -12,7 +12,7 @@ import type { RunEvent } from "@workagent/harness-runtime";
 import { BudgetDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
 import { parseExecution, type NewRunBudget } from "../../cli/src/execution-budgets.js";
 import { parseApprovalMode } from "../../cli/src/execution-policy.js";
-import { ResumeToolsetMismatchError } from "../../cli/src/compose.js";
+import { ResumeToolsetMismatchError, SkillSelectionError } from "../../cli/src/compose.js";
 import { workspaceStorage } from "../../cli/src/paths.js";
 import { type EndpointChoice } from "../../cli/src/endpoints.js";
 import { RunHost, type RunHostOptions } from "./run-host.js";
@@ -115,7 +115,8 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
       }
       // 【定】错误原文交给界面，不翻译成某个状态码之外的语义（决 6）。
       const conflict = err instanceof ResumeToolsetMismatchError || err instanceof ConversationConflict || err instanceof BudgetDecisionConflict;
-      sendJson(res, conflict ? 409 : err instanceof InvalidCommand ? 400 : 500, { error: (err as Error).message });
+      const invalid = err instanceof InvalidCommand || err instanceof SkillSelectionError;
+      sendJson(res, conflict ? 409 : invalid ? 400 : 500, { error: (err as Error).message });
     });
   });
 

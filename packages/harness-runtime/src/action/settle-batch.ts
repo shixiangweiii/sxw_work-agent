@@ -29,6 +29,7 @@ import type {
   ToolDefinition,
   VerificationResult,
 } from "../types/tool.js";
+import type { SkillActivation, SkillSnapshot } from "../types/skill.js";
 import type { ModelContent } from "../types/context.js";
 import type { ResourceReference } from "../types/resource.js";
 import {
@@ -59,6 +60,8 @@ import { evaluatePolicy } from "./policy.js";
 import type { ApprovalPolicySnapshot } from "../types/run.js";
 
 export interface BatchDeps extends MaterializationDeps {
+  activeSkills?: readonly SkillActivation[];
+  skillSnapshots?: readonly SkillSnapshot[];
   runId: RunId;
   invocationId: string;
   registry: ToolRegistry;
@@ -133,12 +136,14 @@ export async function* executeBatch(
    * 结算台账。key 是 toolCallId，一个 call 只允许写一次。
    * finalize() 会检查它是否覆盖了全部 call。
    */
+  const activeSkills = [...(deps.activeSkills ?? [])];
   const ledger = new Map<string, ModelContent>();
   const settle = (
     toolCallId: string,
     content: string,
     isError: boolean,
     resourceRefs?: ResourceReference[],
+    skillActivation?: SkillActivation,
   ): void => {
     if (ledger.has(toolCallId)) {
       // 重复结算是编码错误，不是运行时状况。直接抛，不静默覆盖 ——
@@ -150,6 +155,7 @@ export async function* executeBatch(
       toolCallId,
       content,
       isError,
+      ...(skillActivation ? { skillActivation } : {}),
       ...(resourceRefs && resourceRefs.length > 0 ? { resourceRefs } : {}),
     });
   };
@@ -395,6 +401,7 @@ export async function* executeBatch(
         stepMs > 0 ? AbortSignal.any([deps.signal, AbortSignal.timeout(stepMs)]) : deps.signal;
       const saveReceipt = deps.recordReceipt;
       const ctx: ToolExecutionContext = {
+        activeSkills,
         signal: stepSignal,
         humanApproval,
         recordReceipt: saveReceipt && ((receipt) => saveReceipt({ ...receipt, toolCallId: call.toolCallId })),
@@ -652,11 +659,18 @@ export async function* executeBatch(
           (vr.status === "FAILED" ? `\n\n[验证未通过] ${vr.detail}` : "") +
           artifactNote +
           resourceNote;
+        // 激活回执与本批后续工具共享，只有配对结果持久化后才能跨轮生效。
+        const skill = outcome.skillActivation;
+        const activated = def.contextCheckpoint === "SKILL" && vr.status !== "FAILED" && skill &&
+          deps.skillSnapshots?.some((s) => s.name === skill.name && s.digest === skill.digest) &&
+          !activeSkills.some((s) => s.name === skill.name) ? skill : undefined;
+        if (activated) activeSkills.push(activated);
         settle(
           call.toolCallId,
           red.value + note,
           vr.status === "FAILED",
           persistedResources.references,
+          activated,
         );
       } else {
         // 失败时也只发送脱敏正文。诊断不能代替工具原始输出。

@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUp, ChartColumn, Check, ChevronDown, Files, FileText, Gauge, ListChecks, LoaderCircle, MessageSquarePlus,
-  NotebookPen, Plus, ShieldCheck, ShieldQuestion, Square, X, Zap,
+  BookOpen, NotebookPen, Plus, Search, ShieldCheck, ShieldQuestion, Square, X, Zap,
 } from "lucide-react";
-import type { UiConversation, UiRunDetail, UiStateResponse } from "../../web-api.js";
-import { Menu } from "./controls.js";
+import type { UiConversation, UiRunDetail, UiServiceInfo, UiStateResponse } from "../../web-api.js";
+import { Menu, Modal } from "./controls.js";
 import { BudgetForm, BudgetMenu, LongWarning, type BudgetChoice } from "./BudgetControls.js";
 import { api, errorText, runPath } from "./api.js";
 
@@ -22,6 +22,35 @@ const modes = {
 };
 interface QueueItem { text: string; interjectionId: string; runId: string }
 
+function SkillPicker({ skills, insert, close }: {
+  skills: NonNullable<UiServiceInfo["skills"]>; insert: (name: string) => void; close: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const match = query.trim().toLowerCase();
+  const results = skills.filter((s) => ("$" + s.name + " " + s.description).toLowerCase().includes(match));
+  return <Modal title="选择技能" close={close}>
+    <div className="dlg-body dlg-search">
+      <label className="dlg-filter">
+        <Search size={17} />
+        <input data-focus type="search" aria-label="搜索技能" placeholder="搜索名称或描述" value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (!e.nativeEvent.isComposing && e.key === "Enter" && results.length) insert(results[0]!.name);
+          }} />
+      </label>
+      <p className="dlg-scope">点击将技能名插入任务开头。未指定时，模型会根据任务自行选择。</p>
+      <div className="dlg-results">
+        {results.map(({ name, description, digest }) => <div key={name} className="dlg-row">
+          <button className="dlg-hit" title={digest} onClick={() => insert(name)}>
+            <div><strong>${name}</strong><div className="dlg-scope">{description}</div></div>
+          </button>
+        </div>)}
+        {!results.length && <p className="dlg-empty">没有匹配的技能</p>}
+      </div>
+    </div>
+  </Modal>;
+}
+
 export function Composer({ state, task, last, active, choose, refresh, toast, busy, lock, scrollDown }: {
   state: UiStateResponse; task?: UiConversation; last?: UiRunDetail; active?: string;
   choose: (next?: UiConversation) => void; refresh: () => Promise<UiStateResponse | undefined>;
@@ -34,6 +63,7 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   const [modelChoice, setModelChoice] = useState(service.endpoint);
   const [budget, setBudget] = useState<BudgetChoice>({});
   const [showBudget, setShowBudget] = useState(false);
+  const [showSkills, setShowSkills] = useState(false);
   const [meeting, setMeeting] = useState(false);
   const [sending, setSending] = useState(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -208,6 +238,9 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
           {suggestions.map(({ Icon, label, prompt }) => <button key={label} onClick={() => insert(prompt)}><Icon />{label}</button>)}
           {!task && service.meetingTask && <button onClick={() => setMeeting(true)}><ListChecks />会后跟进 · 钉钉待办</button>}
           <hr />
+          {!meetingMode && service.skills && <button disabled={sending} onClick={() => setShowSkills(true)}>
+            <BookOpen />选择技能
+          </button>}
           <button onClick={() => setShowBudget(true)}><Gauge />本次执行预算{customLimits && " · 已调整"}</button>
         </Menu>}
         {approvalMenu}
@@ -243,5 +276,13 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
         <button key={label} onClick={() => insert(prompt)}><Icon />{label}</button>)}
     </div>}
     {showBudget && <BudgetForm service={service} limits={budget.limits} close={() => setShowBudget(false)} save={setBudget} />}
+    {showSkills && !live && !meetingMode && service.skills && <SkillPicker skills={service.skills}
+      close={() => setShowSkills(false)} insert={(name) => {
+        const prefix = "$" + name;
+        const current = text.trimStart();
+        if (!current.startsWith(prefix + " ") && current !== prefix) updateDraft(prefix + " " + current);
+        setShowSkills(false);
+        requestAnimationFrame(() => textarea.current?.focus());
+      }} />}
   </div>;
 }

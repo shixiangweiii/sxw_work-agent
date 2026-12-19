@@ -65,7 +65,7 @@ export interface HarnessRuntimeDeps {
    */
   currentEndpointProfile: EndpointCapabilityProfile;
   /** 装配层检查本地工具能否按冻结契约恢复，必须在事件或状态落盘前完成。 */
-  assertResumeTools: (frozen: readonly ToolSnapshot[], agent: RunSpec["agentSpec"]["agentSpecId"]) => void;
+  assertResumeTools: (agent: RunSpec["agentSpec"]) => void;
   /**
    * 当前进程装配出来的执行特权档位（ADR-0012）。
    *
@@ -256,7 +256,7 @@ export class HarnessRuntime {
           `重跑终态 Run 会重复已经结算过的副作用。`,
       );
     }
-    this.deps.assertResumeTools(spec.agentSpec.toolSnapshots, spec.agentSpec.agentSpecId);
+    this.deps.assertResumeTools(spec.agentSpec);
     /**
      * 【定】RECOVERY_REQUIRED 必须拿到一个显式决策才能离开。
      *
@@ -513,7 +513,7 @@ export class HarnessRuntime {
           const batch = yield* executeRunBatch(
             [{ toolCallId: u.toolCallId, name: u.toolName, input: u.input }],
             asId<ModelInvocationId>(ports.ids.next("inv")), {
-              runId, spec, ports, registry, evidence, lastSequence,
+              runId, spec, ports, registry, evidence, lastSequence, messages,
               signal: interrupts.signal, approvalDecider: this.deps.approvalDecider, workspaceRoot: this.deps.workspaceRoot,
               onEvent: async (event) => {
                 lastSequence = event.sequence;

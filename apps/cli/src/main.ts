@@ -64,7 +64,7 @@ import {
   type ApprovalMode,
   type AutoGrantVerdict,
 } from "./execution-policy.js";
-import { compose, prepareDwsTools, gitProvenance } from "./compose.js";
+import { compose, prepareDwsTools, prepareSkills, gitProvenance } from "./compose.js";
 import {
   DEFAULT_STATE_DIR,
   defaultCloudSandboxConfigPath,
@@ -80,7 +80,7 @@ import {
   parseEndpointArg,
   type EndpointChoice,
 } from "./endpoints.js";
-import { assertKnownArgs, argValue, RUN_VALUE_FLAGS } from "./entry-args.js";
+import { assertKnownArgs, argValue, parseSkillsDir, RUN_VALUE_FLAGS } from "./entry-args.js";
 import { FileTraceSink } from "./trace/file-sink.js";
 import { finishRendering, renderEvent } from "./render.js";
 import { executionPlan, readExecutionPreferences, parseBudgetOptions } from "./execution-budgets.js";
@@ -140,6 +140,7 @@ interface Args {
    * （service 常驻，MCP 进程跨 Run 存活）。见 ADR-0011。
    */
   mcpConfig: string;
+  skillsDir?: string;
   dwsConfig?: string;
   /**
    * `cloud-sandbox.json` 的路径（ADR-0016）。默认 `.workagent-state/cloud-sandbox.json`。
@@ -163,6 +164,7 @@ const cliFlags = {
   valueFlags: [...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
   switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
   help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
+    "  --skills-dir <目录>               使用已审阅的技能，任务开头可用 $名称 指定\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
 };
 
@@ -212,7 +214,7 @@ function parseArgs(argv: string[]): Args {
     throw new Error("恢复时只有转长任务可以设置连续失败保护");
   }
   const meeting = argv.includes("--meeting");
-  if (meeting && ["--task", "--computer", "--mcp-config", "--cloud-sandbox-config", "--computer-apps",
+  if (meeting && ["--task", "--computer", "--mcp-config", "--cloud-sandbox-config", "--skills-dir", "--computer-apps",
     "--computer-allow-browsers", "--sandbox"].some((flag) => argv.includes(flag))) {
     throw new Error("会后跟进使用固定任务和文件、计划、待办工具，不接受额外任务或执行环境选项。");
   }
@@ -259,6 +261,7 @@ function parseArgs(argv: string[]): Args {
     recoveryNote: get("recovery-note"),
     endpoint,
     dwsConfig: get("dws-config"),
+    skillsDir: parseSkillsDir(argv),
     mcpConfig: get("mcp-config") ?? defaultMcpConfigPath(),
     cloudSandboxConfig: get("cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
     budgets: parseBudgetFlags(argv),
@@ -840,6 +843,7 @@ async function main(): Promise<void> {
      * 降级成"少几个工具"的失败形态特别难查：同一句任务昨天能开浏览器
      * 今天不能，而 Run 照常跑到底，最后告诉你"我访问不了那个页面"。
      */
+    const skillsCatalog = args.skillsDir ? prepareSkills(args.skillsDir) : undefined;
     const dws = await prepareDwsTools(args.dwsConfig);
     if (args.meeting && !dws?.snapshots.some((t) => t.definition.name === "dws_todo_create_self")) {
       throw new Error("会后跟进需要 read-write 模式的 --dws-config，创建时逐笔人工确认。");
@@ -858,7 +862,7 @@ async function main(): Promise<void> {
      */
     const cloudSandboxConfig = args.meeting ? undefined : loadCloudSandboxConfig(args.cloudSandboxConfig);
     const composed = compose({
-      mcp, dws,
+      mcp, dws, skillsCatalog,
       meeting: args.meeting,
       workspaceRoot: args.workspace,
       approvalDecider: interactiveApproval(
@@ -920,6 +924,9 @@ async function main(): Promise<void> {
     console.log(`endpoint : ${args.endpoint}（${hostOf(composed.endpointBaseUrl)}）`);
     console.log(`profile  : ${composed.profile.id}`);
     console.log(`model    : ${composed.profile.modelId}`);
+    if (composed.skillSnapshots.length) {
+      console.log("skills   : " + composed.skillSnapshots.map((s) => "$" + s.name).join(" "));
+    }
     if (!stdin.isInteractive) {
       console.log(`stdin    : 非交互环境，插话与审批应答不可用（审批按拒绝处置）`);
     } else {

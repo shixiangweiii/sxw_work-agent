@@ -6,6 +6,7 @@
  * 的组合，不由 Context 模块猜测（原则十一）。
  */
 
+import type { SkillActivation, SkillUsage } from "./skill.js";
 import type {
   ContextFrameId,
   ModelInvocationId,
@@ -72,6 +73,8 @@ export type ModelContent =
       deniedByHuman?: true;
       /** 仅由 Runtime 写入，保留脱敏后的完整计划。正文可能已被批量外置成 stub。 */
       planCheckpoint?: string;
+      /** 专用工具成功后随配对消息落库。与可被外置的普通结果分开。 */
+      skillActivation?: SkillActivation;
       /** Runtime 持久化后附加；不得从 content 自由文本反解析。 */
       resourceRefs?: ResourceReference[];
     };
@@ -93,6 +96,7 @@ export interface ContextItem {
  * 阈值判断必须先扣除它，否则「还剩多少上下文可用」算错。
  */
 export interface ContextFrame {
+  skills?: SkillUsage;
   /** 一次性收尾请求。协议层省略全部工具，Runtime 仍在执行前拒绝任何工具块。 */
   summaryOnly?: boolean;
   id: ContextFrameId;

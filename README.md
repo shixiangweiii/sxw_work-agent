@@ -75,6 +75,24 @@ dashscope_api_key=...
 
 运行 `npm run verify:ui -- --models` 可单独验证 Web 模型选择、恢复、插话和桌面审批。脚本使用本地模拟端点、临时工作区和假桌面驱动。
 
+### 原生 Agent Skills
+
+CLI 和 Web 共用 [Agent Skills 标准格式](https://agentskills.io/specification)。先审阅准备启用的目录，然后用 `--skills-dir` 指定一个包含技能子目录的目录。相对路径从启动进程的当前目录解析。默认关闭，不自动信任新打开的项目。以下示例使用仓库里的[周报技能](examples/skills/weekly-brief/SKILL.md)。
+
+```bash
+npm run ui -- --skills-dir ./examples/skills
+npm run dev -- --skills-dir ./examples/skills --task '$weekly-brief 本周完成了导入功能，性能测试还在进行，周一复测。'
+npm run dev -- --skills-dir ./examples/skills --task '请写周报。本周交付了首版月度报表，下周收集反馈。'
+```
+
+- **自己指定**。在任务或追问开头用空白分隔的 `$名称`，可连续指定多个。终端用单引号保护 `$`。工作台选择「＋ → 选择技能」，白盒可从下拉列表插入。未知名称会提示错误。执行中的插话只补充任务，不解析点名语法。
+- **让模型选择**。模型先看到名称、描述和工具签名，匹配时调用 `activate_skill`。显式点名在第一帧就加载正文。配套文件按清单通过 `read_skill_resource` 读取。脚本只作为资源提供，执行前要检查内容，物化与执行沿用现有工具、审批模式和沙箱。实验字段 `allowed-tools` 不授予权限。
+- **查看记录**。工作台显示已激活技能和来源。白盒逐轮模型调用可查版本摘要，Trace 的 `ContextFrameCompiled.skills` 记录可用及已激活版本。任务内去重，压缩后保留已激活指导，追问新开 Run 后重新选择。切换项目不会把技能带到其他项目，会后跟进预设不提供技能。
+- **恢复执行**。沿用启动工作区和同一个 `--skills-dir`。恢复前核对完整目录快照，包括未激活技能、脚本和资源。发生变化时恢复原文件或重启并新建任务。编辑技能后需重启常驻服务。
+- **编写技能**。每个一级子目录包含 UTF-8 的 `SKILL.md`，YAML 头中填写与目录一致的 `name` 和说明用途、触发条件的 `description`。详细规则放到 `references/`，脚本和模板可放到 `scripts/`、`assets/`。可将已审阅的 `./.agents/skills` 或 `"$HOME/.agents/skills"` 直接传给启动参数。
+
+启用前确认允许将目录描述、选中技能的正文和请求的文本资源发送到所选模型。不要在包中保存秘密。启动和版本复核会在本地读取文件计算摘要。无效包会显示诊断，目录限制与信任边界见[技术方案](sxw_aicoding/架构设计/Atlas原生技能.md)。`npm run verify:skills` 使用临时技能包、回环端点和本地数据库。
+
 ### 外部 MCP 与 Playwright（ADR-0011）
 
 外部 MCP 是通用能力，不是 Playwright 专用适配：生产代码不认识任何 Playwright 工具名，
@@ -365,6 +383,7 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:crash` | 三个崩溃窗口 × 三条恢复分支有缺口 |
 | `verify:drift` | 端点漂移检测或 resume 端点一致性闸门失效 |
 | `verify:tools` | 边界破了，或工具声明与实现对不上 |
+| `verify:skills` | 技能目录、披露层次、激活轨迹、资源边界或恢复版本不一致 |
 | `verify:shell` | `run_shell` 的两道闸门破了（只读判定放宽 / 沙箱失效） |
 | `verify:artifact` | 大结果外置取不回来，或产物验不出真假 |
 | `verify:progress` | 长任务被误杀、原地打转叫不停、人机通道不通 |
@@ -453,7 +472,7 @@ apps/workagent-ui/src/       Layer 1 工作台，React + TypeScript，Vite 构�
 apps/workagent-ui/public/    白盒检查器，构建时原样复制，入口 /inspector.html
 ```
 
-日常 CLI 和 Web 默认装配 6 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **15** 个，其他环境合计 **14** 个。按仓内每工具约 180 token 的估算，两档分别约为 2700 和 2520 token。启用 DWS、MCP、桌面或云沙箱会追加各自的工具。
+日常 CLI 和 Web 默认装配 6 个机制工具与 8 个场景工具。有 `sandbox-exec` 的 macOS 还会装入 `run_shell`，合计 **15** 个，其他环境合计 **14** 个。按仓内每工具约 180 token 的估算，两档分别约为 2700 和 2520 token。启用 DWS、MCP、桌面或云沙箱会追加各自的工具。启用有效技能目录会增加两个机制工具，本地估算计入动态名称枚举。
 
 `append_log` 和 `slow_write` 由测量夹具显式装配。恢复时会核对这两件工具的选择是否与 Run 冻结时一致，并列出当前新增或缺少的工具。历史详情仍可查看，续跑可使用原测量装配或原版本。
 

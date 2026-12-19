@@ -120,7 +120,7 @@ export class Conversations {
     }
     const byId = new Map<string, RunListItem>(rows.map((row) => [row.runId, row]));
     const input: RunInput = {
-      task: spec.input.task,
+      ...spec.input,
       history: await Promise.all(item.runIds.slice(-HISTORY_LIMIT).map((rid) => this.excerpt(byId.get(rid)!))),
       historyOmitted: Math.max(0, item.runIds.length - HISTORY_LIMIT),
     };

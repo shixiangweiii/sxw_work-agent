@@ -1,6 +1,6 @@
 /** 唯一装配入口。工具由调用者完成异步预检，这里组装端口并冻结每次 Run 的执行契约。 */
 import { DEFAULT_STATE_DIR, REPO_ROOT, workspaceStorage } from "./paths.js";
-import { DEFAULT_SYSTEM_PROMPT, COMPUTER_USE_PROMPT } from "./system-prompts.js";
+import { DEFAULT_SYSTEM_PROMPT, COMPUTER_USE_PROMPT, SKILL_PROMPT } from "./system-prompts.js";
 import { SimpleRedaction } from "./redaction.js";
 import {
   loadEnv, readEndpointConfig, prepareEndpoint, requireVision,
@@ -31,6 +31,9 @@ import {
   type RunSpec,
   type RunSpecId,
   type RuntimePorts,
+  type SkillSnapshot,
+  type SkillActivation,
+  MAX_ACTIVE_SKILL_CHARS,
   type ToolSnapshot,
   type TraceSinkPort,
 } from "@workagent/harness-runtime";
@@ -48,6 +51,8 @@ import {
   SHELL_RESOLVER_KEY,
   ShellEffectResolver,
   commonTools,
+  discoverSkills,
+  skillTools,
   type HandoffChannel,
   type QuestionChannel,
   type FetchTransport,
@@ -117,6 +122,7 @@ export type RunEntry = "CLI" | "WEB" | "EVAL";
 
 export interface ComposeOptions {
   meeting?: boolean;
+  skillsCatalog?: ReturnType<typeof prepareSkills>;
   /** Web 服务启动时解析的配置，各 workspace 共用同一份。 */
   preparedEndpoint?: PreparedEndpoint;
   /** 借用 workspace 的 SQLite 连接，由创建它的 RunHost 统一关闭。 */
@@ -177,6 +183,7 @@ export interface Composed {
   db: Db;
   profile: EndpointCapabilityProfile;
   tools: ToolSnapshot[];
+  skillSnapshots: SkillSnapshot[];
   endpointBaseUrl: string;
   /** 产品入口传入合并后的预算，独立评测可在自身基线上覆盖个别轴。 */
   makeRunSpec(task: string, options?: RunSpecOptions): RunSpec;
@@ -192,6 +199,38 @@ export interface Composed {
 }
 
 export class ResumeToolsetMismatchError extends Error {}
+export class SkillSelectionError extends Error {}
+
+export function prepareSkills(root: string) {
+  return discoverSkills(root, new SimpleRedaction());
+}
+
+/** 仅解析新任务开头的独立标记，不能从历史消息、插话或正文中提取激活指令。 */
+function taskInput(task: string, catalog?: ReturnType<typeof prepareSkills>): RunSpec["input"] {
+  if (!catalog) return { task };
+  const explicitSkills: SkillActivation[] = [];
+  try {
+    catalog.assertCurrent();
+    let used = 0;
+    for (const word of task.trimStart().split(/\s+/u)) {
+      if (!word.startsWith("$")) break;
+      const name = word.slice(1).normalize("NFKC");
+      if (!/^[\p{L}\p{N}-]+$/u.test(name)) break;
+      if (explicitSkills.some((s) => s.name === name)) continue;
+      if (!catalog.snapshots.some((s) => s.name === name)) {
+        throw new SkillSelectionError("未找到点名的技能，请核对当前工作区的技能列表。");
+      }
+      const skill = catalog.activate(name);
+      used += skill.text.length;
+      if (used > MAX_ACTIVE_SKILL_CHARS) throw new SkillSelectionError("点名技能正文总量超限，请分开使用。");
+      explicitSkills.push(skill);
+    }
+  } catch (error) {
+    if (error instanceof SkillSelectionError) throw error;
+    throw new SkillSelectionError("技能目录已变化或无法读取，请核对内容后重新启动。");
+  }
+  return explicitSkills.length ? { task, explicitSkills } : { task };
+}
 
 /** 对比持久化形态，忽略对象键序和被 JSON 省略的可选字段。请求顺序仍沿用冻结表。 */
 function assertToolContracts(frozen: readonly ToolSnapshot[], installed: readonly ToolSnapshot[]): void {
@@ -256,8 +295,11 @@ export function compose(opts: ComposeOptions): Composed {
     toolNotices.push(...cloudSandbox.notices);
   }
   const agentSpecId = asId<AgentSpecId>(opts.meeting ? MEETING_AGENT : "agent_default");
-  if (opts.meeting && (!opts.dws || opts.cloudSandbox || opts.computer || opts.mcp || opts.tools ||
+  if (opts.meeting && (!opts.dws || opts.skillsCatalog || opts.cloudSandbox || opts.computer || opts.mcp || opts.tools ||
       opts.executionPrivilege === "UNRESTRICTED")) throw new Error("会后跟进只能使用受限装配");
+  const skills = opts.skillsCatalog && skillTools(opts.skillsCatalog);
+  const skillSnapshots = opts.skillsCatalog?.snapshots ?? [];
+  if (opts.skillsCatalog) toolNotices.push(...opts.skillsCatalog.notices);
   const localTools = opts.meeting
     ? DEFAULT_TOOLS.filter((t) => meetingTools.has(t.definition.name)) : opts.tools ?? DEFAULT_TOOLS;
   const selectedMeasurements = new Set(
@@ -265,6 +307,7 @@ export function compose(opts: ComposeOptions): Composed {
   );
   const tools = [
     ...localTools,
+    ...(skills?.snapshots ?? []),
     ...(opts.mcp?.snapshots ?? []),
     ...(opts.dws?.snapshots ?? []),
     ...(computer?.snapshots ?? []),
@@ -279,6 +322,7 @@ export function compose(opts: ComposeOptions): Composed {
     opts.systemPrompt === undefined && checkpoints.length > 0 &&
       `多步长任务可用 ${checkpoints[0]!.definition.name} 保存计划。约束或下一步有变化时再更新。计划不能代替用户批准或结果核验。`,
     computer && COMPUTER_USE_PROMPT,
+    skillSnapshots.length > 0 && SKILL_PROMPT,
     opts.dws?.prompt,
   ].filter(Boolean).join("\n\n");
 
@@ -330,6 +374,7 @@ export function compose(opts: ComposeOptions): Composed {
         }),
         ...(selectedMeasurements.size > 0 ? [new MicroCaseToolHandler()] : []),
         // 外部 MCP 工具带命名空间，由已建立的连接处理。
+        ...(skills ? [skills.handler] : []),
         ...(opts.mcp ? [opts.mcp.handler] : []),
         ...(opts.dws ? [opts.dws.handler] : []),
         // computer use（ADR-0013）。`screenshot` / `computer` 两个名字不与任何包重名。
@@ -390,7 +435,14 @@ export function compose(opts: ComposeOptions): Composed {
     // 「当前端点是谁」是 Composition Root 的知识 —— 从这里往里传，
     // Runtime 自己没有任何途径去查它（那正是边界 2 要守的东西）。
     currentEndpointProfile: profile,
-    assertResumeTools(frozen, originalAgent) {
+    assertResumeTools({ toolSnapshots: frozen, agentSpecId: originalAgent, skillSnapshots: priorSkills }) {
+      // 在恢复事务、审批与幂等重试之前，同时核对持久化目录和常驻进程仍在使用的目录。
+      if (!isDeepStrictEqual(priorSkills ?? [], skillSnapshots)) {
+        throw new ResumeToolsetMismatchError("拒绝 resume：技能集合或包版本与冻结快照不一致，请恢复原目录或新建任务。");
+      }
+      try { opts.skillsCatalog?.assertCurrent(); } catch {
+        throw new ResumeToolsetMismatchError("拒绝 resume：技能目录发生变化或无法读取，请恢复原版本。");
+      }
       if (originalAgent !== agentSpecId)
         throw new ResumeToolsetMismatchError("拒绝 resume：执行入口与冻结的任务类型不一致，请使用原入口。");
       const prior = frozen.filter((t) => isDwsTool(t.definition.name));
@@ -414,7 +466,7 @@ export function compose(opts: ComposeOptions): Composed {
     // 【定】不要写死。见 Composed.makeRunSpec 与 RunOrigin 的说明 ——
     // 写死一个常量的后果不是「值不对」，是**没有任何东西能与它矛盾**。
     origin: { kind: entry, invokedAt: clock.now() },
-    input: { task },
+    input: taskInput(task, opts.skillsCatalog),
     agentSpec: {
       agentSpecId,
       version: "0.1.0",
@@ -432,6 +484,7 @@ export function compose(opts: ComposeOptions): Composed {
       // transcript，事后没有任何东西能说出真相。
       executionPrivilege,
       toolSnapshots: tools,
+      ...(skillSnapshots.length ? { skillSnapshots } : {}),
       contextPolicy,
       // 【定】只放循环自己的重试上限。turns 与连续失败是**预算轴**，
       // 权威副本在 `budgets` 里，执行期读的也是那边 —— 此前这里抄了一份
@@ -456,6 +509,7 @@ export function compose(opts: ComposeOptions): Composed {
     db,
     profile,
     tools,
+    skillSnapshots,
     endpointBaseUrl: cfg.baseUrl,
     makeRunSpec,
     notices: [...endpoint.notices, ...toolNotices],

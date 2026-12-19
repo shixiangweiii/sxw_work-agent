@@ -223,6 +223,11 @@ export interface UiModelCall {
 }
 
 export interface UiModelFrame {
+  /** 已编译进入这一帧的技能。完整目录和版本见该帧的 Trace。 */
+  skills?: {
+    availableCount: number;
+    active: Array<{ name: string; digest: string; source: "user" | "model" }>;
+  };
   items: number;
   totalTokens: number;
   fixedOverheadTokens: number;
@@ -385,6 +390,7 @@ export type UiModelOption = {
 
 export interface UiServiceInfo {
   meetingTask?: string;
+  skills?: Array<{ name: string; description: string; digest: string }>;
   modelOptions: ReadonlyArray<UiModelOption>;
   workspaceRoot: string;
   dbPath: string;

@@ -1,4 +1,6 @@
 /** 首次执行和恢复重放共用工具契约、审批、落盘与事件编号。 */
+import type { ContextMessage } from "../types/transcript.js";
+import { modelSkills } from "../context/skills.js";
 import { executeBatch, type BatchOutcome, type ToolCallRequest } from "../action/settle-batch.js";
 import type { RuntimePorts } from "../ports/index.js";
 import type { ToolRegistry } from "../tool-runtime/index.js";
@@ -21,6 +23,7 @@ export function copyEvidence(facts: ResumableRunFacts): Evidence {
 }
 
 interface RunBatchContext {
+  messages: ContextMessage[];
   runId: RunId;
   spec: RunSpec;
   ports: RuntimePorts;
@@ -44,6 +47,9 @@ export async function* executeRunBatch(
   let sequence = ctx.lastSequence;
   const batch = executeBatch(calls, {
     runId, invocationId, registry, signal, approvalDecider, workspaceRoot, now,
+    skillSnapshots: agentSpec.skillSnapshots,
+    activeSkills: agentSpec.skillSnapshots?.length
+      ? [...(ctx.spec.input.explicitSkills ?? []), ...modelSkills(ctx.messages)] : [],
     tools: ports.tools, effects: ports.effects, redaction: ports.redaction,
     verification: ports.verification, ids: ports.ids,
     approvalPolicy: agentSpec.approvalPolicy, timezone: agentSpec.timezone,

@@ -100,6 +100,7 @@ export interface RunHostOptions {
     | "timezone"
     | "contextPolicy"
     | "mcp"
+    | "skillsCatalog"
     | "budgetOverrides"
     | "computer"
     | "cloudSandbox"
@@ -276,7 +277,9 @@ export class RunHost {
       },
       ...(opts.composeOverrides ?? {}),
       // 只复用已绑定的 DWS。服务本身的 MCP 进程生命周期保持不变。
-      ...(meeting ? { meeting, mcp: undefined, computer: undefined, cloudSandbox: undefined, tools: undefined } : {}),
+      ...(meeting ? {
+        meeting, mcp: undefined, skillsCatalog: undefined, computer: undefined, cloudSandbox: undefined, tools: undefined,
+      } : {}),
     });
     this.environments.set(key, composed);
     return composed;
@@ -350,6 +353,7 @@ export class RunHost {
      * 这种错看起来很正常（数字合理，只是偏小），最难被发现。
      */
     const tools = this.defaultEnvironment.tools;
+    const skills = this.defaultEnvironment.skillSnapshots;
     const privilege = this.executionPrivilege();
     const effective = this.elevatedRunId ? "AUTO" : this.approvalMode;
     const warning = fullAccessWarning(effective, privilege);
@@ -359,6 +363,7 @@ export class RunHost {
       endpoint: this.opts.modelCatalog.defaultEndpoint,
       modelOptions: this.opts.modelCatalog.options,
       ...(this.canRunMeeting() ? { meetingTask } : {}),
+      ...(skills.length ? { skills: skills.map(({ name, description, digest }) => ({ name, description, digest })) } : {}),
       // 【定】只取 host。完整 URL 的路径里有时带部署标识，而这一行会被贴进报告。
       // key 一个字都不出现（§22.3，判据在 verify:ui E 段）。
       endpointHost: hostOf(this.defaultEnvironment.endpointBaseUrl),

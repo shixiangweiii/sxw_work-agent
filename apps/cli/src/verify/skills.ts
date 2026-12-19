@@ -1,0 +1,291 @@
+/** 真磁盘、回环 SDK 和跨进程 SQLite，检查实际请求体而非只检查注册表。 */
+import { spawnSync } from "node:child_process";
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import {
+  asId, CollectingTraceSink, ToolRegistry, findOrphanResults, findUnpairedToolUses, type RunId,
+} from "@workagent/harness-runtime";
+import { isSandboxAvailable, skillTools } from "@workagent/tools-common";
+import type { UiRunDetail, UiWorkspace } from "../../../web-api.js";
+import { startService } from "../../../workagent-service/src/server.js";
+import { compose, prepareSkills, ResumeToolsetMismatchError, SkillSelectionError } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
+import { closeServer, startFakeProvider } from "./fixtures/fake-provider.js";
+import { webCommand } from "./fixtures/web-command.js";
+import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
+import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
+
+const ws = tempWorkspace();
+const dir = join(ws.root, "skills");
+const guide = join(dir, "brief");
+const ref = join(guide, "references/look.md");
+const task = "汇总周报";
+const body = "正文标记-BRIEF";
+const data = "资料标记-LOOK";
+const second = "校订标记-EDIT";
+const secret = "sk-fakeSkillMarker0123456789";
+const read = (path: string) => ({ name: "read_skill_resource", input: { name: "brief", path } });
+const activate = { name: "activate_skill", input: { name: "brief" } };
+const once = (s: string, value: string) => s.split(value).length === 2;
+const reject = async () => ({ approved: false, decidedBy: "HUMAN" as const });
+
+function install(name: string, instructions: string, fields = "") {
+  const root = join(dir, name);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "SKILL.md"), [
+    "---", "name: " + name, "description: >-", "  选择标记", "  " + name, fields, "---", instructions,
+  ].join("\r\n"));
+  return root;
+}
+
+function setup() {
+  install("brief", body + " " + secret, [
+    "license: MIT", "compatibility: Node", "metadata: {version: \"2\"}", "allowed-tools: write_file run_shell",
+  ].join("\n"));
+  install("edit", second);
+  for (const folder of ["scripts", "references", "assets"]) mkdirSync(join(guide, folder));
+  writeFileSync(ref, data + " " + secret);
+  writeFileSync(join(guide, "scripts/report.sh"), "echo script-marker > should-not-run");
+  writeFileSync(join(guide, "assets/logo.bin"), Buffer.from([0, 254, 1]));
+  install("bad--name", "跳过");
+  install("duplicate", "跳过", "name: duplicate");
+  install("empty", "");
+  install("long", "长".repeat(32_001));
+  install("header", "跳过", "compatibility: " + "a".repeat(501));
+  writeFileSync(join(install("hidden", "跳过"), ".ENV.local"), "敏感文件");
+  symlinkSync(ref, join(install("link", "跳过"), "look.md"));
+  const privateFile = join(ws.root, "private-file");
+  writeFileSync(privateFile, "不得读取");
+  linkSync(privateFile, join(install("hardlink", "跳过"), "private-file"));
+}
+
+async function web() {
+  section("B. Web → 回环 Anthropic SDK，逐帧核对渐进披露、显式点名和目录隔离");
+  const provider = await startFakeProvider(activate, read("references/look.md"), activate);
+  const service = await startService({
+    workspaceRoot: join(ws.root, "web"), endpoint: "bailian",
+    modelCatalog: loopbackModelCatalog(ws.root, "bailian", { bailian: provider.baseUrl, deepseek: provider.baseUrl }),
+    composeOverrides: { skillsCatalog: prepareSkills(dir) },
+  });
+  try {
+    async function http<T>(path: string, input?: unknown) {
+      const res = await fetch(new URL(path, service.url), {
+        method: input ? "POST" : "GET",
+        headers: { Authorization: "Bearer " + service.token, "Content-Type": "application/json" },
+        body: input ? JSON.stringify(webCommand(service, path, input)) : undefined,
+      });
+      return { status: res.status, data: await res.json() as T };
+    }
+    async function submit(task: string, conversationId?: string) {
+      const { data } = await http<{ runId: string; conversationId: string }>("/api/runs", { task, conversationId });
+      if (!data.runId) throw new Error("Web 启动失败 " + JSON.stringify(data));
+      for (let i = 0; i < 500; i++) {
+        const result = (await http<UiRunDetail>("/api/runs/" + data.runId)).data;
+        if (!result.liveInThisProcess) return { ...result, conversationId: data.conversationId };
+        await delay(10);
+      }
+      throw new Error("Web 未结算");
+    }
+    const bad = await http("/api/runs", { task: "$missing 任务" });
+    const first = await submit(task);
+    const bodies = provider.messageBodies.map((b) => JSON.stringify(b));
+    const states = bodies.map((b) => [b.includes("选择标记 brief"), once(b, body), once(b, data)]);
+    fact("目录 / 正文 / 参考资料", JSON.stringify(states));
+    const wire = provider.messageBodies[0] as { system: unknown; tools: { name: string; input_schema: {
+      properties: { name?: { enum?: string[] } };
+    } }[] };
+    const names = wire.tools.filter((t) => ["activate_skill", "read_skill_resource"].includes(t.name))
+      .map((t) => t.input_schema.properties.name?.enum);
+    // B1 删除 compile.ts 里把完整正文拼到激活回执的分支。
+    verdict(first.status === "COMPLETED" && isDeepStrictEqual(states, [
+      [true, false, false], [true, true, false], [true, true, true], [true, true, true],
+    ]) && isDeepStrictEqual(names, [["brief", "edit"], ["brief", "edit"]]) &&
+      !JSON.stringify(wire.system).includes("选择标记") && !bodies[0]!.includes("look.md") &&
+      bodies[1]!.includes("references/look.md") && !bodies[0]!.includes(body) && !bodies[1]!.includes(data) &&
+      bodies.every((b) => ![secret, second, "script-marker", dir].some((s) => b.includes(s))) &&
+      bodies[2]!.includes("[REDACTED:api_key]"),
+    "B1 实际请求按需加载目录、脱敏指导、单个参考文件，重复激活不复制正文");
+    const active = first.turns.map((t) => t.frame?.skills?.active ?? []);
+    fact("每轮已激活数量", active.map((a) => a.length));
+    // B2 去掉 run-loop.ts 中 frame.skills 到事件的投影。
+    verdict(active.length === 4 && !active[0]!.length && active.slice(1).every((a) =>
+      a.length === 1 && a[0]?.name === "brief" && a[0].source === "model" &&
+      a[0].digest === service.host.info().skills?.[0]?.digest) && !JSON.stringify(active).includes(body),
+    "B2 从 Web 历史能定位模型激活轮次、来源与冻结版本，元数据不含正文");
+    const next = await submit("$edit $edit 复核", first.conversationId);
+    const follow = JSON.stringify(provider.messageBodies.at(-1));
+    fact("未知技能 / 显式追问", [bad.status, next.status]);
+    // B3 将 Conversations.followUp 的输入复制退回只复制 task。
+    verdict(bad.status === 400 && next.status === "COMPLETED" && once(follow, second) && !follow.includes(body) &&
+      next.turns[0]?.frame?.skills?.active[0]?.source === "user",
+    "B3 未知点名拒绝，追问首帧只加载新点名的技能，旧 Run 的激活不跨任务继承");
+    const other = await http<{ workspace: UiWorkspace }>("/api/workspaces", { path: join(ws.root, "other") });
+    const moved = await http("/api/workspaces/" + other.data.workspace.id + "/activate", {});
+    await submit(task);
+    // B4 去掉 workspace-hosts.ts 对启动目录的 realPath 校验。
+    verdict(moved.status === 200 && !service.host.info().skills &&
+      !/activate_skill|read_skill_resource|选择标记/.test(JSON.stringify(provider.messageBodies.at(-1))),
+    "B4 其他工作区没有继承目录、技能工具或模型提示");
+  } finally {
+    await service.close();
+    await closeServer(provider.server);
+  }
+}
+
+async function permissions() {
+  section("C. 资源边界、同批激活、拒绝写入、上下文总量");
+  const trace = new CollectingTraceSink();
+  const big = install("large", "甲".repeat(25_000));
+  const other = install("another", "乙".repeat(25_000));
+  const model = new ScriptedModelPort([
+    { toolCalls: [
+      read("references/look.md"), { ...activate, input: { name: "missing" } }, activate,
+      read("../private-file"), read(ref), read("references/../SKILL.md"),
+      read("scripts/report.sh"), read("assets/logo.bin"),
+    ].map((call, i) => ({ ...call, toolCallId: "case-" + i })) },
+    { toolCalls: [
+      { toolCallId: "write", name: "write_file", input: { path: "forbidden.md", content: "test" } },
+      { toolCallId: "shell", name: "run_shell", input: { command: "echo denied > should-not-run" } },
+    ] },
+    { toolCalls: [], text: "完成" },
+  ]);
+  const c = compose({
+    workspaceRoot: ws.root, skillsCatalog: prepareSkills(dir), trace,
+    approvalDecider: reject, modelPortOverride: model,
+  });
+  try {
+    let limit = false;
+    try { c.makeRunSpec("$large $another 超限"); } catch (error) { limit = error instanceof SkillSelectionError; }
+    // C1 删除 taskInput 的累计量检查。
+    verdict(limit, "C1 显式点名按合计大小拒绝超限正文，不截断指导");
+    for await (const _ of c.runtime.start(c.makeRunSpec("检查技能包"))) { /* 使用真实的批执行器 */ }
+    const id = trace.events[0]!.runId;
+    const results = (await c.ports.transcript.rebuildMessages(id)).flatMap((m) => m.content)
+      .filter((b) => b.type === "tool_result");
+    fact("各调用是否出错", results.map((r) => r.isError));
+    const traceText = JSON.stringify(trace.events);
+    // C2 把目录查找中的 path === wanted 改成只判 wanted 非空。
+    verdict(isDeepStrictEqual(results.slice(0, 8).map((r) => r.isError), [true, true, false, true, true, true, false, false]) &&
+      results[0]!.content.includes("TOOL_SKILL_INACTIVE") && results[1]!.content.includes("TOOL_SKILL_UNKNOWN") &&
+      results[6]!.resourceRefs?.[0]?.kind === "text" && results[7]!.resourceRefs?.[0]?.kind === "binary" &&
+      traceText.includes("scripts/report.sh") && ![body, data, secret, "script-marker"].some((s) => traceText.includes(s)),
+    "C2 未激活、未知名称、绝对路径与穿越均拒绝，同批合法脚本与二进制仅以对应资源类型提供，事件不复制内容");
+    const approvals = trace.byType("ApprovalDecided").map((e) => e.payload.approved);
+    fact("技能声明预授权后实际决定", approvals);
+    // C3 将 evaluatePolicy 的 requiresApprovalFor 分支短路为 ALLOW。
+    // 未装配本机沙箱的环境不应注册 Shell，必须直接报未知工具。
+    const shell = isSandboxAvailable();
+    verdict(isDeepStrictEqual(approvals, shell ? [false, false] : [false]) &&
+      (shell || !!results.at(-1)?.content.includes("TOOL_NOT_FOUND")) &&
+      !existsSync(join(ws.root, "forbidden.md")) && !existsSync(join(ws.root, "should-not-run")),
+    "C3 allowed-tools 不能覆盖审批，加载脚本不会执行，拒批后没有文件副作用");
+
+    // 已创建 Run 的资源读取仍须核对版本。专门在执行第一轮之后替换内容。
+    const modified = new ScriptedModelPort([
+      { toolCalls: [{ ...read("references/look.md"), toolCallId: "changed" }] },
+      { toolCalls: [], text: "停止" },
+    ]);
+    c.ports.model = modified;
+    const original = readFileSync(ref);
+    try {
+      for await (const event of c.runtime.start(c.makeRunSpec("$brief 请读参考资料"))) {
+        if (event.type === "AttemptStarted") writeFileSync(ref, "替换内容");
+      }
+      const request = JSON.stringify(modified.requestBodies.at(-1) ?? {});
+      // C4 去掉 catalog.current 对包摘要的一致性检查。
+      verdict(request.includes("TOOL_SKILL_UNAVAILABLE") && !request.includes("替换内容"),
+        "C4 运行中替换资源会使读取失败，替换内容不进入模型上下文");
+    } finally {
+      writeFileSync(ref, original);
+    }
+  } finally {
+    c.db.close();
+    for (const folder of [big, other]) rmSync(folder, { recursive: true });
+  }
+}
+
+async function recovery() {
+  section("D. 多次压缩、进程强杀、版本漂移和同版续跑");
+  const child = spawnSync(process.execPath, [
+    "--import", "tsx", join(REPO_ROOT, "apps/cli/src/verify/workers/skills-crash.ts"), ws.root,
+  ], { encoding: "utf8", timeout: 60_000 });
+  if (child.signal !== "SIGKILL") throw new Error("未到达预期退出窗口 " + child.stderr.slice(-400));
+  const id = asId<RunId>(readFileSync(join(ws.root, "crash-run"), "utf8"));
+  const trace = new CollectingTraceSink();
+  const model = new ScriptedModelPort([
+    { toolCalls: [activate, read("references/look.md")].map((call, i) => ({ ...call, toolCallId: "resume-" + i })) },
+    { toolCalls: [], text: "完成" },
+  ]);
+  const open = () => compose({
+    workspaceRoot: ws.root, skillsCatalog: prepareSkills(dir), trace, approvalDecider: reject, modelPortOverride: model,
+  });
+  const c = open();
+  try {
+    const entries = await c.ports.transcript.readAll(id);
+    const boundaries = entries.filter((e) => e.kind === "COMPACT_BOUNDARY");
+    const history = await c.ports.transcript.rebuildMessages(id);
+    fact("已提交压缩边界", boundaries.length);
+    // D1 去掉 compile.ts 在压缩摘要上保存的 retainedSkills。
+    verdict(boundaries.length >= 3 && history.some((m) => m.retainedSkills?.[0]?.name === "brief") &&
+      entries.some((e) => e.message?.content.some((b) => b.type === "tool_result" && b.content.includes(data))) &&
+      !JSON.stringify(history).includes(data) && !findOrphanResults(history).length && !findUnpairedToolUses(history).length,
+    "D1 激活所在协议组与同批资料已移出，压缩边界仍保留正文，工具配对完整");
+    const original = readFileSync(ref);
+    writeFileSync(ref, "漂移标记");
+    const drift = open();
+    const rejected: boolean[] = [];
+    try {
+      for (const host of [c, drift]) {
+        try {
+          for await (const _ of host.runtime.resume(id)) { /* 必须在首个事件前拒绝 */ }
+          rejected.push(false);
+        } catch (error) { rejected.push(error instanceof ResumeToolsetMismatchError); }
+      }
+    } finally {
+      drift.db.close();
+      writeFileSync(ref, original);
+    }
+    fact("常驻 / 重启的恢复拒绝", rejected);
+    // D2 删除 compose.ts 中 assertResumeTools 的 assertCurrent 调用。
+    verdict(rejected.every(Boolean) && !model.turnsConsumed && !trace.events.length &&
+      isDeepStrictEqual(entries, await c.ports.transcript.readAll(id)) && await c.ports.runs.getStatus(id) === "RUNNING",
+    "D2 只改参考文件也会在任何恢复事件、模型调用和数据库写入前拒绝");
+    for await (const _ of c.runtime.resume(id)) { /* 新进程使用冻结事实 */ }
+    const [first = "", last = ""] = model.requestBodies.map((b) => JSON.stringify(b));
+    fact("恢复后模型请求数", model.turnsConsumed);
+    // D3 去掉 run-batch.ts 的 modelSkills(ctx.messages)，重复激活会重发正文。
+    verdict(once(first, body) && once(first, second) && !first.includes(data) && once(last, body) && once(last, data) &&
+      !last.includes(secret) && trace.byType("ToolProgress").some((e) => e.payload.note.includes("复用技能")) &&
+      await c.ports.runs.getStatus(id) === "COMPLETED", "D3 同版恢复首帧完整，重复激活复用正文，资源可以重新读取");
+  } finally {
+    c.db.close();
+  }
+}
+
+await runVerify(async () => {
+  banner("原生 Agent Skills", "模型看到了什么，读了哪些文件，恢复后依据哪个版本？");
+  section("A. 标准字段与不安全包隔离");
+  setup();
+  const catalog = prepareSkills(dir);
+  const [brief] = catalog.snapshots;
+  fact("可用技能", catalog.snapshots.map((s) => s.name));
+  fact("隔离说明", catalog.notices.map((n) => n.text));
+  // A1 将 catalog.ts 的名称联合约束改为目录同名即可，bad--name 会进入目录。
+  verdict(catalog.snapshots.map((s) => s.name).join() === "brief,edit" && catalog.notices.length === 8 &&
+    brief?.description === "选择标记 brief" && brief.license === "MIT" && brief.compatibility === "Node" &&
+    brief.metadata?.version === "2" && brief.allowedTools === "write_file run_shell" &&
+    !JSON.stringify(catalog.snapshots).includes(body),
+  "A1 解析折叠 YAML 与可选字段，隔离非法名称、重复键、空正文、超限、凭证路径、软硬链接");
+  const small = new ToolRegistry(skillTools(catalog).snapshots).fixedOverheadTokens();
+  const extra = install("test-" + "a".repeat(59), "补充");
+  const large = new ToolRegistry(skillTools(prepareSkills(dir)).snapshots).fixedOverheadTokens();
+  rmSync(extra, { recursive: true });
+  fact("加入 64 字符名称前后估算的工具开销", [small, large]);
+  // A2 去掉 ToolRegistry 对枚举长度的补偿，两次都只计算工具数量。
+  verdict(large - small >= 53, "A2 两份工具声明里的长名称枚举都计入本地估算");
+  await web();
+  await permissions();
+  await recovery();
+}, ws.cleanup);

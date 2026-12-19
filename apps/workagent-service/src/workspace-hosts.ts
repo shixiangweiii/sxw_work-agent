@@ -44,7 +44,7 @@ export interface WorkspaceHostsOptions {
 export class WorkspaceHosts {
   private readonly registry: WorkspaceRegistry;
   private current: { id: string; host: RunHost } | undefined;
-  /** bootstrap 那个 workspace 的真实路径，`storageOverride` 只认它。 */
+  /** 启动工作区的真实路径，技能目录授权与 `storageOverride` 只认它。 */
   private bootstrapRealPath = "";
 
   constructor(private readonly opts: WorkspaceHostsOptions) {
@@ -175,7 +175,10 @@ export class WorkspaceHosts {
       budgetOptions: this.opts.budgetOptions,
       ...(this.opts.approvalMode ? { approvalMode: this.opts.approvalMode } : {}),
       ...(this.opts.executionPrivilege ? { executionPrivilege: this.opts.executionPrivilege } : {}),
-      ...(this.opts.composeOverrides ? { composeOverrides: this.opts.composeOverrides } : {}),
+      composeOverrides: {
+        ...this.opts.composeOverrides,
+        skillsCatalog: entry.realPath === this.bootstrapRealPath ? this.opts.composeOverrides?.skillsCatalog : undefined,
+      },
     });
   }
 }

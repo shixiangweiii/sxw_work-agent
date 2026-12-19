@@ -556,7 +556,9 @@ export function projectTurns(input: ProjectionInput): UiTurn[] {
         break;
       case "ContextFrameCompiled": {
         const t = ensure(current?.turn ?? 0, ev.sequence);
+        const skills = ev.payload.skills;
         const frame: UiModelFrame = {
+          ...(skills ? { skills: { availableCount: skills.available.length, active: skills.active } } : {}),
           items: ev.payload.items,
           totalTokens: ev.payload.totalTokens,
           fixedOverheadTokens: ev.payload.fixedOverheadTokens,

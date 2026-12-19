@@ -14,6 +14,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import type { SkillActivation } from "../types/skill.js";
 import type {
   ContextFrame,
   ContextItem,
@@ -262,6 +263,7 @@ export interface ToolHandlerPort {
 }
 
 export interface ToolExecutionContext {
+  activeSkills?: readonly SkillActivation[];
   /** 已取得外部回执时先落盘，再进行后续回读。调用方复用冻结身份核验。 */
   /** 仅在这次动作的参数已获真人确认后签发，不从模型入参反序列化。 */
   humanApproval?: { actionId: string; inputDigest: string };
@@ -292,6 +294,7 @@ export interface ToolExecutionContext {
 }
 
 export interface ToolExecutionOutcome {
+  skillActivation?: SkillActivation;
   ok: boolean;
   output: string;
   error?: RuntimeErrorRecord;

@@ -10,6 +10,7 @@ const toolNames = new Map([
   ["list_dir", "查看目录"], ["stat", "查看文件信息"], ["search", "搜索文件"],
   ["fetch_url", "获取网页"], ["run_shell", "执行命令"], ["now", "获取当前时间"],
   ["update_plan", "更新计划"], ["ask_user", "向你提问"], ["request_handoff", "请求接手"],
+  ["activate_skill", "激活技能"], ["read_skill_resource", "读取技能资源"],
   ["declare_unmet", "记录未完成事项"], ["read_resource", "读取资源"], ["materialize_resource", "保存资源"],
   ["screenshot", "截取屏幕"], ["computer", "操作本机屏幕"], ["cloud_shell", "在云沙箱中运行命令"],
   ["dws_todo_open", "查询待办"], ["dws_todo_due_today", "查询今日待办"], ["dws_todo_create_self", "创建个人待办"],

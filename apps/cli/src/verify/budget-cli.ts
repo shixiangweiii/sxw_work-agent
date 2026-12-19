@@ -181,4 +181,25 @@ await runVerify(async () => {
       done.usage?.modelCalls === 2 && done.usage.toolCalls === 1 && !done.budget.checkpoint,
       "只允许总结时，第二次请求不再暴露工具，原工具未再次执行");
   });
+
+  section("D. 点名技能的预算恢复");
+  await trial("技能恢复", async (workspace, provider) => {
+    const skills = join(root, "skills dir");
+    const pkg = join(skills, "café");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "SKILL.md"), "---\nname: café\ndescription: 生成摘要\n---\n核对标记-SKILL");
+    const output = await cli(workspace, "--skills-dir", skills, "--task", "$cafe\u0301 生成摘要");
+    const first = await inspect(workspace);
+    const checkpoint = first.budget.checkpoint!;
+    const command = output.split("\n").find((line) => line.includes("--budget-checkpoint"));
+    await cli(workspace, "--resume", first.id, "--skills-dir", skills,
+      "--budget-checkpoint", checkpoint.checkpointId, "--budget-decision", "extend", "--add-budget", "turns=3");
+    const done = await inspect(workspace);
+    fact("同一 Run 跨进程停顿与恢复", [first.status, done.status]);
+    // D1 去掉 taskInput 在点名前做的 Unicode 规范化，分解形式的名称将无法激活。
+    verdict(first.status === "BUDGET_REQUIRED" && done.status === "COMPLETED" && first.id === done.id &&
+      !!command?.includes("--skills-dir '" + skills + "'") && provider.messageBodies.length === 2 &&
+      provider.messageBodies.every((body) => JSON.stringify(body).split("核对标记-SKILL").length === 2),
+      "D1 CLI 支持分解字符名称，提示保留带空格的目录，恢复沿用点名正文且未重复注入");
+  });
 }, cleanup);

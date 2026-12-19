@@ -4,6 +4,7 @@ export * from "./context.js";
 export * from "./error.js";
 export * from "./tool.js";
 export * from "./run.js";
+export * from "./skill.js";
 export * from "./transcript.js";
 export * from "./loop.js";
 export * from "./event.js";

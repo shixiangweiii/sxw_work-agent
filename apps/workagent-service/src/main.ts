@@ -19,7 +19,7 @@ import {
   defaultCloudSandboxConfigPath,
   defaultMcpConfigPath,
 } from "../../cli/src/paths.js";
-import { prepareDwsTools } from "../../cli/src/compose.js";
+import { prepareDwsTools, prepareSkills } from "../../cli/src/compose.js";
 import { connectMcpServers } from "@workagent/tools-mcp";
 import { loadCloudSandboxConfig } from "@workagent/tools-cloud-sandbox";
 import {
@@ -28,7 +28,7 @@ import {
   ensureHelperBuilt,
   parseComputerFlags,
 } from "@workagent/tools-computer";
-import { assertKnownArgs, argValue } from "../../cli/src/entry-args.js";
+import { assertKnownArgs, argValue, parseSkillsDir } from "../../cli/src/entry-args.js";
 import { executionPlan, parseBudgetOptions } from "../../cli/src/execution-budgets.js";
 import { startService } from "./server.js";
 import { selectStartupWorkspace, WorkspaceRegistry } from "./workspace-registry.js";
@@ -40,6 +40,7 @@ const serviceFlags = {
     "Web 入口不接受 --computer-allow-browsers：审批卡显示在浏览器里。需要 GUI 操作浏览器请用 CLI 入口（npm run dev），见 ADR-0015。",
   ]]),
   help: "  --approval confirm|default|auto   审批档位（默认 default，界面上可随时改）\n" +
+    "  --skills-dir <目录>               仅在启动工作区使用已审阅的技能\n" +
     "  --sandbox  on|off                 执行特权（默认 on，运行中不可改）\n" +
     "  --computer off|view|control       本机屏幕（默认 off；ADR-0013）\n" +
     "  --computer-apps A,B               允许截图 / 操作的应用（名字或 bundle id）\n" +
@@ -49,6 +50,9 @@ const serviceFlags = {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   assertKnownArgs(argv, serviceFlags);
+  // 每个端点及切换回启动工作区时复用同一组摘要，不在懒装配时自动信任新包。
+  const skillsDir = parseSkillsDir(argv);
+  const skillsCatalog = skillsDir ? prepareSkills(skillsDir) : undefined;
   const registryFile = process.env.WORKAGENT_PREFERENCES_FILE ?? resolve(REPO_ROOT, DEFAULT_STATE_DIR, "workspaces.json");
   const budgetOptions = parseBudgetOptions((key) => argValue(argv, key));
   const budgetOverrides = parseBudgetFlags(argv);
@@ -146,7 +150,7 @@ async function main(): Promise<void> {
       // `--max-turns` 等八条轴：这是**启动档**（每个新 Run 的默认预算）。
       // 界面「新任务」栏里的输入框压在它之上，逐 Run 生效。
       composeOverrides: {
-        mcp, dws,
+        mcp, dws, skillsCatalog,
         budgetOverrides,
         ...(computerDriver ? { computer: { config: computerConfig, driver: computerDriver } } : {}),
         ...(cloudSandboxConfig ? { cloudSandbox: { config: cloudSandboxConfig } } : {}),
@@ -175,6 +179,7 @@ async function main(): Promise<void> {
       console.log(`profile   : ${info.profileId}`);
       console.log(`model     : ${info.modelId}`);
       console.log(`工具      : ${info.toolNames.length} 个，固定开销起步价 ≈ ${info.fixedOverheadTokens} token`);
+      if (info.skills) console.log("技能      : " + info.skills.map((s) => "$" + s.name).join(" "));
       // 【定】档位与 CLI 一样要打出来，且用同一个 `describeModes()`。
       // 一次对用户可见的边界让渡而不打印，等于没通知。
       console.log(`modes     : ${info.approvalMode}`);

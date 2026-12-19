@@ -141,12 +141,18 @@ function Steps({ entries }: { entries: UiTranscriptEntry[] }) {
 }
 
 function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expand" | "expanding">) {
+  // 显示最近一帧实际包含的技能，不能从当前安装目录或历史工具调用推测。
+  const active = detail.turns.findLast((turn) => turn.frame)?.frame?.skills?.active;
   // 服务提供的任务正文独立于模型继承的历史。系统提示与工具结果不能画成用户消息。
   const messages: ReactNode[] = [
     <div key="task" className="rv-user">{detail.task}</div>,
     !!detail.earlierTurns && <button key="earlier" data-testid="run-more-steps" className="secondary rv-expand"
       disabled={expanding} onClick={expand}>{expanding ? "正在读取…" : "加载更早步骤 · 还有 " + detail.earlierTurns + " 轮"}</button>,
     <div key="atlas" className="rv-brand"><img src="/atlas.svg" alt="" width="18" height="18" />Atlas</div>,
+    !!active?.length && <div key="skills" className="rv-muted">
+      已激活技能 · {active.map(({ name, digest, source }) =>
+        <span key={name} title={digest}>${name}（{source === "user" ? "你指定" : "模型选择"}）</span>)}
+    </div>,
   ];
   let steps: UiTranscriptEntry[] = [];
   let hasReply = false;

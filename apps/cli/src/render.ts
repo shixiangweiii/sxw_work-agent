@@ -56,6 +56,10 @@ export function renderEvent(e: RunEvent): void {
       break;
 
     case "ContextFrameCompiled":
+      if (e.payload.skills?.active.length) {
+        console.log("  已激活技能 " + e.payload.skills.active.map((s) =>
+          `$${s.name}@${s.digest.slice(0, 8)}（${s.source === "user" ? "用户点名" : "模型选择"}）`).join("、"));
+      }
       console.log(
         `${DIM}  ContextFrame: ${e.payload.items} 项 / ${e.payload.totalTokens} tokens ` +
           `（固定开销 ${e.payload.fixedOverheadTokens}）${e.payload.compacted ? " [已压缩]" : ""}${RESET}`,

@@ -34,7 +34,14 @@ export class ToolRegistry {
    * 这里用实测系数而不是重新计算 —— 它是端点无关的模型共性。
    */
   fixedOverheadTokens(): number {
-    return this.byName.size * 180;
+    // 动态目录枚举可能长达数千字符，按每个属性实际发送的枚举计入本地估算。
+    let enumChars = 0;
+    for (const { definition } of this.byName.values()) {
+      for (const property of Object.values(definition.inputSchema.properties ?? {})) {
+        if (Array.isArray(property?.enum)) enumChars += JSON.stringify(property.enum).length;
+      }
+    }
+    return this.byName.size * 180 + Math.ceil(enumChars / 2.5);
   }
 }
 

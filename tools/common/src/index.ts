@@ -664,3 +664,6 @@ async function verifyMaterialized(
     return { ok: false, detail: `物化目标不可读：${String((err as Error).message).slice(0, 160)}` };
   }
 }
+
+export { discoverSkills } from "./skills/catalog.js";
+export { skillTools } from "./skills/tools.js";

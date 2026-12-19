@@ -163,7 +163,8 @@ export interface VerificationDescriptor {
  * 【定】它有**两个使用者，纪律相反**，这一点不能混：
  *
  *   Atlas 自家工具 —— 只用扁平标量子集（string / number / boolean）。
- *                     由 `verify:tools` B4 段的机械判据钉住，写宽了就翻红。
+ *                     静态声明由 verify:tools B4 守住。动态技能名额外携带字符串 enum，
+ *                     由技能处理器核对成员资格，verify:skills 核对协议请求和非法名称。
  *   外部工具（MCP）—— 原样携带服务器给的**完整** JSON Schema，
  *                     Atlas 只做能确定的浅层检查，动态键交给声明端校验。
  *
@@ -248,7 +249,7 @@ export interface ToolDefinition {
   progressReporting: ProgressReportingDescriptor;
   verification: VerificationDescriptor;
   /** 成功且脱敏后的结果可在 Compact 时保留。只影响模型上下文，不参与任务结算。 */
-  contextCheckpoint?: "PLAN";
+  contextCheckpoint?: "PLAN" | "SKILL";
   /**
    * 崩溃后能不能观察（决 6，阶段 2 新增）。
    *

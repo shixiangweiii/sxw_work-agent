@@ -412,6 +412,8 @@ export async function* runLoop(
       policy: spec.agentSpec.contextPolicy,
       systemPrompt: spec.agentSpec.systemPrompt,
       toolSnapshots: spec.agentSpec.toolSnapshots,
+      skillSnapshots: spec.agentSpec.skillSnapshots,
+      explicitSkills: spec.input.explicitSkills,
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
       timezone: spec.agentSpec.timezone,
@@ -536,6 +538,7 @@ export async function* runLoop(
       fixedOverheadTokens: frame.fixedOverheadTokens,
       compacted: compiled.compactionApplied.length > 0,
       ...(frame.history ? { history: frame.history } : {}),
+      ...(frame.skills ? { skills: frame.skills } : {}),
       // 【定】不可信内容流入是**审计事实**，必须落在 Trace 上（见事件类型的注释）。
       // 这里只是把 compile 已经算好的摘要转述出去 —— 循环不做任何 trust 判定。
       trust: {
@@ -950,7 +953,7 @@ export async function* runLoop(
 
     // ── ④ 执行 ActionBatch。等人不计入 active，进度事件仅供展示。
     const batchOutcome = yield* executeRunBatch(invocation.toolCalls, frame.invocationId, {
-      runId, spec, ports, registry, evidence, lastSequence,
+      runId, spec, ports, registry, evidence, lastSequence, messages: state.messages,
       signal: interrupts.signal, approvalDecider: deps.approvalDecider, workspaceRoot: deps.workspaceRoot,
       onEvent(event) {
         lastSequence = event.sequence;
