@@ -174,6 +174,8 @@ export interface BudgetUsage {
  * 否则「反复 crash + resume」就能把预算清零，硬墙形同虚设。
  */
 export interface ResumableRunFacts {
+  /** 与工具配对一起提交。budgetUsage 已包含这里的子用量。 */
+  delegation?: import("../budget/delegation.js").DelegationFacts;
   /** 活句柄仅在原执行段有效。中断后不得据此重启外部操作。 */
   pendingJobs?: RecoveryItem[];
   /** 末条回复或上下文停止交接与对应终态同事务提交，进程中断不依赖 Trace 尾行。 */
@@ -285,6 +287,7 @@ export interface ArtifactCheckFact {
  */
 export type RunOrigin =
   | { kind: "CLI"; invokedAt: Timestamp }
+  | { kind: "SUBAGENT"; parentRunId: RunId; toolCallId: string; invokedAt: Timestamp }
   // Web 续聊的来源随 Run 原子落库。Runtime 不查会话，也不从旧 Run 加载权限。
   | { kind: "WEB"; invokedAt: Timestamp; conversationId?: string }
   | { kind: "EVAL"; invokedAt: Timestamp };
@@ -302,6 +305,8 @@ export interface RunHistoryEntry {
 }
 
 export interface RunInput {
+  /** 只由子任务专属分页工具读取。编译模型请求时不得把附件全文拼入任务。 */
+  attachment?: { name: string; text: string };
   explicitSkills?: SkillActivation[];
   task: string;
   history?: RunHistoryEntry[];

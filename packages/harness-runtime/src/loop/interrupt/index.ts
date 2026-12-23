@@ -54,6 +54,7 @@ export class InterjectQueue {
  * 一个 Run 一个 controller —— 不要为每一步新建，否则取消传不下去。
  */
 export class RunInterrupts {
+  delegation?: import("../../budget/delegation.js").DelegationSession;
   private readonly controller = new AbortController();
   readonly interjections = new InterjectQueue();
   readonly jobs = new SegmentJobs(this.controller.signal, () => this.interjections.signal);

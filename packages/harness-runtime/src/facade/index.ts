@@ -38,6 +38,7 @@ import { lastVisibleNote } from "../context/checkpoint.js";
 import { readProgressCheckpoint } from "../loop/progress-guard.js";
 import { runLoop } from "../loop/run-loop.js";
 import { settleWallOutcome } from "../verification/settle-outcome.js";
+import { delegationFacts } from "../budget/delegation.js";
 import { RunInterrupts } from "../loop/interrupt/index.js";
 import {
   findUnpairedToolUses,
@@ -50,7 +51,7 @@ import {
   rebuildFromEntries,
   type UnpairedToolUse,
 } from "../transcript/index.js";
-import { copyEvidence, executeRunBatch } from "../loop/run-batch.js";
+import { activeClock, copyEvidence, executeRunBatch } from "../loop/run-batch.js";
 import { ToolRegistry, validateAndNormalize } from "../tool-runtime/index.js";
 
 export interface HarnessRuntimeDeps {
@@ -163,6 +164,10 @@ export class HarnessRuntime {
     this.interruptsByRun.set(String(runId), interrupts);
     this.running.add(String(runId));
     try {
+      interrupts.delegation = await this.deps.ports.delegation?.open({
+        runId, spec: frozen, budget, initial: initialRunFacts(frozen.createdAt), resume: false,
+        signal: interrupts.signal, steering: () => interrupts.interjections.signal,
+      });
       const gen = runLoop({
         runId,
         spec: frozen,
@@ -176,10 +181,7 @@ export class HarnessRuntime {
       return yield* this.driveLoop(runId, gen);
     } finally {
       interrupts.cancel("执行段结束");
-      await interrupts.jobs.close();
-      this.running.delete(String(runId));
-      this.interruptsByRun.delete(String(runId));
-      await segment.release(this.deps.ports.clock.now());
+      await this.release(runId, interrupts, segment);
     }
   }
 
@@ -318,6 +320,7 @@ export class HarnessRuntime {
       let lastSequence = Math.max(lastSeq, priorFacts.lastSequence);
       const snapshotFacts = (): ResumableRunFacts => ({
         ...priorFacts, ...evidence, pendingJobs: [], resumeBranchCounts: branchCounts, lastSequence,
+        ...delegationFacts(interrupts.delegation, interrupts.delegation?.pool.ownUsage() ?? priorFacts.budgetUsage),
       });
       const emit = async <T extends RunEvent["type"]>(
         type: T,
@@ -400,6 +403,10 @@ export class HarnessRuntime {
         return { terminal, outcome };
       }
 
+      interrupts.delegation = await ports.delegation?.open({
+        runId, spec, budget, initial: priorFacts, resume: true,
+        signal: interrupts.signal, steering: () => interrupts.interjections.signal,
+      });
       yield await emit("ResumeStarted", {
         fromSequence: lastSeq,
         rebuiltMessages: messages.length,
@@ -453,6 +460,9 @@ export class HarnessRuntime {
 
       // ── §18.2 的三条分支
       const unpaired = findUnpairedToolUses(messages);
+      // 未配对的委派可能先于主循环恢复并等待子任务。把耗时随配对写回，下一段接着计时。
+      const replayClock = activeClock(() => ports.clock.now(), priorFacts.budgetUsage.activeWallClockMs);
+      if (unpaired.length) interrupts.delegation?.pool.setActiveClock(replayClock.read);
       const registry = new ToolRegistry(spec.agentSpec.toolSnapshots);
       const turn = messages[messages.length - 1]?.turn ?? 0;
 
@@ -526,6 +536,7 @@ export class HarnessRuntime {
               signal: interrupts.signal, approvalDecider: this.deps.approvalDecider, workspaceRoot: this.deps.workspaceRoot,
               onEvent: async (event) => {
                 lastSequence = event.sequence;
+                replayClock.observe(event);
                 await this.trackWaitStatus(runId, event);
               },
             },
@@ -648,10 +659,18 @@ export class HarnessRuntime {
       return yield* this.driveLoop(runId, gen);
     } finally {
       interrupts.cancel("执行段结束");
+      await this.release(runId, interrupts, segment);
+    }
+  }
+
+  private async release(runId: RunId, interrupts: RunInterrupts, segment?: RunSegment) {
+    try {
       await interrupts.jobs.close();
-      this.running.delete(key);
-      this.interruptsByRun.delete(key);
-      await segment?.release(ports.clock.now());
+      await interrupts.delegation?.close();
+    } finally {
+      this.running.delete(String(runId));
+      this.interruptsByRun.delete(String(runId));
+      await segment?.release(this.deps.ports.clock.now());
     }
   }
 
@@ -771,6 +790,10 @@ export class HarnessRuntime {
       resumeBranchCounts: { ...(facts?.resumeBranchCounts ?? {}) },
       unmetCauseCounts: tallyUnmetCauses(facts?.verifications ?? []),
     };
+  }
+
+  children(parentRunId: RunId): Promise<RunListItem[]> {
+    return this.deps.ports.runs.children(parentRunId);
   }
 
   /** 供 CLI 的 `--list-runs`。 */

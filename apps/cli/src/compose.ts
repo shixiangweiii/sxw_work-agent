@@ -1,6 +1,7 @@
 /** 唯一装配入口。工具由调用者完成异步预检，这里组装端口并冻结每次 Run 的执行契约。 */
 import { DEFAULT_STATE_DIR, REPO_ROOT, workspaceStorage } from "./paths.js";
-import { DEFAULT_SYSTEM_PROMPT, COMPUTER_USE_PROMPT, SKILL_PROMPT, PROCESS_PROMPT } from "./system-prompts.js";
+import { DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, SKILL_PROMPT, PROCESS_PROMPT } from "./system-prompts.js";
+import { SubagentCoordinator, type ChildTrace } from "./subagents.js";
 import { SimpleRedaction } from "./redaction.js";
 import {
   loadEnv, readEndpointConfig, prepareEndpoint, requireVision, selectEffort,
@@ -45,6 +46,7 @@ import {
   microCaseTools,
 } from "@workagent/micro-cases";
 import {
+  agentToolSnapshot,
   CommonArtifactChecker,
   CommonToolHandler,
   CommonVerifier,
@@ -130,6 +132,8 @@ export interface ComposeOptions {
   workspaceRoot: string;
   approvalDecider: ApprovalDecider;
   trace: TraceSinkPort;
+  childTrace?: ChildTrace;
+  subagentExcludedPaths?: string[];
   /** 默认随 workspace 落在 `.workagent/model-invocations/`；验收可重定向。 */
   modelAuditDir?: string;
   /** 覆盖端点能力声明。verify:endpoint-profile 靠它换 profile。 */
@@ -340,8 +344,10 @@ export function compose(opts: ComposeOptions): Composed {
   // （RunSpec 冻结、ShellEffectResolver、启动横幅）读的必须是同一个变量。
   const executionPrivilege: ExecutionPrivilege = opts.executionPrivilege ?? "SANDBOXED";
   const checkpoints = planTools(tools);
+  const delegates = tools.some((t) => t.toolId === agentToolSnapshot.toolId);
   const systemPrompt = [
     opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+    delegates && DELEGATION_PROMPT,
     opts.systemPrompt === undefined && checkpoints.length > 0 &&
       `多步长任务可用 ${checkpoints[0]!.definition.name} 保存计划。约束或下一步有变化时再更新。计划不能代替用户批准或结果核验。`,
     opts.systemPrompt === undefined && tools.some((t) => t.definition.backgroundControl &&
@@ -351,7 +357,8 @@ export function compose(opts: ComposeOptions): Composed {
     opts.dws?.prompt,
   ].filter(Boolean).join("\n\n");
 
-  const dbPath = opts.dbPath ?? workspaceStorage(opts.workspaceRoot).dbPath;
+  const storage = workspaceStorage(opts.workspaceRoot);
+  const dbPath = opts.dbPath ?? storage.dbPath;
   const db = opts.sharedDb ?? openWorkspaceDb(dbPath);
 
   const transcript = new SqliteTranscriptStore(db);
@@ -375,10 +382,17 @@ export function compose(opts: ComposeOptions): Composed {
 
   const protocol = createAnthropicProtocol({
     profile,
-    countTokensFn: (body) => model.countTokens({ body, modelId: profile.modelId }),
+    countTokensFn: (body, signal) => model.countTokens({ body, modelId: profile.modelId }, signal),
   });
 
+  const auditDir = opts.modelAuditDir ?? storage.modelAuditDir;
+  const subagents = delegates ? new SubagentCoordinator({
+    ports: () => ports, profile, workspaceRoot: opts.workspaceRoot, childTrace: opts.childTrace,
+    // 默认目录也可能映射到工作区的普通目录。附件检查需要核对这些路径的实际位置。
+    excludedPaths: [dbPath, auditDir, storage.traceDir, ...(opts.subagentExcludedPaths ?? [])],
+  }) : undefined;
   const ports: RuntimePorts = {
+    delegation: subagents,
     model,
     protocol,
     transcript,
@@ -388,7 +402,7 @@ export function compose(opts: ComposeOptions): Composed {
       new CompositeToolHandler([
         // ResourceStore 同时服务恢复读取、原样物化、结果外置与 Compact 索引。
         new CommonToolHandler({
-          resources,
+          resources, subagents,
           ...(opts.fetchTransport ? { fetchTransport: opts.fetchTransport } : {}),
           ...(opts.handoff ? { handoff: opts.handoff } : {}),
           ...(opts.question ? { question: opts.question } : {}),
@@ -435,9 +449,7 @@ export function compose(opts: ComposeOptions): Composed {
     trace: opts.trace,
     modelAudit:
       opts.portOverrides?.modelAudit ??
-      new FileModelInvocationAuditStore(
-        opts.modelAuditDir ?? workspaceStorage(opts.workspaceRoot).modelAuditDir,
-      ),
+      new FileModelInvocationAuditStore(auditDir),
     resources,
     artifacts,
     // workspaceRoot：hash 项要读**磁盘上那一份**产物（见检查器文件头）。

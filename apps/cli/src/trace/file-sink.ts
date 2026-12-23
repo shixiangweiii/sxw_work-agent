@@ -49,12 +49,18 @@ export function traceRunFields(spec: RunSpec) {
     modelId: agentSpec.model.modelId,
     executionPrivilege: executionPrivilegeOf(agentSpec),
     task: spec.input.task,
+    ...(spec.origin.kind === "SUBAGENT" ? {
+      parentRunId: spec.origin.parentRunId,
+      toolCallId: spec.origin.toolCallId,
+    } : {}),
     timezone: agentSpec.timezone,
   };
 }
 
 export interface TraceHeader {
   runId: string;
+  parentRunId?: string;
+  toolCallId?: string;
   /** 生产入口总是携带。独立评测和旧版轨迹可能没有绑定冻结规格。 */
   contextDiagnosticsVersion?: number;
   contextPolicy?: RunSpec["agentSpec"]["contextPolicy"];
@@ -164,7 +170,8 @@ export class FileTraceSink implements TraceSinkPort {
       }
 
       const header = this.header();
-      if (process.env.WORKAGENT_LANGFUSE === "1") this.segment = createSegment(event, header.modelId);
+      // 子任务独立落盘。导出器尚无父子归属语义，先不将它伪装成另一个顶层会话。
+      if (!header.parentRunId && process.env.WORKAGENT_LANGFUSE === "1") this.segment = createSegment(event, header.modelId);
       this.write({
         kind: "header",
         ...header,

@@ -12,3 +12,4 @@ export * from "./budget/policy.js";
 export * from "./trace/index.js";
 export * from "./model/capability/index.js";
 export * from "./workspace/index.js";
+export * from "./budget/delegation.js";

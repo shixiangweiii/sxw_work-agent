@@ -47,7 +47,7 @@ export class ProgressGuard {
 
   observeBatch(outcome: BatchOutcome, registry: ToolRegistry): ProgressCheckpoint {
     // 等待同一作业时，相同入参和静默输出是正常的。仅豁免确实仍在等待的操作。
-    const waiting = new Set(outcome.attempts.filter((a) => a.status === "YIELDED").map((a) => a.actionId));
+    const waiting = new Set(outcome.attempts.filter((a) => a.status === "YIELDED" || a.stillWaiting).map((a) => a.actionId));
     const observed = outcome.batch.actions.filter((a) =>
       !waiting.has(a.id) || registry.get(a.toolName)?.definition.backgroundControl);
     if (waiting.size && !observed.length && !outcome.rejectedInputs.length) return this.state;

@@ -612,14 +612,19 @@ export function interactiveApproval(
   };
 }
 
-/** `--list-runs`：只读一张表，不需要模型也不需要凭证。 */
-function listRuns(dbPath: string): void {
+/** `--list-runs`：按最近的父任务展示各自的子任务，不需要模型或凭证。 */
+async function listRuns(dbPath: string): Promise<void> {
   // 库还不存在时先把目录建出来 —— 第一次跑就 --list-runs 是个很自然的动作，
   // 而 SQLite 对着一个不存在的目录只会甩一句 "unable to open database file"。
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
   const db = openDb({ path: dbPath });
   const store = new SqliteRunStore(db);
-  void store.list(50).then((rows) => {
+  const preview = (text: string) => {
+    const task = forTerminal(text).replace(/\s+/gu, " ").trim();
+    return task.length > 40 ? task.slice(0, 40).replace(/[\uD800-\uDBFF]$/, "") + "…" : task;
+  };
+  try {
+    const rows = await store.list(50);
     if (rows.length === 0) {
       console.log(`（库里还没有 Run）\n库：${dbPath}`);
       return;
@@ -635,15 +640,20 @@ function listRuns(dbPath: string): void {
           String(r.runId).padEnd(22),
           r.status.padEnd(20),
           new Date(r.updatedAt).toLocaleString().padEnd(20),
-          r.task.length > 40 ? `${r.task.slice(0, 40)}…` : r.task,
+          preview(r.task),
         ].join(" "),
       );
+      for (const child of await store.children(r.runId)) {
+        console.log(`  ↳ 子 Agent ${child.runId}  ${child.status}  ${preview(child.task)}`);
+      }
     }
     console.log(
       `\n可恢复的状态：CANCELLED / RECOVERY_REQUIRED / BUDGET_REQUIRED / RUNNING（上次崩了）。` +
-        `\n  npm run dev -- --resume <RunId>`,
+        `\n  npm run dev -- --resume <RunId>（请使用父任务编号）`,
     );
-  });
+  } finally {
+    db.close();
+  }
 }
 
 // 只保留原入口与恢复可用的显式参数。路径按 POSIX shell 的单引号规则转义。
@@ -667,7 +677,7 @@ async function main(): Promise<void> {
   const args = parseArgs(argv);
 
   if (args.mode === "list") {
-    listRuns(args.dbPath);
+    await listRuns(args.dbPath);
     return;
   }
 
@@ -676,13 +686,16 @@ async function main(): Promise<void> {
     readExecutionPreferences(preferencesFile), args.budgets, parseBudgetOptions((key) => argValue(argv, key)),
   ).select() : undefined;
   // 更换日常默认模型不应改变恢复目标。显式指定端点仍由 Runtime 检查冻结身份。
-  if (args.mode === "resume" && !argv.includes("--endpoint") && existsSync(args.dbPath)) {
+  if (args.mode === "resume" && existsSync(args.dbPath)) {
     const lookup = openDb({ path: args.dbPath });
     try {
       const frozen = await new SqliteRunStore(lookup).getRunSpec(asId<RunId>(args.runId));
+      if (frozen?.origin.kind === "SUBAGENT") {
+        throw new Error(`子 Agent 由父任务管理，请使用 --resume ${frozen.origin.parentRunId}。`);
+      }
       const original = endpointChoices.find((name) =>
         ENDPOINT_SELECTIONS[name].endpointId === frozen?.agentSpec.model.endpointId);
-      if (original) args.endpoint = original;
+      if (original && !argv.includes("--endpoint")) args.endpoint = original;
     } finally {
       lookup.close();
     }
@@ -771,19 +784,19 @@ async function main(): Promise<void> {
   // 第一个事件发生前已绑定本次创建或恢复的规格。预算追加开启的新执行段共用它。
   let traceSpec: RunSpec;
   const traceTarget = args.trace;
-  const newSink = () => traceTarget
+  const newSink = (childSpec?: RunSpec) => traceTarget
     ? new FileTraceSink(
         // N-1：文件名按 runId 定，resume 往同一个文件续写下一段。
         // 显式 --trace 时听用户的，那是「我要这一段单独存一份」的意思。
         (runId) =>
-          traceTarget === true
+          traceTarget === true || childSpec
             ? resolve(workspaceStorage(args.workspace).traceDir, `${runId}.jsonl`)
             : resolve(traceTarget),
         () => ({
           ...gitProvenance(),
           nodeVersion: process.version,
           entry: "cli",
-          ...traceRunFields(traceSpec),
+          ...traceRunFields(childSpec ?? traceSpec),
           workspaceRoot: args.workspace,
           startedAt: new Date().toISOString(),
         }),
@@ -873,6 +886,19 @@ async function main(): Promise<void> {
       // ADR-0012：第二条轴。冻结进 RunSpec 的就是这个值。
       executionPrivilege: args.sandbox,
       trace,
+      subagentExcludedPaths: typeof traceTarget === "string" ? [resolve(traceTarget)] : [],
+      // 显式 --trace 只指定父文件。并发子任务仍各写自己的默认路径，--no-trace 同时关闭两者。
+      childTrace: traceTarget ? (spec) => {
+        const sink = newSink(spec)!;
+        return {
+          trace: sink,
+          close: (result) => sink.finish({
+            terminal: result?.terminal ?? null,
+            outcome: result?.outcome ?? null,
+            finishedAt: new Date().toISOString(),
+          }),
+        };
+      } : undefined,
       dbPath: args.dbPath,
       endpoint: args.endpoint,
       // `--max-turns` 等八条轴。非法值在 compose 里就抛（服务/命令起不来），

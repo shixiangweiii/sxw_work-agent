@@ -507,7 +507,7 @@ function renderRunbar() {
    * 决 6：Layer 2 不得把看起来不对的状态「修正」成 FAILED —— 那会让它成为
    * 第二个状态推进者。所以这里如实说两句，让人自己得出「上次崩了」。
    */
-  if (!d.liveInThisProcess && d.status === "RUNNING") {
+  if (!d.parentRunId && !d.liveInThisProcess && d.status === "RUNNING") {
     bar.appendChild(
       el("span", { class: "chip warn", text: "本进程没有在跑它（上次可能崩了，可以 resume）" }),
     );
@@ -519,7 +519,12 @@ function renderRunbar() {
   // `selectRun()` 先改全局再异步刷新，中间那一小段时间里按钮显示的还是上一个
   // Run，点下去却会发给新的那个 —— 取消 / 插话 / resume 都是有副作用的命令。
   const rid = d.runId;
-  if (d.liveInThisProcess) {
+  if (d.parentRunId) {
+    actions.append(
+      el("span", { class: "chip", text: "子 Agent · 只读" }),
+      el("button", { text: "查看父任务", onclick: () => selectRun(d.parentRunId) }),
+    );
+  } else if (d.liveInThisProcess) {
     actions.appendChild(
       el("button", { class: "danger", text: "取消", onclick: () => cmd(rid, "/cancel") }, []),
     );
@@ -562,6 +567,19 @@ function renderRunbar() {
     );
   }
   bar.appendChild(actions);
+  if (d.subagents?.length) {
+    const picker = el("select", {
+      "aria-label": "查看子 Agent", css: { width: "12em", maxWidth: "100%" },
+      onchange: () => { if (picker.value) selectRun(picker.value); },
+    }, [
+      el("option", { value: "", text: "子 Agent · " + d.subagents.length }),
+      ...d.subagents.map((child) => el("option", {
+        value: child.runId,
+        text: (child.outcome?.kind || child.status) + " · " + child.taskPreview + " · " + child.runId,
+      })),
+    ]);
+    bar.appendChild(picker);
+  }
   bar.appendChild(
     el("span", {
       class: "kv",
@@ -1119,7 +1137,7 @@ function renderProviderAudit(data) {
 
 function renderBudget(view, d) {
   const { policy, checkpoint, decisions, revision } = d.budget;
-  if (d.status === "BUDGET_REQUIRED" && checkpoint) {
+  if (!d.parentRunId && d.status === "BUDGET_REQUIRED" && checkpoint) {
     const panel = S.checkpointPanel || document.createElement("atlas-budget-checkpoint");
     S.checkpointPanel = panel;
     const id = d.runId;
@@ -2004,7 +2022,7 @@ function renderRecovery(view, d) {
     }
   }
 
-  if (d.status === "RECOVERY_REQUIRED") {
+  if (!d.parentRunId && d.status === "RECOVERY_REQUIRED") {
     const note = el("input", { type: "text", placeholder: "写一句你确认了什么（会进 Trace）" });
     view.appendChild(el("h4", { text: "带决策继续" }));
     view.appendChild(note);

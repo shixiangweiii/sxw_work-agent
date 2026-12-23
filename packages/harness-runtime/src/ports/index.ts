@@ -1,5 +1,5 @@
 /**
- * Runtime Ports（V05 §8.7）。共 **15** 个，**全部有实现**。
+ * Runtime Ports（V05 §8.7）。
  *
  * §2.5 规格纪律第 4 条：每新增一个 Port，必须同时指出强制它存在的不变量。
  * 下面每个接口的注释都写了这一条。
@@ -58,7 +58,7 @@ export interface ModelPort {
     signal: AbortSignal,
     observer: ModelInvocationObserver,
   ): AsyncGenerator<ModelStreamEvent, ModelInvocationResult>;
-  countTokens(request: ModelRequest): Promise<number | undefined>;
+  countTokens(request: ModelRequest, signal?: AbortSignal): Promise<number | undefined>;
 }
 
 export interface ModelRequest {
@@ -122,7 +122,7 @@ export interface ModelInvocationResult {
  */
 export interface ModelProtocolPort {
   buildRequest(frame: ContextFrame): ModelRequest;
-  countTokens(frame: ContextFrame): Promise<TokenCount>;
+  countTokens(frame: ContextFrame, signal?: AbortSignal): Promise<TokenCount>;
   validateFrame(frame: ContextFrame): FrameValidation;
   /** 某个 ContextItem 在当前端点下能否被丢弃 / 是否需要占位。 */
   protocolRoleOf(item: ContextItem): ContextItem["protocolRole"];
@@ -236,6 +236,8 @@ export interface RunStorePort {
   setStatus(runId: RunId, status: RunStatus, now: Timestamp): Promise<void>;
   /** 供 CLI 的 `--list-runs`。按 updatedAt 倒序。 */
   list(limit?: number): Promise<RunListItem[]>;
+  /** 只取直属子 Run，不受入口最近 N 条根任务的分页影响。 */
+  children(parentRunId: RunId): Promise<RunListItem[]>;
 }
 
 export interface RunListItem {
@@ -329,6 +331,8 @@ export interface ToolExecutionContext {
 }
 
 export interface ToolExecutionOutcome {
+  /** 本轮只是查询，后台工作还在执行。同批后项可继续。 */
+  stillWaiting?: boolean;
   /** 此次请求已经交还控制权，作业仍需后续取回。 */
   pendingJobId?: string;
   skillActivation?: SkillActivation;
@@ -743,6 +747,9 @@ export interface ArtifactRecord {
 // ══════════════════════════════════════════════════════════ 装配
 
 export interface RuntimePorts {
+  /** 根执行持有委派能力。子执行只能向上报告用量，不能再创建一层。 */
+  delegation?: import("../budget/delegation.js").DelegationPort;
+  parentBudget?: import("../budget/delegation.js").DelegationBudget;
   model: ModelPort;
   protocol: ModelProtocolPort;
   transcript: TranscriptStorePort;

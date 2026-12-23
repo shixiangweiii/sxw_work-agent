@@ -29,12 +29,13 @@ import { compileFrame, persistStopIndex } from "../context/compile.js";
 import { contextComposition } from "../context/diagnostics.js";
 import { lastVisibleNote, NO_GAIN_LIMIT } from "../context/checkpoint.js";
 import { contextProgress } from "../context/progress.js";
-import { copyEvidence, executeRunBatch } from "./run-batch.js";
+import { activeClock, copyEvidence, executeRunBatch } from "./run-batch.js";
 import { settleOutcome, settleWallOutcome } from "../verification/settle-outcome.js";
 import { ToolRegistry } from "../tool-runtime/index.js";
 import type { ApprovalDecider } from "../types/tool.js";
 import type { ResumableRunFacts } from "../types/run.js";
 import { initialRunFacts, taskMessage, makeRunFactsEntry } from "../transcript/index.js";
+import { delegationFacts } from "../budget/delegation.js";
 import { budgetVerdicts, hardLimitIsTurns, type BudgetVerdict } from "../budget/index.js";
 import type { BudgetCheckpoint, BudgetState } from "../budget/policy.js";
 import { DriftDetector, EndpointDriftError } from "../model/capability/drift-detector.js";
@@ -76,6 +77,8 @@ export async function* runLoop(
 ): AsyncGenerator<RunEvent, RunLoopResult> {
   const { ports, spec, runId, interrupts } = deps;
   const budget = deps.budget;
+  const delegation = interrupts.delegation;
+  const pool = delegation?.pool ?? ports.parentBudget;
   const { budgets, policy, summaryOnly } = budget;
   const registry = new ToolRegistry(spec.agentSpec.toolSnapshots);
   const usedToolCallIds = deps.usedToolCallIds ?? new Set<string>();
@@ -131,17 +134,11 @@ export async function* runLoop(
   // 自然语言仅供交接，结算使用结构化事实。
   let lastAssistantText = deps.initialNote ?? lastVisibleNote(deps.initialMessages ?? []);
 
-  // 活跃时间只累计本段执行，审批与人工接管的成对事件标出等待区间。
   const segmentStartedAt = now();
-  const inheritedActiveMs = initial.budgetUsage.activeWallClockMs;
-  let waitedMs = 0;
-  let waitingSince: number | undefined;
-
-  const activeNow = (): number =>
-    inheritedActiveMs +
-    (now() - segmentStartedAt) -
-    waitedMs -
-    (waitingSince !== undefined ? now() - waitingSince : 0);
+  const active = activeClock(now, initial.budgetUsage.activeWallClockMs, segmentStartedAt);
+  const activeNow = active.read;
+  // 同批前项也会消耗时间。后续等待与子请求必须查询父循环的实时余额。
+  delegation?.pool.setActiveClock(activeNow);
 
   /** U-5：软限每条轴只报一次，见下面消费点的说明。 */
   const softLimitAnnounced = new Set(initial.budgetWarnings);
@@ -162,7 +159,7 @@ export async function* runLoop(
     messages: deps.initialMessages ?? [],
     turnCount: initial.turnCount,
     consecutiveFailures: initial.consecutiveFailures,
-    budgetUsage: initial.budgetUsage,
+    budgetUsage: delegation?.pool.ownUsage() ?? initial.budgetUsage,
     maxOutputTokensOverride: summaryOnly ? undefined : initial.retries?.maxOutputTokensOverride,
     modelErrorRetries: initial.retries?.model ?? 0,
     outputLimitRecoveries: initial.retries?.output ?? 0,
@@ -177,7 +174,7 @@ export async function* runLoop(
     consecutiveNoGain, compactionRetryTurn,
     turnCount: checkpoint.turnCount,
     consecutiveFailures: checkpoint.consecutiveFailures,
-    budgetUsage: checkpoint.budgetUsage,
+    ...delegationFacts(delegation, checkpoint.budgetUsage),
     ...(softLimitAnnounced.size ? { budgetWarnings: [...softLimitAnnounced] } : {}),
     ...(checkpoint.turnCount === state.turnCount && (state.modelErrorRetries || state.outputLimitRecoveries) ? {
       retries: {
@@ -210,6 +207,7 @@ export async function* runLoop(
   }
 
   async function closeJobs() {
+    await delegation?.close();
     recoveryItems.push(...interrupts.jobs.pending());
     for (const job of await interrupts.jobs.close()) {
       lastSequence = await ports.transcript.append({
@@ -235,7 +233,7 @@ export async function* runLoop(
     const outcome = completed ?? settleWallOutcome(wallKind(terminal), {
       verifications, recoveryItems, artifactChecks, completionSignals, summary,
     });
-    const durableStop = contextStop ||
+    const durableStop = (!completed && spec.origin.kind === "SUBAGENT" && outcome.kind !== "CANCELLED") || contextStop ||
       (terminal.reason === "MODEL_ERROR" && terminal.error.code === "CONTEXT_MATERIALIZATION_FAILED");
     if (durableStop) {
       // 没有最后一条回复可以捎带终态。交接和 FAILED 同一事务，重启不依赖 Trace。
@@ -315,7 +313,7 @@ export async function* runLoop(
   }
 
   while (true) {
-    const notices = interrupts.jobs.notifications();
+    const notices = [...interrupts.jobs.notifications(), ...(delegation?.notifications() ?? [])];
     if (notices.length && !interrupts.aborted) {
       state = { ...state, messages: await appendAndPush(state.messages, {
         role: "user", origin: "RUNTIME", turn: state.turnCount,
@@ -375,8 +373,9 @@ export async function* runLoop(
      * 之间关机的那一整夜都算进来 —— 隔夜 resume 会在第一次迭代就撞墙。
      */
     const budgetState = { ...state.budgetUsage, activeWallClockMs: activeNow() };
+    const charged = delegation?.pool.total(budgetState) ?? budgetState;
     const verdicts = budgetVerdicts({
-      usage: budgetState,
+      usage: charged,
       consecutiveFailures: state.consecutiveFailures,
       budgets, policy,
       now: now(),
@@ -447,14 +446,14 @@ export async function* runLoop(
     // ── ① 上下文治理
     // 总结只额外授权一轮，不能借此提高累计输出限额。
     const outputReserve = summaryOnly && budgets.maxOutputTokens !== undefined
-      ? Math.min(spec.agentSpec.contextPolicy.reservedOutputTokens, budgets.maxOutputTokens - state.budgetUsage.outputTokens)
+      ? Math.min(spec.agentSpec.contextPolicy.reservedOutputTokens, budgets.maxOutputTokens - charged.outputTokens)
       : state.maxOutputTokensOverride;
     // 先向独立 Trace 写入决策。索引 IO 若中断，能区分未尝试与开始后未返回。
     let evaluation: RunEvent | undefined;
     const compiled = await compileFrame(state.messages, {
       turn: state.turnCount + 1, consecutiveNoGain, retryTurn: compactionRetryTurn, clockNow: now,
       onEvaluation: async (payload) => { evaluation = await emit("ContextCompactionEvaluated", payload); },
-      protocol: ports.protocol,
+      protocol: ports.protocol, signal: interrupts.signal,
       ids: ports.ids,
       policy: spec.agentSpec.contextPolicy,
       systemPrompt: spec.agentSpec.systemPrompt,
@@ -463,6 +462,7 @@ export async function* runLoop(
       skillSnapshots: spec.agentSpec.skillSnapshots,
       explicitSkills: spec.input.explicitSkills,
       pendingJobIds: interrupts.jobs.list().map((job) => job.id),
+      pendingAgentIds: delegation?.outstanding(),
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
       timezone: spec.agentSpec.timezone,
@@ -625,6 +625,13 @@ export async function* runLoop(
     });
 
     // ── ② 调模型
+    // 父子可能在编译期间交错完成。发起请求前再同步核对，避免并发透支调用次数。
+    if (interrupts.aborted && ports.parentBudget) return yield* finish({ reason: "ABORTED_TOOLS" });
+    const denied = pool?.reserve(runId, now());
+    if (denied?.length) {
+      state = { ...state, budgetUsage: { ...state.budgetUsage, activeWallClockMs: activeNow() } };
+      return yield* onHardLimit(denied);
+    }
     const request = ports.protocol.buildRequest(frame);
     const startedAt = now();
     const audit = new FailOpenModelInvocationAudit(
@@ -679,7 +686,8 @@ export async function* runLoop(
     const remainingTotalMs = budgets.maxTotalWallClockMs === undefined
       ? Infinity : budgets.maxTotalWallClockMs - (now() - state.budgetUsage.startedAt);
     const totalDeadline = remainingTotalMs < remainingActiveMs;
-    const remainingMs = Math.min(remainingActiveMs, remainingTotalMs);
+    const familyMs = ports.parentBudget?.remainingMs(now()) ?? Infinity;
+    const remainingMs = Math.min(remainingActiveMs, remainingTotalMs, familyMs);
     // 不向 Node 定时器传 Infinity 或超过有符号 32 位范围的数。长任务只继承用户取消。
     const callSignal = policy.mode === "UNLIMITED" || remainingMs > 2_147_483_647
       ? interrupts.signal : interrupts.stepSignal(Math.max(1, remainingMs));
@@ -693,6 +701,9 @@ export async function* runLoop(
      */
     const deadlineHit = (): boolean => !interrupts.aborted && callSignal.aborted;
 
+    // 父额度可能先于子额度耗尽。子任务就地停止，追加预算始终由父入口处理。
+    const onDeadline = () => familyMs < Math.min(remainingActiveMs, remainingTotalMs)
+      ? finish({ reason: "BUDGET_EXHAUSTED" }) : finishOnCallDeadline(totalDeadline);
     let invocation;
     try {
       const stream = ports.model.invoke(request, callSignal, audit.observer);
@@ -715,6 +726,7 @@ export async function* runLoop(
           ...state.budgetUsage, modelCalls: state.budgetUsage.modelCalls + 1, activeWallClockMs: activeNow(),
         },
       };
+      pool?.record(runId, state.budgetUsage);
       lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
       /**
        * 【定】deadline 要在 classifyError 之前分流。
@@ -734,9 +746,14 @@ export async function* runLoop(
         });
         const auditWarning = await auditFailureEvent();
         if (auditWarning) yield auditWarning;
-        return yield* finishOnCallDeadline(totalDeadline);
+        return yield* onDeadline();
       }
 
+      if (interrupts.aborted && ports.parentBudget) {
+        audit.finish({ outcome: "INTERRUPTED", finishedAt: now(), durationMs: now() - startedAt,
+          interruptionReason: "USER_ABORT" });
+        return yield* finish({ reason: "ABORTED_STREAMING" });
+      }
       const e = ports.protocol.classifyError(err);
       const finishedAt = now();
       audit.finish({
@@ -801,6 +818,7 @@ export async function* runLoop(
       return yield* finish({ reason: "MODEL_ERROR", error: e });
     }
 
+    if (ports.parentBudget && callSignal.aborted) invocation = { ...invocation, interrupted: true };
     const invocationFinishedAt = now();
     audit.finish({
       outcome: invocation.interrupted ? "INTERRUPTED" : "COMPLETED",
@@ -858,8 +876,10 @@ export async function* runLoop(
     let outcome: ReturnType<typeof settleOutcome> | undefined;
     if (invocation.replyIssue || observations.some((o) => o?.disposition === "FAIL_FAST") ||
         summaryViolation || pauseForBudget || duplicateId || invocation.interrupted || emptyOutput || truncatedToolCall) {
+      pool?.record(runId, usageAfter);
       lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     } else {
+      pool?.record(runId, batchCheckpoint.budgetUsage);
       lastAssistantText = textOf(invocation.content) ?? lastAssistantText;
       if (complete) {
         await closeJobs();
@@ -869,6 +889,7 @@ export async function* runLoop(
         outcome = settleOutcome({
           verifications, recoveryItems, artifactChecks, completionSignals, summary: lastAssistantText,
           replyTruncated: invocation.stopReason === "max_tokens",
+          uncollected: delegation?.outstanding(),
         });
         if (summaryOnly && outcome.kind === "SUCCESS") outcome.kind = "COMPLETED_WITH_LIMITS";
         facts.finalOutcome = outcome;
@@ -942,7 +963,7 @@ export async function* runLoop(
     }
     if (pauseForBudget) {
       // 尚未执行任何工具。丢弃截断调用，避免崩在助手消息与合成结果之间时被当成待重试操作。
-      return yield* finishOnCallDeadline(totalDeadline);
+      return yield* onDeadline();
     }
     if (duplicateId) {
       const error = makeError({
@@ -985,7 +1006,7 @@ export async function* runLoop(
        * 上面合成未配对 tool_result 的逻辑两条路都要走（不变量 8 与谁 abort 无关），
        * 分流只发生在出口这一行。
        */
-      if (deadlineHit()) return yield* finishOnCallDeadline(totalDeadline);
+      if (deadlineHit()) return yield* onDeadline();
       return yield* finish({ reason: "ABORTED_STREAMING" });
     }
 
@@ -1047,13 +1068,7 @@ export async function* runLoop(
       signal: interrupts.signal, jobs: interrupts.jobs, approvalDecider: deps.approvalDecider, workspaceRoot: deps.workspaceRoot,
       onEvent(event) {
         lastSequence = event.sequence;
-        if (event.type === "ApprovalRequested" || event.type === "InteractionRequested") {
-          waitingSince = now();
-        } else if (waitingSince !== undefined &&
-            (event.type === "ApprovalDecided" || event.type === "InteractionCompleted")) {
-          waitedMs += now() - waitingSince;
-          waitingSince = undefined;
-        }
+        active.observe(event);
       },
     });
 

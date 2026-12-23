@@ -166,13 +166,8 @@ export class RunHost {
   /** 一个前台槽位，开始和恢复都在第一个事件写 header 前绑定冻结规格。 */
   private foregroundSpec?: RunSpec;
   /**
-   * 【定】同时只跑一个 Run（§6.4「v0.1 一个 Session 同时只允许一个
-   * Foreground Active Run」，D-09）。
-   *
-   * 不是偷懒：`HandoffChannel` / `QuestionChannel` 的请求**不带 runId**，
-   * 两个 Run 并发时一个接管请求会被挂到错误的 Run 上，而界面上完全看不出来。
-   * 要放开这条，得先给那两个接口加 runId —— 那是 Runtime 侧的接口变更，
-   * 需要一个真实的并发场景来支撑，本批没有。
+   * 同时只允许一个前台 Run。接管和提问通道没有 runId，多个前台会把问题挂到错误的任务。
+   * 后台子 Run 不装配这两个通道，由父执行段负责取消和回收，不占前台槽位。
    *
    * 【定】名字是 **holder** 不是 runId：它也可能装 `STARTING` 哨兵
    * （start 已经占位、runId 还没从第一个事件里出来的那个窗口）。
@@ -276,6 +271,26 @@ export class RunHost {
        */
       trace: {
         emit: (e: RunEvent) => this.onEvent(e),
+      },
+      subagentExcludedPaths: [opts.traceDir],
+      // 子执行只占用自己的诊断记录。父任务仍是唯一前台、交互目标和关闭时等待的执行泵。
+      childTrace: (spec) => {
+        let child: LiveRun | undefined;
+        return {
+          trace: {
+            emit: (event) => {
+              child ??= this.beginSegment(event.runId);
+              this.onEvent(event, spec);
+            },
+          },
+          close: (result) => {
+            if (!child) return;
+            if (result) this.settleRecord(child, result);
+            child.segmentActive = false;
+            this.finishSegment(child);
+            this.remember(child);
+          },
+        };
       },
       ...(opts.composeOverrides ?? {}),
       // 只复用已绑定的 DWS。服务本身的 MCP 进程生命周期保持不变。
@@ -404,9 +419,13 @@ export class RunHost {
   }
 
   /** 不能在最近 50 条里查找。旧执行也可打开，其他目录即便共享数据库也不可见。 */
-  async ownsRun(runId: string): Promise<boolean> {
+  async ownsRun(runId: string, command = false): Promise<boolean> {
     const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
-    return this.conversations.inWorkspace(spec?.workspace?.workspaceId);
+    if (!this.conversations.inWorkspace(spec?.workspace?.workspaceId)) return false;
+    if (command && spec?.origin.kind === "SUBAGENT") {
+      throw new ConversationConflict("子 Agent 仅供查看，请在父任务中操作。");
+    }
+    return true;
   }
 
   /** 两个面板必须来自同一次查询；长时间等待审批的 Run 即使排到窗口外也要能跳回。 */
@@ -481,6 +500,7 @@ export class RunHost {
     try {
       const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
       if (!spec) throw new Error(`找不到 Run：${runId}`);
+      if (spec.origin.kind === "SUBAGENT") throw new ConversationConflict("请恢复父任务。");
       this.conversations.requireOpen(spec.origin.kind === "WEB" ? spec.origin.conversationId ?? runId : runId);
       this.foregroundSpec = spec;
       const { endpointId, modelId } = spec.agentSpec.model;
@@ -620,15 +640,20 @@ export class RunHost {
       this.foregroundHolder = "";
       this.revokeRunElevation(runId);
       this.foregroundSpec = undefined;
-      // 与工作台首次读取的八次执行对齐。更早的记录回到数据库和 Trace 查询。
       const recent = this.runs.get(runId);
-      if (recent) {
-        delete recent.pump;
-        this.runs.delete(runId);
-        this.runs.set(runId, recent);
-      }
-      if (this.runs.size > 8) this.runs.delete(this.runs.keys().next().value!);
+      if (recent) this.remember(recent);
       delete this.foregroundEnvironment;
+    }
+  }
+
+  /** 至多保留八条最近记录。子任务先收尾时不能淘汰仍在运行的父任务或兄弟任务。 */
+  private remember(recent: LiveRun): void {
+    delete recent.pump;
+    this.runs.delete(recent.runId);
+    this.runs.set(recent.runId, recent);
+    for (const [id, record] of this.runs) {
+      if (this.runs.size <= 8) break;
+      if (!record.segmentActive) this.runs.delete(id);
     }
   }
 
@@ -769,7 +794,7 @@ export class RunHost {
    * 事件入口。由 compose 注入的 TraceSinkPort 调用 —— 也就是说
    * **所有**事件都经过这里，包括 `executeBatch` 内部那些在主循环里补号的。
    */
-  private onEvent(e: RunEvent): void {
+  private onEvent(e: RunEvent, spec?: RunSpec): void {
     const runId = String(e.runId);
     const rec = this.ensureRecord(runId);
     /**
@@ -785,13 +810,12 @@ export class RunHost {
     }
     for (const fn of this.listeners.get(runId) ?? []) fn(e);
     // Trace 写失败只保留一次脱敏告警，执行与 SSE 仍按原流程继续。
-    this.sinkFor(rec).emit(e);
+    this.sinkFor(rec, spec).emit(e);
   }
 
   /** 复用 CLI 的段编号、header 和 footer，使纯 Web 和跨入口轨迹可一起查询。 */
-  private sinkFor(rec: LiveRun): FileTraceSink {
+  private sinkFor(rec: LiveRun, spec = this.foregroundSpec): FileTraceSink {
     if (rec.sink) return rec.sink;
-    const spec = this.foregroundSpec;
     const created = new FileTraceSink(
       (runId) => this.history.traceFileFor(runId),
       () => {

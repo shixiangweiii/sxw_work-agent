@@ -9,7 +9,7 @@ import {
 import { isInsideWorkspace, openSingleLinkFile } from "@workagent/tools-common";
 import type { Composed } from "../../cli/src/compose.js";
 import { readModelInvocationAudit } from "../../cli/src/model-audit/file-store.js";
-import type { UiArtifactRecord, UiModelInvocationAudit, UiRunDetail } from "../../web-api.js";
+import type { UiArtifactRecord, UiModelInvocationAudit, UiRunDetail, UiSubagent } from "../../web-api.js";
 import { projectTimeline, projectTurns } from "./projection.js";
 import { loadTraceEvents, loadTraceOutcome } from "./trace-window.js";
 import type { LiveRun, RunHostOptions } from "./run-host.js";
@@ -95,8 +95,11 @@ export class RunHistory {
       }
     }
 
+    const subagents = spec.origin.kind === "SUBAGENT" ? [] : await this.subagents(id, spec.workspace.workspaceId);
     return {
       runId,
+      ...(spec.origin.kind === "SUBAGENT" ? { parentRunId: spec.origin.parentRunId } : {}),
+      ...(subagents.length ? { subagents } : {}),
       status,
       task: spec.input.task,
       history: spec.input.history,
@@ -175,6 +178,28 @@ export class RunHistory {
       ...(live?.traceWarning ? { traceWarning: live.traceWarning } : {}),
       cursor,
     };
+  }
+
+  private async subagents(parentId: RunId, workspaceId: string): Promise<UiSubagent[]> {
+    const children: UiSubagent[] = [];
+    const { transcript } = this.source.ports;
+    for (const row of await this.source.runtime.children(parentId)) {
+      if (row.workspaceId !== workspaceId) continue;
+      const { runId } = row;
+      const entries = await (transcript.readForInspection?.(runId) ?? transcript.readAll(runId));
+      const facts = readRunFacts(entries);
+      if (!facts) continue;
+      const preview = row.task.trim().replace(/\s+/gu, " ");
+      children.push({
+        runId,
+        taskPreview: preview.length > 80 ? preview.slice(0, 79).replace(/[\uD800-\uDBFF]$/, "") + "…" : preview,
+        status: row.status,
+        liveInThisProcess: this.runs.get(runId)?.segmentActive === true,
+        ...(facts.finalOutcome ? { outcome: { kind: facts.finalOutcome.kind } } : {}),
+        usage: facts.budgetUsage,
+      });
+    }
+    return children;
   }
 
   transcriptEntries(runId: string): Promise<TranscriptEntry[]> {

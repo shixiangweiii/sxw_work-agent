@@ -328,7 +328,7 @@ async function handle(
   // 先验证归属再打开 SSE、读取审计或按当前目录解析产物。其他项目与不存在的编号同样返回 404。
   async function runHostFor(runId: string): Promise<RunHost | undefined> {
     const owner = host();
-    if (await owner.ownsRun(runId)) return owner;
+    if (await owner.ownsRun(runId, req.method === "POST")) return owner;
     sendJson(res, 404, { error: `找不到 Run ${runId}` });
     return undefined;
   }

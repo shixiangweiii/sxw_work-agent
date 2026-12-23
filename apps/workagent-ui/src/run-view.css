@@ -44,6 +44,22 @@
   font-size: 14px;
   letter-spacing: -.3px;
 }
+.rv-subagents { display: grid; gap: 6px; min-width: 0; font-size: 13px; }
+.rv-subagents h3 { font-size: 13px; color: var(--muted); font-weight: 500; }
+.rv-subagents button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  padding: 8px 12px;
+  background: var(--soft);
+  border-radius: 10px;
+  line-height: 1.6;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.rv-subagents button:hover { color: var(--accent); }
+.rv-subagents small { display: block; color: var(--muted); font-size: 12px; }
 .rv-markdown { font-size: 15px; line-height: 1.83; }
 .rv-markdown :is(h1, h2, h3, h4, h5, h6) {
   font-size: 1.06em;

@@ -32,7 +32,7 @@ import { readAnthropicErrorFacts, type AnthropicErrorFacts } from "./error-facts
 export interface AnthropicProtocolDeps {
   profile: EndpointCapabilityProfile;
   /** 端点的 count_tokens 调用。没有该能力时传 undefined。 */
-  countTokensFn?: (body: unknown) => Promise<number | undefined>;
+  countTokensFn?: (body: unknown, signal?: AbortSignal) => Promise<number | undefined>;
 }
 
 export function createAnthropicProtocol(deps: AnthropicProtocolDeps): ModelProtocolPort {
@@ -116,7 +116,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
 
   // ───────────────────────────────────────────────────── countTokens
 
-  async countTokens(frame: ContextFrame): Promise<TokenCount> {
+  async countTokens(frame: ContextFrame, signal?: AbortSignal): Promise<TokenCount> {
     const local = (fallbackReason: NonNullable<TokenCount["fallbackReason"]>): TokenCount => {
       const baseTokens = this.profile.tokens.perRequestBaseTokens;
       return {
@@ -133,7 +133,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
     const { stream: _s, max_tokens: _m, ...countable } = body;
     let tokens: number | undefined;
     try {
-      tokens = await this.deps.countTokensFn(countable);
+      tokens = await this.deps.countTokensFn(countable, signal);
     } catch {
       // SDK 异常或原始响应可能含密钥与请求正文，诊断只保留固定枚举。
       return local("REMOTE_ERROR");

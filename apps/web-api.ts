@@ -611,8 +611,20 @@ export interface UiJob {
   exitCode?: number;
 }
 
+/** 子任务只作独立诊断展示。摘要列表不携带子对话、推理或工具消息。 */
+export interface UiSubagent {
+  runId: string;
+  taskPreview: string;
+  status: string;
+  liveInThisProcess: boolean;
+  outcome?: { kind: string };
+  usage: UiBudgetUsage;
+}
+
 export interface UiRunDetail {
   runId: string;
+  parentRunId?: string;
+  subagents?: UiSubagent[];
   history?: UiHistoryEntry[];
   /** 更早且整次未带入模型的执行数。 */
   historyOmitted?: number;

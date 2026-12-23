@@ -393,6 +393,7 @@ export interface PreparedAction {
 }
 
 export interface ExecutionAttempt {
+  stillWaiting?: boolean;
   actionId: ActionId;
   startedAt: Timestamp;
   finishedAt?: Timestamp;

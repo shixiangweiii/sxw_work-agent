@@ -12,6 +12,24 @@ import type { ApprovalDecider } from "../types/tool.js";
 
 type Evidence = Pick<BatchOutcome, "verifications" | "recoveryItems" | "artifactChecks" | "completionSignals">;
 
+/** 主循环和恢复重放使用相同的活跃时钟。只扣除等待人工决定或接管的区间。 */
+export function activeClock(now: () => number, inheritedMs: number, startedAt = now()) {
+  let waitedMs = 0;
+  let waitingSince: number | undefined;
+  return {
+    read: () => inheritedMs + (waitingSince ?? now()) - startedAt - waitedMs,
+    observe(event: RunEvent) {
+      if (event.type === "ApprovalRequested" || event.type === "InteractionRequested") {
+        waitingSince = now();
+      } else if (waitingSince !== undefined &&
+          (event.type === "ApprovalDecided" || event.type === "InteractionCompleted")) {
+        waitedMs += now() - waitingSince;
+        waitingSince = undefined;
+      }
+    },
+  };
+}
+
 /** 每段只复制一次累计数组。SQLite 的增量编码依赖同段内数组身份不变。 */
 export function copyEvidence(facts: ResumableRunFacts): Evidence {
   return {

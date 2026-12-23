@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiServiceInfo, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
+import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiServiceInfo, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
 import { PendingAction, RecoveryAction, toolTitle, type RunAction } from "./RunActions.js";
 import { LiveExecution } from "./LiveExecution.js";
 import { Artifacts } from "./RunArtifacts.js";
@@ -204,10 +204,25 @@ const statuses: Record<string, string> = {
   WAITING_FOR_INTERACTION: "等待回复", RECOVERY_REQUIRED: "待核实", BUDGET_REQUIRED: "待追加预算",
 };
 
-function resultText(detail: UiRunDetail) {
+function resultText(detail: UiRunDetail | UiSubagent) {
   const kind = detail.outcome?.kind ?? detail.status;
   if (!detail.liveInThisProcess && kind === "RUNNING") return "当前服务未执行";
   return results[kind] || statuses[kind] || kind;
+}
+
+function Subagents({ detail, inspect }: Pick<RunProps, "detail" | "inspect">) {
+  if (!detail.subagents?.length) return null;
+  return <section className="rv-subagents" aria-label="子 Agent">
+    <h3>子 Agent · {detail.subagents.length}　模型调用和 Token 计入父任务</h3>
+    {detail.subagents.map((child) =>
+      <button key={child.runId} onClick={() => inspect(child.runId)} title={"查看独立执行记录 · " + child.runId}>
+        <span>
+          <strong>{resultText(child)}</strong> · {child.taskPreview}
+          <small>模型 {child.usage.modelCalls} 次 · 计费输入 {child.usage.billedInputTokens.toLocaleString()} / 输出 {child.usage.outputTokens.toLocaleString()} Token</small>
+        </span>
+        <ChevronRight size={15} />
+      </button>)}
+  </section>;
 }
 
 interface BudgetElement extends HTMLElement {
@@ -243,6 +258,7 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
         {outcome.incompleteItems.map((item, i) => <p key={"incomplete" + i}>{item.what} · {item.why}</p>)}
         {outcome.recoveryItems.map((item, i) => <p key={"unknown" + i}>待核实 · {item.what} · {item.sideEffectState}</p>)}
       </div>}
+    <Subagents detail={detail} inspect={inspect} />
     <Artifacts detail={detail} />
     {detail.budget.policy.mode === "UNLIMITED" && <div className="rv-long" data-testid="long-meter">
       <strong>长任务 · 不设资源上限</strong>
@@ -328,6 +344,7 @@ export function RunDrawer({ detail, onClose, inspect, executionPrivilege }: Draw
             <button onClick={() => inspect(runId)}><ScanSearch size={15} />打开白盒检查器</button>
           </div>
         </section>
+        <Subagents detail={detail} inspect={inspect} />
         {detail.artifacts.length > 0 && <section>
           <h3>产物 · {detail.artifacts.length}</h3>
           <Artifacts all detail={detail} />

@@ -231,11 +231,11 @@ class AnthropicModelPort implements ModelPort {
     return result;
   }
 
-  async countTokens(request: ModelRequest): Promise<number | undefined> {
+  async countTokens(request: ModelRequest, signal?: AbortSignal): Promise<number | undefined> {
     if (!this.profile.tokens.hasCountTokensEndpoint) return undefined;
     try {
       const r = (await this.client.messages.countTokens(
-        request.body as Anthropic.MessageCountTokensParams,
+        request.body as Anthropic.MessageCountTokensParams, { signal },
       )) as { input_tokens?: number };
       return r?.input_tokens;
     } catch {

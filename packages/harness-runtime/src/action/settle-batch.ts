@@ -581,6 +581,7 @@ export async function* executeBatch(
         actionId,
         startedAt,
         finishedAt: deps.now(),
+        ...(outcome.ok && outcome.stillWaiting ? { stillWaiting: true } : {}),
         status: outcome.pendingJobId ? "YIELDED" : outcome.ok ? "SUCCEEDED" : "FAILED",
         sideEffectState: outcome.sideEffectState,
         error: outcome.error,

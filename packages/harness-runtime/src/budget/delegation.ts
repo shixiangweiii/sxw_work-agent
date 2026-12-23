@@ -1,0 +1,118 @@
+/** 并发循环只共享用量计数。父轮次、墙钟、失败计数和对话各自独立。 */
+import type { RunId } from "../types/ids.js";
+import type { BudgetUsage, ResumableRunFacts, RunSpec } from "../types/run.js";
+import { budgetVerdicts, type BudgetVerdict } from "./index.js";
+import type { BudgetState } from "./policy.js";
+
+const axes = ["modelCalls", "toolCalls", "inputTokens", "billedInputTokens", "outputTokens"] as const;
+type Charges = Pick<BudgetUsage, typeof axes[number]>;
+
+export interface DelegationFacts {
+  usage: Charges;
+  collected: RunId[];
+}
+
+export interface DelegationSession {
+  pool: DelegationBudget;
+  notifications(): string[];
+  collected(): RunId[];
+  outstanding(): RunId[];
+  /** 先中断并回收所有在途请求，之后才能提交终态或归还数据库租约。可重复调用。 */
+  close(): Promise<void>;
+}
+
+export interface DelegationPort {
+  /** 只有持有父段租约的调用方可创建或恢复子任务。 */
+  open(input: {
+    runId: RunId;
+    spec: RunSpec;
+    budget: BudgetState;
+    initial: ResumableRunFacts;
+    resume: boolean;
+    signal: AbortSignal;
+    steering: () => AbortSignal;
+  }): Promise<DelegationSession>;
+}
+
+/** 父消息与子结果的领取记录原子提交。恢复时只认这一份记录，不依赖 Trace。 */
+export function delegationFacts(session: DelegationSession | undefined, usage: BudgetUsage) {
+  if (!session || (!session.outstanding().length && !session.collected().length)) {
+    return { budgetUsage: usage };
+  }
+  return {
+    budgetUsage: session.pool.total(usage),
+    delegation: { usage: session.pool.childUsage(), collected: session.collected() },
+  };
+}
+
+export class DelegationBudget {
+  private readonly children = new Map<RunId, Charges>();
+  private readonly inFlight = new Set<RunId>();
+  private parent: BudgetUsage;
+  private activeNow: () => number;
+
+  constructor(
+    private readonly root: RunId,
+    private readonly budget: BudgetState,
+    initial: ResumableRunFacts,
+  ) {
+    this.parent = { ...initial.budgetUsage };
+    this.activeNow = () => this.parent.activeWallClockMs;
+    // 父落盘用量已经包含上次计入的子开销。恢复时各子从自己的提交重建，避免重计。
+    if (initial.delegation) {
+      for (const key of axes) this.parent[key] -= initial.delegation.usage[key];
+    }
+  }
+
+  /** 由父循环提供扣除人工等待的时钟。等待工具和子模型不能另领一个父执行段。 */
+  setActiveClock(clock: () => number): void { this.activeNow = clock; }
+
+  remainingMs(now: number): number {
+    if (this.budget.policy.mode === "UNLIMITED") return Infinity;
+    return Math.max(0, Math.min(
+      this.budget.budgets.maxActiveWallClockMs - this.activeNow(),
+      (this.budget.budgets.maxTotalWallClockMs ?? Infinity) - (now - this.parent.startedAt),
+    ));
+  }
+
+  ownUsage(): BudgetUsage {
+    return { ...this.parent, activeWallClockMs: this.activeNow() };
+  }
+
+  childUsage(): Charges {
+    const sum = { modelCalls: 0, toolCalls: 0, inputTokens: 0, billedInputTokens: 0, outputTokens: 0 };
+    for (const child of this.children.values()) for (const key of axes) sum[key] += child[key];
+    return sum;
+  }
+
+  total(parent: BudgetUsage): BudgetUsage {
+    const usage = { ...parent };
+    const children = this.childUsage();
+    for (const key of axes) usage[key] += children[key];
+    return usage;
+  }
+
+  record(runId: RunId, usage: BudgetUsage): void {
+    this.inFlight.delete(runId);
+    if (runId === this.root) this.parent = usage;
+    else this.children.set(runId, usage);
+  }
+
+  /** 同步检查并预占调用次数。Token 在供应商返回用量后才可知，已发出的请求无法预扣。 */
+  reserve(runId: RunId, now: number): Extract<BudgetVerdict, { kind: "HARD" }>[] {
+    if (this.budget.policy.mode === "UNLIMITED") return [];
+    // 子任务可能还在首次计数，尚无用量记录。父请求也必须提前占位。
+    if (runId === this.root && !this.children.size && !this.inFlight.size) {
+      this.inFlight.add(runId);
+      return [];
+    }
+    const usage = this.total(this.parent);
+    usage.modelCalls += this.inFlight.size;
+    usage.activeWallClockMs = this.activeNow();
+    const hits = budgetVerdicts({
+      usage, consecutiveFailures: 0, now, budgets: this.budget.budgets,
+    }).filter((v) => v.kind === "HARD").filter((v) => v.axis !== "turns");
+    if (!hits.length) this.inFlight.add(runId);
+    return hits;
+  }
+}

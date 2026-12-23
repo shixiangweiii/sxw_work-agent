@@ -43,6 +43,7 @@ export interface SettleInput {
   recoveryItems: RecoveryItem[];
   summary?: string;
   replyTruncated?: boolean;
+  uncollected?: readonly string[];
   /**
    * 第二层（Artifact 级）Verification 的事实（阶段 3 S8，§10.4）。
    *
@@ -57,6 +58,9 @@ export interface SettleInput {
 export function settleOutcome(input: SettleInput): RunOutcome {
   const art = splitArtifactChecks(input.artifactChecks ?? []);
   const gaps = completionGaps(input.completionSignals ?? [], input.artifactChecks ?? []);
+  for (const id of input.uncollected ?? []) {
+    gaps.push({ what: `子任务 ${id} 未收取`, why: "父任务收尾时尚未取得该任务的终态回执。" });
+  }
   if (input.replyTruncated) {
     gaps.push({ what: "模型回复被截断", why: "达到单次输出上限，仅保留已收到的正文。" });
   }

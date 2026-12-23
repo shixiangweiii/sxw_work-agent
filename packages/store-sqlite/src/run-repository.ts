@@ -131,6 +131,14 @@ export class SqliteRunStore implements RunStorePort {
   }
 
   async list(limit = 50): Promise<RunListItem[]> {
+    return this.selectRuns(null, limit);
+  }
+
+  async children(parentRunId: RunId): Promise<RunListItem[]> {
+    return this.selectRuns(parentRunId, -1);
+  }
+
+  private selectRuns(parentRunId: RunId | null, limit: number): RunListItem[] {
     const rows = this.db
       .prepare(
         `SELECT r.run_id, r.run_spec_id, r.task, r.status, r.created_at, r.updated_at,
@@ -140,9 +148,10 @@ export class SqliteRunStore implements RunStorePort {
            FROM runs r
            JOIN run_specs s ON r.run_spec_id = s.run_spec_id
            JOIN agent_spec_snapshots a ON s.agent_spec_content_hash = a.content_hash
+          WHERE json_extract(s.spec_json, '$.origin.parentRunId') IS ?
           ORDER BY r.updated_at DESC, r.rowid DESC LIMIT ?`,
       )
-      .all(limit) as unknown as Array<{
+      .all(parentRunId, limit) as unknown as Array<{
       run_id: string;
       run_spec_id: string;
       workspace_id: string;

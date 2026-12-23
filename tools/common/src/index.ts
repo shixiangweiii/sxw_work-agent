@@ -61,6 +61,7 @@ import {
 import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/ask-user.js";
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
+import { agentToolSnapshot, executeAgentTool, type SubagentChannel } from "./mech/subagents.js";
 import { readFileForVerification, resolveToolPath } from "./fs/fs-common.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
@@ -112,6 +113,8 @@ export {
 } from "./mech/ask-user.js";
 export { declareUnmetDefinition, declareUnmetSnapshot } from "./mech/declare-unmet.js";
 export { updatePlanDefinition, updatePlanSnapshot } from "./mech/update-plan.js";
+export { agentToolDefinition, agentToolSnapshot, type SubagentChannel } from "./mech/subagents.js";
+export { attachmentSnapshot, AttachmentHandler, snapshotAttachment } from "./mech/attachment.js";
 export { htmlToMarkdown, type HtmlToMarkdownResult } from "./net/html-to-markdown.js";
 export { listDirDefinition, listDirSnapshot } from "./fs/list-dir.js";
 export { readFileDefinition, readFileSnapshot } from "./fs/read-file.js";
@@ -180,6 +183,7 @@ export const commonMechanismTools: ToolSnapshot[] = [
    */
   declareUnmetSnapshot,
   updatePlanSnapshot,
+  agentToolSnapshot,
   ...(isSandboxAvailable() ? [manageProcessSnapshot] : []),
 ];
 
@@ -188,6 +192,8 @@ export const commonTools: ToolSnapshot[] = [...commonSceneTools, ...commonMechan
 // ══════════════════════════════════════════════════════════ Handler
 
 export interface CommonToolHandlerDeps {
+  /** 仅父 Run 装配，子 Run 的附件工具独立绑定派生时冻结的文本。 */
+  subagents?: SubagentChannel;
   /**
    * Resource 机制工具用它读取或物化持久化资源。
    *
@@ -226,6 +232,14 @@ export class CommonToolHandler implements ToolHandlerPort {
   async execute(action: PreparedAction, ctx: ToolExecutionContext): Promise<ToolExecutionOutcome> {
     const input = action.normalizedInput as Record<string, unknown>;
     switch (action.toolName) {
+      case "agenttool":
+        return executeAgentTool({
+          action: input["action"],
+          task: input["task"],
+          file: input["file"],
+          agentId: input["agentId"],
+          timeoutMs: input["timeoutMs"],
+        }, action, ctx, this.deps.subagents);
       case "list_dir":
         return executeListDir(
           {

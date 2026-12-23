@@ -33,6 +33,7 @@ import { estimateImageTokens } from "../model/capability/profile-loader.js";
 export interface CompileDeps {
   modelParameters?: ContextFrame["modelParameters"];
   protocol: ModelProtocolPort;
+  signal?: AbortSignal;
   ids: IdGeneratorPort;
   policy: ContextBudgetPolicy;
   systemPrompt: string;
@@ -43,6 +44,7 @@ export interface CompileDeps {
   historyOmitted?: number;
   summaryOnly?: boolean;
   pendingJobIds?: string[];
+  pendingAgentIds?: RunId[];
   turn?: number;
   consecutiveNoGain?: number;
   retryTurn?: number;
@@ -151,7 +153,7 @@ async function compileMeasured(
   // ① 首次成帧（ADR-0013：成帧之后、计数之前装上活跃图像 —— 计数必须看见它们）
   let frame = buildFrame(working, deps);
   await attachLiveImages(frame, deps);
-  let count = await deps.protocol.countTokens(frame);
+  let count = await deps.protocol.countTokens(frame, deps.signal);
 
   // 重试可能临时放大输出预留。端点总窗口和本地输入上限各自生效，只扣一次。
   const window = deps.protocol.profile.limits?.maxContextTokens;
@@ -256,6 +258,9 @@ async function compileMeasured(
                   `[已压缩] 整体移出了 ${result.dropped.length} 条较早消息，` +
                   `其中 ${removedToolResults} 条工具结果可恢复；协议单元没有拆分。` +
                   `恢复索引：${index.reference.ref}。可用 read_resource 按需查看索引与对应资源。` +
+                  (deps.pendingAgentIds?.length
+                    ? `尚未收取的子任务编号为 ${deps.pendingAgentIds.join("、")}。用原编号查询，勿重复派生。`
+                    : "") +
                   (rotate
                     ? "本次从检查点继续，保留原用户要求和插话。先核对近期观察再按需取回，避免重做。" +
                       "历史回执不代表操作已成功或已经授权。不得重复已完成的写入或重试被拒的操作。" +
@@ -294,7 +299,7 @@ async function compileMeasured(
       try {
         frame = buildFrame(working, deps);
         await attachLiveImages(frame, deps);
-        count = await deps.protocol.countTokens(frame);
+        count = await deps.protocol.countTokens(frame, deps.signal);
         diagnostic.measured(count);
         // 可裁剪的证据摘录过大时再尝试一次小摘要。不能通过裁剪用户输入、技能或未决状态来达标。
         if (rotate && summary?.checkpointObservations && count.tokens > deps.policy.compactTargetTokens &&
@@ -306,7 +311,7 @@ async function compileMeasured(
           const retryMessages = [smaller, ...result.kept];
           const retry = buildFrame(retryMessages, deps);
           await attachLiveImages(retry, deps);
-          const retryCount = await deps.protocol.countTokens(retry);
+          const retryCount = await deps.protocol.countTokens(retry, deps.signal);
           if (retryCount.tokens < count.tokens) {
             count = retryCount;
             frame = retry;
@@ -347,7 +352,7 @@ async function compileMeasured(
     if (count.tokens < inputLimit) {
       const candidate = buildFrame([...working, pressure.notice], deps);
       await attachLiveImages(candidate, deps);
-      const withNotice = await deps.protocol.countTokens(candidate);
+      const withNotice = await deps.protocol.countTokens(candidate, deps.signal);
       noticeCount = withNotice;
       // 不能让本来未触发压缩的帧因附加提示越过软限却没有决策事件。
       if (withNotice.tokens <= inputLimit && (attempted || withNotice.tokens < deps.policy.softInputLimitTokens)) {
