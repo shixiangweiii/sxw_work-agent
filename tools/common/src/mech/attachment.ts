@@ -39,12 +39,15 @@ function excluded(target: string, paths: readonly string[]): boolean {
 /** 仅在派生阶段打开一次源文件。之后即使文件被替换，子任务与恢复过程也只读快照。 */
 export async function snapshotAttachment(
   root: string, file: string, excludedPaths: readonly string[],
+  assertPath?: (target: string) => void,
 ): Promise<Attachment> {
   try {
     if (!file.trim() || isAbsolute(file) || file.split(sep).includes("..") || /[\x00-\x1f]/u.test(file)) {
       throw new Error();
     }
     const target = resolve(realpathSync(root), file);
+    // 装配可进一步收窄读取范围。对实际打开的绝对路径校验，不能取代附件本身的检查。
+    assertPath?.(target);
     if (excluded(target, excludedPaths) || realpathSync(target) !== target) throw new Error();
     const before = lstatSync(target);
     if (!before.isFile() || before.nlink !== 1 || before.size > MAX_BYTES) throw new Error();

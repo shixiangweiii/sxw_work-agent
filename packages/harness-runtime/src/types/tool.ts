@@ -274,9 +274,7 @@ export interface ToolDefinition {
    * `edit_file` 承载。这段历史留在这里，因为它说明了这类偏移的形状：
    * 它藏在一个布尔字段里，不会报错，只会让研究问题的数据悄悄失真。
    *
-   * 注意决 6 只把「分支二 vs 分支三」挪到了 Action 级事实 ——
-   * 「分支一 vs 其余」至今仍由 `idempotency.isIdempotent` 这个**静态声明**
-   * 决定。所以那个字段必须是事实，不能是为了测量而写的。
+   * 幂等只说明连续执行两次的效果。若中途有其他写入，仍需按声明检查外部状态。
    *
    * 【定】声明它**不等于**崩溃后一定观察得了。真正的判据是 Action 级事实
    * （transcript 里那条 `ACTION_FACT`），不是这里。这个字段只说明
@@ -343,12 +341,11 @@ export interface ToolDefinition {
 /**
  * 崩溃后观察的声明。
  *
- * 【定】只剩 `requiresPreFingerprint` 一个字段 —— 它是 §18.2 分支二判定的
- * 合取项之一，有真实读取点。此前还有一个 `kind`（TARGET_EXISTS /
- * TARGET_CONTENT_HASH / TARGET_APPEND_TAIL），两个 Verifier 都按
- * `action.toolName` 分支，谁都没读过它。
+ * 依赖可变外部目标的幂等写也可能覆盖离线修改。恢复前按工具声明先观察。
  */
 export interface RecoveryObservationDescriptor {
+  /** 未配对时只回读目标，禁止借幂等声明重发。观察无结论时交用户核实。 */
+  observeBeforeRetry?: true;
   /**
    * 观察是否**必须**有执行前指纹才成立。
    *
@@ -469,6 +466,8 @@ export type ApprovalDecider = (action: PreparedAction) => Promise<ApprovalDecisi
 // ───────────────────────────────────────────────────── Verification
 
 export interface VerificationResult {
+  /** 仅用于识别「明确未启动、后来又按相同参数验证通过」的可重复操作。 */
+  obligationKey?: string;
   id: string;
   actionId: ActionId;
   mode: VerificationDescriptor["mode"];

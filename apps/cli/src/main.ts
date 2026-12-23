@@ -10,7 +10,7 @@
  *   npm run dev -- --task "统计 ./notes 下有几个文件，写一份 summary.txt"
  *   npm run dev -- --list-runs
  *   npm run dev -- --resume run_xxx
- *   npm run dev -- --resume run_xxx --recovery-decision CONTINUE --recovery-note "已人工确认"
+ *   npm run dev -- --resume run_xxx --recovery-checkpoint recovery_xxx --recovery-decision CONTINUE --recovery-note "已人工确认"
  */
 
 import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
@@ -22,21 +22,32 @@ import type {
   BudgetDecision,
   ApprovalDecision,
   PreparedAction,
+  RecoveryItem,
+  ResumeOptions,
   RunEvent,
   RunSpec,
   RunId,
+  StartResult,
   TraceSinkPort,
   TranscriptEntry,
 } from "@workagent/harness-runtime";
 import {
   NullTraceSink,
   asId,
+  assertResumeExecutionPrivilegeMatches,
+  assertResumeWorkspaceMatches,
+  budgetSnapshot,
+  executionPrivilegeOf,
+  isLocalStop,
   readBudgetLimits,
+  readBudgetState,
+  readRecoveryDecisions,
   readRunFacts,
+  stopPausedRun,
 } from "@workagent/harness-runtime";
 import type { ExecutionPrivilege } from "@workagent/harness-runtime";
-import { SqliteRunStore, openDb } from "@workagent/store-sqlite";
-import type { HandoffChannel, QuestionChannel } from "@workagent/tools-common";
+import { SqliteArtifactStore, SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
+import { diskDeliveryCheck, type HandoffChannel, type QuestionChannel } from "@workagent/tools-common";
 import { connectMcpServers } from "@workagent/tools-mcp";
 import {
   HelperDriver,
@@ -121,6 +132,7 @@ interface Args {
   dbPath: string;
   runId: string;
   recoveryDecision: "CONTINUE" | "ABORT" | undefined;
+  recoveryCheckpointId: string | undefined;
   recoveryNote: string | undefined;
   /**
    * P1-1：官方入口终于能选端点了。
@@ -161,8 +173,9 @@ interface Args {
   computer: ComputerUseConfig;
 }
 
+const recoveryFlags = ["recovery-checkpoint", "recovery-decision", "recovery-note"];
 const cliFlags = {
-  valueFlags: ["thinking-effort", ...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", "recovery-decision", "recovery-note"],
+  valueFlags: ["thinking-effort", ...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", ...recoveryFlags],
   switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
   help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
     "  --thinking-effort off|low|high|max  新任务思考档位（支持时默认 high）\n" +
@@ -184,7 +197,7 @@ function assertModeArgs(argv: string[], mode: Mode): void {
     ],
     resume: [
       ...common, "meeting",
-      ...RESUME_BUDGET_FLAGS, "failure-guard", "resume", "trace", "no-trace", "recovery-decision", "recovery-note",
+      ...RESUME_BUDGET_FLAGS, "failure-guard", "resume", "trace", "no-trace", ...recoveryFlags,
       "computer-allow-browsers", ...RUN_VALUE_FLAGS,
     ],
   };
@@ -200,6 +213,13 @@ function assertModeArgs(argv: string[], mode: Mode): void {
   }
   if (supplied.has("recovery-note") && !supplied.has("recovery-decision")) {
     throw new Error("--recovery-note 必须与 --recovery-decision 一起使用。");
+  }
+  if (supplied.has("recovery-checkpoint") !== supplied.has("recovery-decision") ||
+      (supplied.has("recovery-checkpoint") && !argValue(argv, "recovery-checkpoint")?.trim())) {
+    throw new Error("--recovery-checkpoint 和 --recovery-decision 必须一起使用。请先用 --resume 查看待核实项。");
+  }
+  for (const name of [...recoveryFlags, ...RESUME_BUDGET_FLAGS]) {
+    if (argv.indexOf("--" + name) !== argv.lastIndexOf("--" + name)) throw new Error("--" + name + " 不可重复指定。");
   }
 }
 
@@ -259,7 +279,8 @@ function parseArgs(argv: string[]): Args {
     trace: argv.includes("--no-trace") ? undefined : (get("trace") ?? true),
     dbPath: resolveDbPath(workspace, get("db")),
     runId: resumeId ?? "",
-    recoveryDecision: decision as Args["recoveryDecision"],
+    recoveryCheckpointId: get("recovery-checkpoint"),
+    recoveryDecision: decision,
     recoveryNote: get("recovery-note"),
     endpoint,
     thinkingEffort: get("thinking-effort"),
@@ -644,7 +665,8 @@ async function listRuns(dbPath: string): Promise<void> {
         ].join(" "),
       );
       for (const child of await store.children(r.runId)) {
-        console.log(`  ↳ 子 Agent ${child.runId}  ${child.status}  ${preview(child.task)}`);
+        const state = child.status === "PAUSED" ? "PAUSED（等待父任务接续）" : child.status;
+        console.log(`  ↳ 子 Agent ${child.runId}  ${state}  ${preview(child.task)}`);
       }
     }
     console.log(
@@ -672,6 +694,146 @@ function recoveryCommand(argv: string[], runId: string): string | undefined {
   return parts.map((s) => /^[a-zA-Z0-9_./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'").join(" ");
 }
 
+function resumeOptions({ budgetDecision, recoveryCheckpointId, recoveryDecision, recoveryNote }: Args): ResumeOptions {
+  return { budgetDecision, recoveryCheckpointId, recoveryDecision, recoveryNote };
+}
+
+function showRecovery(
+  args: Args, argv: string[], runId: string, checkpointId: string, items: RecoveryItem[],
+): void {
+  console.log("需要人工核实的检查点 " + forTerminal(checkpointId));
+  for (const item of items) {
+    const label = [item.what, item.sideEffectState, item.toolCallId, item.actionId, item.jobId].filter(Boolean).join(" · ");
+    console.log("  - " + forTerminal(label));
+  }
+  const command = recoveryCommand(argv, runId);
+  if (args.dbPath === ":memory:") {
+    console.log("本次使用内存库，退出后无法续跑。请直接核对外部状态，勿重复提交。");
+  } else if (!command || !/^[A-Za-z0-9_.-]+$/.test(checkpointId)) {
+    console.log("参数无法安全显示。请在原入口使用 --resume、--recovery-checkpoint 和 --recovery-decision。");
+  } else {
+    const base = command + " --recovery-checkpoint " + checkpointId;
+    console.log("人工核实后可以继续执行，也可停止并保留未确认项。说明仅保存在本地历史和 Trace 中。");
+    console.log(`  ${base} --recovery-decision CONTINUE --recovery-note "..."`);
+    console.log("  " + base + " --recovery-decision ABORT");
+  }
+}
+
+// 在启动旧工具前读出用户需要核实的那一批，不能替一条只带决策的命令自动补最新 ID。
+// 提示与授权可能跨进程，真正消费检查点时 Runtime 还会校验状态、ID 和日志序号。
+async function prepareResume(
+  args: Args, argv: string[], stdin: StdinChannel, signal: AbortSignal,
+): Promise<RunSpec | undefined> {
+  const runId = asId<RunId>(args.runId);
+  const missing = "找不到 Run " + runId + "。用 --list-runs 看看库里有什么。";
+  if (!existsSync(args.dbPath)) throw new Error(missing);
+  const db = openDb({ path: args.dbPath });
+  try {
+    const runs = new SqliteRunStore(db);
+    const frozen = await runs.getRunSpec(runId);
+    const status = await runs.getStatus(runId);
+    if (!frozen || !status) throw new Error(missing);
+    if (frozen.origin.kind === "SUBAGENT") {
+      throw new Error(`子 Agent 由父任务管理，请使用 --resume ${frozen.origin.parentRunId}。`);
+    }
+    assertResumeWorkspaceMatches(frozen.workspace, args.workspace);
+    assertResumeExecutionPrivilegeMatches(executionPrivilegeOf(frozen.agentSpec), args.sandbox);
+    const entries = await new SqliteTranscriptStore(db).readForInspection(runId);
+    const facts = readRunFacts(entries);
+    if (!facts) throw new Error("缺少初始运行事实，无法安全恢复。");
+    console.log(`resume   : ${runId}（上次状态 ${status}，已跑 ${facts.turnCount} 轮）`);
+    for (const item of readRecoveryDecisions(entries)) {
+      console.log("核实记录 · " + forTerminal([new Date(item.at).toLocaleString(), item.recoveryCheckpointId,
+        item.decision, item.items.map((i) => i.what).join("、"), item.note].filter(Boolean).join(" · ")));
+    }
+    const budget = budgetSnapshot(readBudgetState(frozen, entries), facts, Date.now());
+    console.log("budget   : " + budget.policy.mode + " · 启动时冻结的预算及已批准的增量（第 " +
+      budget.revision + " 次调整）" +
+      budget.axes.map((a) => a.axis + " " + a.used + "/" + (a.limit ?? "不限")).join("，"));
+    if (!args.recoveryDecision && !args.budgetDecision) {
+      if (status === "RECOVERY_REQUIRED") {
+        if (!facts.recoveryCheckpointId || !facts.recoveryItems.length) throw new Error("缺少核实检查点或待核实项。");
+        showRecovery(args, argv, runId, facts.recoveryCheckpointId, facts.recoveryItems);
+        return;
+      }
+      if (status === "BUDGET_REQUIRED") {
+        if (!budget.checkpoint) throw new Error("缺少预算检查点。");
+        args.budgetDecision = await requestBudget(budget, recoveryCommand(argv, runId), stdin, signal);
+        if (!args.budgetDecision) return;
+      }
+    }
+    // 更换日常默认模型不应改变恢复目标。显式指定端点仍由 Runtime 检查冻结身份。
+    const original = endpointChoices.find((name) =>
+      ENDPOINT_SELECTIONS[name].endpointId === frozen.agentSpec.model.endpointId);
+    if (original && !argv.includes("--endpoint")) args.endpoint = original;
+    return frozen;
+  } finally {
+    db.close();
+  }
+}
+
+async function finishSegment(
+  args: Args, argv: string[], runId: string, { terminal, outcome }: StartResult,
+  entries: TranscriptEntry[], fileSink?: FileTraceSink,
+): Promise<void> {
+  finishRendering();
+  console.log(`\n${"─".repeat(60)}`);
+  console.log(`RunId   : ${runId}`);
+  console.log(`Terminal: ${terminal.reason}`);
+  // 等待预算或外部核实时尚未结算。
+  console.log(`Outcome : ${outcome?.kind ?? "（未结算：Run 停在非终态）"}`);
+  // R-7：kind 只说了「算不算成功」，summary 才说了「究竟发生了什么」。
+  // 少了这一行，模型明确拒绝任务的那种 Run，用户看到的只有一个 SUCCESS。
+  if (outcome?.summary) {
+    console.log(`Summary : ${forTerminal(outcome.summary)}`);
+  }
+  const pendingUsage = readLastBudget(entries)?.unconfirmedModelCalls;
+  if (pendingUsage) console.log(`有 ${pendingUsage} 次模型请求用量未确认，已计入调用次数。`);
+  if (outcome?.compensated?.length) console.log(`已核验补做 ${outcome.compensated.length} 项，原未启动记录仍保留。`);
+  if (terminal.reason === "RECOVERY_REQUIRED") {
+    showRecovery(args, argv, runId, terminal.recoveryCheckpointId, terminal.recoveryItems);
+  }
+  if (outcome && outcome.incompleteItems.length > 0) {
+    console.log("未完成项：");
+    for (const i of outcome.incompleteItems) console.log(`  - ${i.what}：${i.why}`);
+  }
+  if (outcome && outcome.recoveryItems.length > 0) {
+    console.log("状态未知项（需人工确认）：");
+    for (const i of outcome.recoveryItems) console.log(`  - ${forTerminal(i.what)}（${i.sideEffectState}）`);
+  }
+
+  console.log(`transcript: ${entries.length} 条`);
+
+  /**
+   * footer 把「跑完之后的事实」补进 artifact：终止原因、outcome、以及从
+   * transcript 的 RUN_META 读回的预算使用。
+   *
+   * 为什么预算要从 transcript 读而不是从事件流里凑：事件流里的 usage 是逐次的，
+   * 累计量的权威副本在 RUN_META 里（A-7 之后就是这样）。凑出来的数和权威副本
+   * 万一对不上，事后没人分得清哪个是对的。
+   */
+  if (fileSink) {
+    fileSink.finish({
+      terminal,
+      outcome: outcome ?? null,
+      transcriptEntries: entries.length,
+      /**
+       * transcript 条目占用的序号（D-2 的可核对形态）。
+       *
+       * 事件不落 transcript，所以事件流里会有空洞；把 transcript 这一侧的号
+       * 也写进 artifact，两条轨道就能只凭这一个文件对齐 ——
+       * 空洞应当恰好被这个列表填满，既不重号也不缺号。
+       */
+      transcriptSequences: entries.map((e) => e.sequence),
+      budgetUsage: readLastBudget(entries),
+      finishedAt: new Date().toISOString(),
+    });
+    if (!fileSink.warning) console.log(`trace     : ${fileSink.filePath}`);
+    const traceId = await fileSink.published;
+    if (traceId) console.log("Langfuse  " + traceId);
+  }
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const args = parseArgs(argv);
@@ -685,21 +847,6 @@ async function main(): Promise<void> {
   const newBudget = args.mode === "start" ? executionPlan(
     readExecutionPreferences(preferencesFile), args.budgets, parseBudgetOptions((key) => argValue(argv, key)),
   ).select() : undefined;
-  // 更换日常默认模型不应改变恢复目标。显式指定端点仍由 Runtime 检查冻结身份。
-  if (args.mode === "resume" && existsSync(args.dbPath)) {
-    const lookup = openDb({ path: args.dbPath });
-    try {
-      const frozen = await new SqliteRunStore(lookup).getRunSpec(asId<RunId>(args.runId));
-      if (frozen?.origin.kind === "SUBAGENT") {
-        throw new Error(`子 Agent 由父任务管理，请使用 --resume ${frozen.origin.parentRunId}。`);
-      }
-      const original = endpointChoices.find((name) =>
-        ENDPOINT_SELECTIONS[name].endpointId === frozen?.agentSpec.model.endpointId);
-      if (original && !argv.includes("--endpoint")) args.endpoint = original;
-    } finally {
-      lookup.close();
-    }
-  }
   const elevated = new Set<string>();
   mkdirSync(args.workspace, { recursive: true });
   console.log(`workspace: ${args.workspace}`);
@@ -725,33 +872,7 @@ async function main(): Promise<void> {
   const warn = fullAccessWarning(args.approval, args.sandbox);
   if (warn) console.log(`\x1b[31m⚠️  ${warn}\x1b[0m`);
 
-  /**
-   * computer use（ADR-0013）。开启时先确保 Swift 助手已构建（源码没变就跳过 ——
-   * 重建会让系统授权失效）；助手本身懒启动，第一次截图时才拉起。
-   *
-   * 【定】构建排在**任何资源获取之前**（stdin 通道、MCP 子进程、退出钩子都在它后面），
-   * 2026-10-03 代码评审 CU-R08。它此前排在 MCP 连好之后、清理钩子与 try/finally 之前：
-   * 首次使用缺 swiftc、编译或签名失败时，异常直接落到最外层 catch，已经连上的 MCP 与交互 stdin
-   * 都没人收，命令打完错误就挂在那里。挪到前面，失败时手里什么都还没有，也就没有要清理的东西 ——
-   * 比把它塞进清理范围更稳：后者要求每加一个资源都记得它与构建的先后。
-   * `HelperDriver` 的构造不占资源（懒启动），可以一起挪。
-   */
   let computerDriver: HelperDriver | undefined;
-  if (args.computer.level !== "off") {
-    const built = ensureHelperBuilt({
-      stateDir: resolve(REPO_ROOT, DEFAULT_STATE_DIR),
-      log: (l) => console.log(l),
-    });
-    computerDriver = new HelperDriver({ appPath: built.appPath });
-    console.log(
-      `computer : ${args.computer.level === "control" ? "可截图、可操作" : "只能截图"}` +
-        `（白名单 ${describeAllowlist(args.computer)}；GUI 动作不在沙箱内）`,
-    );
-    if (args.computer.allowBrowsers) {
-      // 一次对用户可见的边界让渡而不打印，等于没通知（与「完全权限」那行红字同一条）。
-      console.log("\x1b[31m⚠️  浏览器已放开给 GUI 操作（--computer-allow-browsers）：页面、标签页标题会进截图发往模型端点，登录态在模型可点范围内。\x1b[0m");
-    }
-  }
   // Ctrl+C 的传播源。审批等待也挂在它上面（U-2）。
   const sigint = new AbortController();
 
@@ -769,14 +890,17 @@ async function main(): Promise<void> {
    * 而通道的插话回调需要 runtime —— 三者成环。用一个可变引用打破它，
    * 而不是把通道拆成两半（拆开就又回到「两个 readline 抢一行」）。
    */
-  let interjectInto: ((runId: string, text: string) => void) | undefined;
+  let interjectInto: ((runId: string, text: string) => string | undefined) | undefined;
   const stdin = new StdinChannel({
     onInterject: (text) => {
       if (!currentRunId || !interjectInto) {
         console.log(`  \x1b[33m还没有正在跑的 Run，这句话没有去处\x1b[0m：${text}`);
         return;
       }
-      interjectInto(currentRunId, text);
+      if (!interjectInto(currentRunId, text)) {
+        console.log("  当前执行段不接收插话，这条消息未排队。");
+        return;
+      }
       console.log(`  \x1b[36m已排队插话\x1b[0m（下一轮编帧时进入上下文）：${text}`);
     },
   });
@@ -839,6 +963,51 @@ async function main(): Promise<void> {
   process.once("exit", () => void (mcpClosed || mcp?.close()));
 
   try {
+    if (args.mode === "resume") {
+      const prepared = await prepareResume(args, argv, stdin, sigint.signal);
+      if (!prepared) return;
+      traceSpec = prepared;
+      if (isLocalStop(args)) {
+        // 一次性执行本地收尾，旧 DWS、MCP、桌面助手和模型都无需启动。
+        const db = openDb({ path: args.dbPath });
+        try {
+          const id = asId<RunId>(args.runId);
+          const transcript = new SqliteTranscriptStore(db);
+          const gen = stopPausedRun({
+            workspaceRoot: args.workspace, currentExecutionPrivilege: args.sandbox,
+            ports: {
+              runs: new SqliteRunStore(db), transcript, trace, clock: Date,
+              artifacts: new SqliteArtifactStore(db), deliveryCheck: diskDeliveryCheck(args.workspace),
+            },
+          }, id, resumeOptions(args));
+          let step = await gen.next();
+          while (!step.done) {
+            renderEvent(step.value);
+            step = await gen.next();
+          }
+          await finishSegment(args, argv, id, step.value, await transcript.readAll(id), fileSink);
+        } finally {
+          db.close();
+        }
+        return;
+      }
+    }
+    // 构建失败同样走 finally，释放交互通道。
+    if (args.computer.level !== "off") {
+      const built = ensureHelperBuilt({
+        stateDir: resolve(REPO_ROOT, DEFAULT_STATE_DIR),
+        log: (l) => console.log(l),
+      });
+      computerDriver = new HelperDriver({ appPath: built.appPath });
+      console.log(
+        `computer : ${args.computer.level === "control" ? "可截图、可操作" : "只能截图"}` +
+          `（白名单 ${describeAllowlist(args.computer)}；GUI 动作不在沙箱内）`,
+      );
+      if (args.computer.allowBrowsers) {
+        // 一次对用户可见的边界让渡而不打印，等于没通知（与「完全权限」那行红字同一条）。
+        console.log("\x1b[31m⚠️  浏览器已放开给 GUI 操作（--computer-allow-browsers）：页面、标签页标题会进截图发往模型端点，登录态在模型可点范围内。\x1b[0m");
+      }
+    }
     // DWS 预检、MCP 连接与云配置失败也要释放 readline，否则真终端上已打印错误却不会退出。
     /**
      * 【定】MCP 在 `compose()` **之前**连好，连不上就抛（ADR-0011）。
@@ -965,38 +1134,16 @@ async function main(): Promise<void> {
 
     let runId = args.runId;
     currentRunId = runId;
-    let gen: AsyncGenerator<RunEvent, { terminal: unknown; outcome?: unknown }>;
+    let gen: AsyncGenerator<RunEvent, StartResult>;
 
     if (args.mode === "resume") {
-      const snapshot = await composed.runtime.inspect(asId<RunId>(runId));
-      if (!snapshot) {
-        console.error(`\n找不到 Run ${runId}。用 --list-runs 看看库里有什么。`);
-        process.exitCode = 1;
-        return;
-      }
-      console.log(`resume   : ${runId}（上次状态 ${snapshot.status}，已跑 ${snapshot.turnCount} 轮）`);
-      const frozenSpec = await composed.ports.runs.getRunSpec(asId<RunId>(runId));
-      if (!frozenSpec) throw new Error(`Run ${runId} 有状态但缺少 RunSpec`);
-      traceSpec = frozenSpec;
-      console.log("budget   : " + snapshot.budget.policy.mode + " · 启动时冻结的预算及已批准的增量（第 " +
-        snapshot.budget.revision + " 次调整）" +
-        snapshot.budget.axes.map((a) => a.axis + " " + a.used + "/" + (a.limit ?? "不限")).join("，"));
-      if (snapshot.budget.checkpoint && !args.budgetDecision && !args.recoveryDecision) {
-        args.budgetDecision = await requestBudget(snapshot.budget,
-          args.dbPath === ":memory:" ? undefined : recoveryCommand(argv, runId), stdin, sigint.signal);
-        if (!args.budgetDecision) return;
-      }
-      gen = composed.runtime.resume(asId<RunId>(runId), {
-        ...(args.budgetDecision ? { budgetDecision: args.budgetDecision } : {}),
-        ...(args.recoveryDecision ? { recoveryDecision: args.recoveryDecision } : {}),
-        ...(args.recoveryNote ? { recoveryNote: args.recoveryNote } : {}),
-      }) as typeof gen;
+      gen = composed.runtime.resume(asId<RunId>(runId), resumeOptions(args));
     } else {
       console.log();
       const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget, thinkingEffort: args.thinkingEffort });
       if (spec.agentSpec.model.parameters.thinkingEffort) console.log("思考档位 " + spec.agentSpec.model.parameters.thinkingEffort);
       traceSpec = spec;
-      gen = composed.runtime.start(spec) as typeof gen;
+      gen = composed.runtime.start(spec);
     }
 
     // Ctrl+C → cancel。单个 AbortController 传播到所有 Port（V05 §9.1）。
@@ -1018,85 +1165,9 @@ async function main(): Promise<void> {
         renderEvent(e);
         r = await gen.next();
       }
-      finishRendering();
-
-      const { terminal, outcome } = r.value as {
-        terminal: { reason: string; recoveryItems?: Array<{ what: string; sideEffectState: string }> };
-        outcome?: {
-          kind: string;
-          summary?: string;
-          incompleteItems: Array<{ what: string; why: string }>;
-          recoveryItems: Array<{ what: string; sideEffectState: string }>;
-        };
-      };
-
-      console.log(`\n${"─".repeat(60)}`);
-      console.log(`RunId   : ${runId}`);
-      console.log(`Terminal: ${terminal.reason}`);
-      // 等待预算或外部核实时尚未结算。
-      console.log(`Outcome : ${outcome?.kind ?? "（未结算：Run 停在非终态）"}`);
-      // R-7：kind 只说了「算不算成功」，summary 才说了「究竟发生了什么」。
-      // 少了这一行，模型明确拒绝任务的那种 Run，用户看到的只有一个 SUCCESS。
-      if (outcome?.summary) {
-        console.log(`Summary : ${outcome.summary}`);
-      }
-      if (terminal.reason === "RECOVERY_REQUIRED") {
-        console.log("需要人工确认后才能继续：");
-        for (const i of terminal.recoveryItems ?? []) console.log(`  - ${forTerminal(i.what)}（${i.sideEffectState}）`);
-        const command = recoveryCommand(argv, runId);
-        if (args.dbPath === ":memory:") {
-          console.log("本次使用内存库，退出后无法续跑。请直接核对外部状态，勿重复提交。");
-        } else if (!command) {
-          console.log("参数包含无法安全显示的字符。请核实外部状态后使用原入口和配置，指定 --resume 和 --recovery-decision。");
-        } else {
-          console.log(
-            `\n人工确认外部状态后，带决策继续：\n` +
-              `  ${command} --recovery-decision CONTINUE --recovery-note "..."\n` +
-              `  ${command} --recovery-decision ABORT`,
-          );
-        }
-      }
-      if (outcome && outcome.incompleteItems.length > 0) {
-        console.log("未完成项：");
-        for (const i of outcome.incompleteItems) console.log(`  - ${i.what}：${i.why}`);
-      }
-      if (outcome && outcome.recoveryItems.length > 0) {
-        console.log("状态未知项（需人工确认）：");
-        for (const i of outcome.recoveryItems) console.log(`  - ${i.what}（${i.sideEffectState}）`);
-      }
-
       const entries = await composed.ports.transcript.readAll(asId<RunId>(runId));
-      console.log(`transcript: ${entries.length} 条`);
-
-      /**
-       * footer 把「跑完之后的事实」补进 artifact：终止原因、outcome、以及从
-       * transcript 的 RUN_META 读回的预算使用。
-       *
-       * 为什么预算要从 transcript 读而不是从事件流里凑：事件流里的 usage 是逐次的，
-       * 累计量的权威副本在 RUN_META 里（A-7 之后就是这样）。凑出来的数和权威副本
-       * 万一对不上，事后没人分得清哪个是对的。
-       */
-      if (fileSink) {
-        fileSink.finish({
-          terminal,
-          outcome: outcome ?? null,
-          transcriptEntries: entries.length,
-          /**
-           * transcript 条目占用的序号（D-2 的可核对形态）。
-           *
-           * 事件不落 transcript，所以事件流里会有空洞；把 transcript 这一侧的号
-           * 也写进 artifact，两条轨道就能只凭这一个文件对齐 ——
-           * 空洞应当恰好被这个列表填满，既不重号也不缺号。
-           */
-          transcriptSequences: entries.map((e) => e.sequence),
-          budgetUsage: readLastBudget(entries),
-          finishedAt: new Date().toISOString(),
-        });
-        if (!fileSink.warning) console.log(`trace     : ${fileSink.filePath}`);
-        const traceId = await fileSink.published;
-        if (traceId) console.log("Langfuse  " + traceId);
-      }
-      if (terminal.reason !== "BUDGET_REQUIRED") break;
+      await finishSegment(args, argv, runId, r.value, entries, fileSink);
+      if (r.value.terminal.reason !== "BUDGET_REQUIRED") break;
       elevated.delete(runId);
       const snapshot = await composed.runtime.inspect(asId<RunId>(runId));
       if (!snapshot?.budget.checkpoint) break;
@@ -1253,7 +1324,7 @@ const forTerminal = stripUnsafeDisplayChars;
  * 用 readRunFacts() 而不是在这里重新解析 —— 判别键（RUN_FACTS_META_KIND）
  * 是 Runtime 的知识，CLI 复制一份就会在 schema 变化时悄悄读到旧格式。
  */
-function readLastBudget(entries: TranscriptEntry[]): unknown {
+function readLastBudget(entries: TranscriptEntry[]) {
   return readRunFacts(entries)?.budgetUsage ?? null;
 }
 

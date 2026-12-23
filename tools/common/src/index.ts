@@ -24,9 +24,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import type {
   ObservationResult,
+  ObservedEffect,
   PreparedAction,
   ToolExecutionContext,
   ToolExecutionOutcome,
@@ -36,12 +37,12 @@ import type {
   VerificationResult,
 } from "@workagent/harness-runtime";
 import { makeError } from "@workagent/harness-runtime";
-import { editFileSnapshot, executeEditFile, verifyEditFile } from "./fs/edit-file.js";
+import { editFileSnapshot, executeEditFile, planEdit, verifyEditFile } from "./fs/edit-file.js";
 import { executeListDir, listDirSnapshot } from "./fs/list-dir.js";
 import { executeReadFile, readFileSnapshot } from "./fs/read-file.js";
 import { executeSearch, searchSnapshot } from "./fs/search.js";
 import { executeStat, statSnapshot } from "./fs/stat.js";
-import { executeWriteFile, verifyWriteFile, writeFileSnapshot } from "./fs/write-file.js";
+import { executeWriteFile, verifyWriteFile, writeEvidence, writeFileSnapshot } from "./fs/write-file.js";
 import { executeNow, nowSnapshot } from "./time/now.js";
 import { executeFetchUrl, fetchUrlSnapshot } from "./net/fetch-url.js";
 import type { FetchTransport } from "./net/fetch-url.js";
@@ -62,13 +63,15 @@ import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/as
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
 import { agentToolSnapshot, executeAgentTool, type SubagentChannel } from "./mech/subagents.js";
-import { readFileForVerification, resolveToolPath } from "./fs/fs-common.js";
+import { isInsideWorkspace, readFileForVerification, resolveToolPath } from "./fs/fs-common.js";
+import { artifactKindOf } from "./artifact-checks/index.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
 export * from "./fs/fs-common.js";
 export * from "./fs/read-guard.js";
 export * from "./net/url-guard.js";
 export * from "./artifact-checks/index.js";
+export { diskDeliveryCheck } from "./artifact-checks/recheck.js";
 export {
   fetchUrlDefinition,
   fetchUrlSnapshot,
@@ -239,6 +242,7 @@ export class CommonToolHandler implements ToolHandlerPort {
           file: input["file"],
           agentId: input["agentId"],
           timeoutMs: input["timeoutMs"],
+          resolution: input["resolution"],
         }, action, ctx, this.deps.subagents);
       case "list_dir":
         return executeListDir(
@@ -486,7 +490,6 @@ export class CommonToolHandler implements ToolHandlerPort {
  * 漏掉 `observePre` 的后果不是「少一个观察」，是 **§18.2 分支二的工具
  * 全部静默退化成分支三** —— 前置指纹拍不到 → 崩溃后一律判「观察不了」
  * → 全部落进 RECOVERY_REQUIRED。没有任何报错，盘上也看不出来。
- * `edit_file` 是本批唯一天然落在分支二的场景工具，所以这条第一次真正生效。
  */
 export interface CommonVerifierOptions {
   /**
@@ -496,6 +499,8 @@ export interface CommonVerifierOptions {
    * 同一个 `edit_file` 就从分支二掉到分支三，而工具声明一个字没改。
    */
   recoveryObservationEnabled?: boolean;
+  /** 物化只需在执行前读取不可变资源元数据，文件内容和二进制不进指纹。 */
+  resources?: Pick<ResourceStorePort, "getMetadata">;
 }
 
 /**
@@ -515,61 +520,57 @@ export class CommonVerifier implements VerificationPort {
     ctx: ToolExecutionContext,
   ): Promise<ObservationResult | undefined> {
     if (this.opts.recoveryObservationEnabled === false) return undefined;
-    if (!OBSERVED_TOOLS.has(action.toolName)) return undefined;
-    const path = String((action.normalizedInput as Record<string, unknown>)["path"] ?? "");
-    if (!path) return undefined;
-    return snapshotFile(resolveToolPath(ctx.workspaceRoot, path), ctx);
+    const before = await snapshotFile(action, ctx);
+    if (!before) return undefined;
+    const input = action.normalizedInput as Record<string, string>;
+    let expectedSha256: string | undefined;
+    if (action.toolName === "write_file") {
+      expectedSha256 = sha256(Buffer.from(input.content!, "utf8"));
+    } else if (action.toolName === "edit_file" && before.content) {
+      const { updated } = planEdit(before.content.toString("utf8"), input.old_string!, input.new_string!);
+      // 非唯一匹配没有可认领的目标。旧文件变成任意其他内容都应暂停核实。
+      if (updated !== undefined) expectedSha256 = sha256(Buffer.from(updated, "utf8"));
+    } else if (action.toolName === "materialize_resource" &&
+        (input.artifact_role === "DELIVERABLE" || input.artifact_role === "INTERMEDIATE")) {
+      expectedSha256 = (await this.opts.resources?.getMetadata(input.ref!))?.contentHash;
+    }
+    if (!expectedSha256) return undefined;
+    return { fingerprint: { ...before.fingerprint, expectedSha256 }, at: Date.now() };
   }
 
   async observePost(
     action: PreparedAction,
     ctx: ToolExecutionContext,
     pre: unknown,
-  ): Promise<{ applied: boolean; detail: string } | undefined> {
-    const input = action.normalizedInput as Record<string, unknown>;
-    const path = String(input["path"] ?? "");
-    if (!path) return undefined;
-    const now = await snapshotFile(resolveToolPath(ctx.workspaceRoot, path), ctx);
-    // 【定】读不了 ≠ 不存在。给不出结论就返回 undefined，降级到分支三。
+  ): Promise<ObservedEffect | undefined> {
+    if (!isWriteFingerprint(pre)) return undefined;
+    const now = await snapshotFile(action, ctx);
     if (!now) return undefined;
-    const cur = now.fingerprint as unknown as FileFingerprint;
-    const p = pre as FileFingerprint | undefined;
-
-    if (action.toolName === "write_file") {
-      /**
-       * 覆盖写是**绝对**操作：目标内容 == 计划内容就说明它发生过，
-       * 不需要起始状态。所以这里不依赖 pre。
-       */
-      const planned = String(input["content"] ?? "");
-      if (!cur.exists) return { applied: false, detail: "目标不存在 —— 那次写入没有发生" };
-      const same = cur.sha256 === sha256(Buffer.from(planned, "utf8"));
-      return same
-        ? { applied: true, detail: "目标内容与计划内容一致 —— 那次写入确实发生了" }
-        : { applied: false, detail: "目标内容与计划内容不一致 —— 那次写入没有完成" };
-    }
-
-    if (action.toolName === "edit_file") {
-      /**
-       * 替换是**相对**操作：没有起始指纹就判不出来。
-       *
-       * 【定】这里返回 undefined 而不是猜一个答案。`edit_file` 声明了
-       * `requiresPreFingerprint: true`，Runtime 本来就不会把没指纹的它
-       * 归进分支二 —— 但万一走到了，「不知道」必须如实说。
-       */
-      if (!p) return undefined;
-      if (p.exists && cur.exists && p.sha256 === cur.sha256) {
+    const input = action.normalizedInput as Record<string, string>;
+    const path = input.path!;
+    // 先比预期结果。重复写入相同字节时，前态也等于目标，仍能确认用户所需状态。
+    if (now.content && now.fingerprint.sha256 === pre.expectedSha256) {
+      const reached = { applied: true, detail: `文件 ${path} 与预期结果逐字节一致，未重新写入` };
+      if (action.toolName === "write_file") {
+        return { ...reached, ...writeEvidence({ path, content: input.content!, artifact_role: input.artifact_role }) };
+      }
+      if (action.toolName === "materialize_resource") {
+        const role = input.artifact_role;
+        if (role !== "DELIVERABLE" && role !== "INTERMEDIATE") return undefined;
         return {
-          applied: false,
-          detail: `文件内容与执行前完全一致（${cur.bytes} bytes）—— 那次替换没有发生`,
+          ...reached,
+          artifact: {
+            logicalId: path, path, role, kind: artifactKindOf(path), content: now.content,
+            sourceResourceRef: input.ref, ...(pre.exists ? { replacedBytes: pre.bytes } : {}),
+          },
         };
       }
-      return {
-        applied: true,
-        detail: `文件已变化（${p.bytes} → ${cur.bytes} bytes）—— 那次替换确实发生了`,
-      };
+      return reached;
     }
-
-    return undefined;
+    if (pre.exists === now.fingerprint.exists && pre.sha256 === now.fingerprint.sha256) {
+      return { applied: false, detail: `文件 ${path} 与执行前状态一致，未达到预期结果，未重放写入` };
+    }
+    return { applied: null, detail: `文件 ${path} 与执行前和预期结果都不同，已保留现状，请核对离线修改` };
   }
 
   async verify(
@@ -642,24 +643,32 @@ export interface FileFingerprint {
   sha256: string;
 }
 
-/**
- * 拍一张文件指纹。
- *
- * 【定】只有 ENOENT 才是「目标不存在」。其余读错误（EACCES、EISDIR、ELOOP）
- * 说的都是「我看不了」，不是「它没有」—— 两者在恢复判定里的结论完全相反，
- * 混在一起会得到一个自信的错误答案。看不了就返回 undefined。
- */
-async function snapshotFile(target: string, ctx: ToolExecutionContext): Promise<ObservationResult | undefined> {
+function isWriteFingerprint(value: unknown): value is FileFingerprint & { expectedSha256: string } {
+  if (!value || typeof value !== "object") return false;
+  const f = value as Partial<FileFingerprint & { expectedSha256: string }>;
+  const validHash = (s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+  return validHash(f.expectedSha256) && typeof f.exists === "boolean" && Number.isSafeInteger(f.bytes) &&
+    (f.exists ? validHash(f.sha256) && f.bytes! >= 0 : f.sha256 === "" && f.bytes === 0);
+}
+
+/** 只有 ENOENT 才能证明不存在。恢复时路径可能被换为越界链接，读回也须遵守冻结边界。 */
+async function snapshotFile(
+  action: PreparedAction, ctx: ToolExecutionContext,
+): Promise<{ fingerprint: FileFingerprint; content?: Buffer } | undefined> {
+  if (!OBSERVED_TOOLS.has(action.toolName)) return undefined;
+  const path = (action.normalizedInput as Record<string, string>).path;
+  if (!path || ctx.signal.aborted) return undefined;
+  const target = resolveToolPath(ctx.workspaceRoot, path);
+  if ((ctx.executionPrivilege !== "UNRESTRICTED" || action.toolName === "materialize_resource") &&
+      !isInsideWorkspace(ctx.workspaceRoot, target)) return undefined;
   try {
-    const buf = await readFileForVerification(target, ctx);
-    return {
-      fingerprint: { exists: true, bytes: buf.byteLength, sha256: sha256(buf) },
-      at: Date.now(),
-    };
+    // 离线时目标可能被换成管道或设备。不要在恢复回读时等待其他写入者。
+    if (!(await stat(target)).isFile()) return undefined;
+    const content = await readFileForVerification(target, ctx);
+    return { fingerprint: { exists: true, bytes: content.byteLength, sha256: sha256(content) }, content };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      // 「本来没有」同样是一个有效的起始状态。
-      return { fingerprint: { exists: false, bytes: 0, sha256: "" }, at: Date.now() };
+      return { fingerprint: { exists: false, bytes: 0, sha256: "" } };
     }
     return undefined;
   }

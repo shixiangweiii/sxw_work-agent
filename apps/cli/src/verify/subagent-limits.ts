@@ -88,7 +88,7 @@ function open(name: string) {
         }
       }
       const usage = child ? makeUsage(47, 23, 3) : makeUsage(13, 7, 2);
-      const text = child ? "结".repeat(4_100) : "父答复";
+      const text = child ? "结".repeat(name === "summary" ? 4_100 : 40) : "父答复";
       return yield* new ScriptedModelPort([{ text, reasoning: "测试", toolCalls, interrupted: signal.aborted }], undefined, 0, usage)
         .invoke(request, signal, observer);
     },
@@ -130,7 +130,7 @@ async function summary() {
     const after = (await resume.facts(id)).budgetUsage;
     const limit = resume.requests[0]?.max_tokens;
     fact("暂停用量 / 总结授权 / 最终计费输入", [prior.budgetUsage.outputTokens, limit, after.billedInputTokens]);
-    // F1 把恢复时 this.parent[key] -= ... 的减法改成加法，重复计入子任务。
+    // F1 把 projectFamilyUsage 中 usage[key] -= ... 的减法改成加法，重复计入子任务。
     verdict(prior.budgetUsage.outputTokens === 37 && prior.delegation?.collected.length === 1 &&
       result.outcome?.kind === "COMPLETED_WITH_LIMITS" && after.modelCalls === 4 && after.billedInputTokens === 95 &&
       after.outputTokens === 44 && after.turns === 3 && resume.stats().childCalls === 0,

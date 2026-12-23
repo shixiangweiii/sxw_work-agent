@@ -383,7 +383,9 @@ async function runCases() {
         let r = await start(c);
         if (r.result.terminal.reason === "RECOVERY_REQUIRED") {
           control();
-          r = await drain(c.runtime.resume(r.events[0]!.runId, { recoveryDecision: "CONTINUE" }));
+          r = await drain(c.runtime.resume(r.events[0]!.runId, {
+            recoveryCheckpointId: r.result.terminal.recoveryCheckpointId, recoveryDecision: "CONTINUE",
+          }));
         }
         const reason = r.result.terminal;
         states.push([reason.reason === "MODEL_ERROR" ? reason.error.code : reason.reason, asks, writes() - before]);
@@ -441,7 +443,8 @@ async function runCases() {
     control();
     const second = await startWeb([done]);
     try {
-      const resumed = await api(second, "/api/runs/" + id + "/resume", { recoveryDecision: "CONTINUE" });
+      const recoveryCheckpointId = (await api(second, "/api/runs/" + id)).data.recovery.checkpointId;
+      const resumed = await api(second, "/api/runs/" + id + "/resume", { recoveryCheckpointId, recoveryDecision: "CONTINUE" });
       seen.push(resumed.status);
       if (resumed.status === 200) await until(async () =>
         (await api(second, "/api/runs/" + id)).data.status === "COMPLETED" || undefined);
@@ -536,13 +539,14 @@ async function runCases() {
           continue;
         }
         const paused = await rejects(async () => drain(c.runtime.resume(id)));
-        const invalid = await rejects(async () => drain(c.runtime.resume(id, { recoveryDecision: "UNKNOWN" as never })));
+        const { recoveryCheckpointId } = result.terminal;
+        const invalid = await rejects(async () => drain(c.runtime.resume(id, { recoveryCheckpointId, recoveryDecision: "UNKNOWN" as never })));
         if (!invalid) {
           states.push(["接受了非法处置", mode]);
           continue;
         }
         const skipped = log().filter((r) => r.argv[1] === "+due-today").length === readsBefore;
-        const resumed = await drain(c.runtime.resume(id, { recoveryDecision: "CONTINUE" }));
+        const resumed = await drain(c.runtime.resume(id, { recoveryCheckpointId, recoveryDecision: "CONTINUE" }));
         states.push([
           result.terminal.reason,
           paused,
@@ -562,7 +566,40 @@ async function runCases() {
     );
     control();
   }
-  // 单行反例：恢复时将 blocked 初始化为 false，配对后崩溃的 Run 会被放走。
+  // 单行反例：恢复时让 pauseOnUncertainEffect 也拦截 REAPPROVE，前两个窗口都会误报回执失联。
+  if (group("reapprove")) {
+    const states: unknown[] = [];
+    for (const window of ["ApprovalRequested", "ApprovalDecided", "AttemptStarted"]) {
+      const work = join(root, "reapprove-" + window);
+      const before = log().length;
+      const { c } = newRun(dws, [{ toolCalls: [createCall()] }], human, work);
+      let id: RunId | undefined;
+      try {
+        for await (const event of c.runtime.start(c.makeRunSpec("审批中断"))) {
+          if (event.type !== window) continue;
+          id = event.runId;
+          break;
+        }
+      } finally { c.db.close(); }
+      if (!id) throw new Error("未到达审批中断点 " + window);
+      // 前一段已经批准时本次改为拒绝，确保旧决定不能代替这次授权。
+      const approvals: boolean[] = [];
+      const { c: resumed } = newRun(dws, [done], async (action) => {
+        approvals.push(action.resolvedEffect.humanApproval?.details.includes("标题 " + title) === true);
+        return { approved: window !== "ApprovalDecided", decidedBy: "HUMAN" };
+      }, work);
+      try {
+        const { result } = await drain(resumed.runtime.resume(id));
+        states.push([window, approvals, log().slice(before).map((r) => r.argv[1]), result.outcome?.kind ?? result.terminal.reason]);
+      } finally { resumed.db.close(); }
+    }
+    expected("投递前必须重新审批，拒批零写入，已开始且无回执只能核实", states, [
+      ["ApprovalRequested", [true], ["+get-my-tasks", "+remind", "+get"], "SUCCESS"],
+      ["ApprovalDecided", [true], [], "USER_REJECTED"],
+      ["AttemptStarted", [], [], "RECOVERY_REQUIRED"],
+    ]);
+  }
+  // 单行反例：移除配对时的 RECOVERY_REQUIRED 状态变更，paired 的空决策恢复会被接受。
   if (group("crash")) {
     const seen: unknown[] = [];
     for (const window of ["receipt", "paired", "sent", "slow-read"]) {
@@ -601,25 +638,27 @@ async function runCases() {
       });
       try {
         const res = await api(svc, "/api/runs/" + id + "/resume", {});
-        if (res.status >= 300) throw new Error("恢复被拒绝 " + window + " HTTP " + res.status + " " + res.data.error);
+        if (res.status >= 300 && window !== "paired") throw new Error("恢复被拒绝 " + window + " HTTP " + res.status + " " + res.data.error);
         const detail = await until(async () => {
           const d = (await api(svc, "/api/runs/" + id)).data;
           return ["COMPLETED", "RECOVERY_REQUIRED", "FAILED", "CANCELLED"].includes(d.status) ? d : undefined;
         });
         if (window === "paired" && detail.status === "RECOVERY_REQUIRED") {
-          await api(svc, "/api/runs/" + id + "/resume", { recoveryDecision: "ABORT" });
+          await api(svc, "/api/runs/" + id + "/resume", {
+            recoveryCheckpointId: detail.recovery.checkpointId, recoveryDecision: "ABORT",
+          });
           await until(async () => (await api(svc, "/api/runs/" + id)).data.status === "CANCELLED" || undefined);
         }
-        seen.push([res.status < 300, detail.status, writes() - before, budget?.modelCalls, budget?.toolCalls, budget?.turns]);
+        seen.push([res.status, detail.status, writes() - before, budget?.modelCalls, budget?.toolCalls, budget?.turns]);
       } finally {
         await svc.close();
       }
     }
     expected("回执落盘只读核实，已配对、丢回执、回读超时均暂停，各窗口保留预算且不重发", seen, [
-      [true, "COMPLETED", 1, 1, 1, 1],
-      [true, "RECOVERY_REQUIRED", 1, 1, 1, 1],
-      [true, "RECOVERY_REQUIRED", 1, 1, 1, 1],
-      [true, "RECOVERY_REQUIRED", 1, 1, 1, 1],
+      [200, "COMPLETED", 1, 1, 1, 1],
+      [409, "RECOVERY_REQUIRED", 1, 1, 1, 1],
+      [200, "RECOVERY_REQUIRED", 1, 1, 1, 1],
+      [200, "RECOVERY_REQUIRED", 1, 1, 1, 1],
     ]);
     control();
   }
@@ -627,7 +666,9 @@ async function runCases() {
   if (group("drift")) {
     const { c } = newRun(dws, [{ toolCalls: [createCall()] }, done]);
     control("lost");
-    const { events } = await start(c);
+    const { events, result } = await start(c);
+    if (result.terminal.reason !== "RECOVERY_REQUIRED") throw new Error("漂移夹具未触发人工核实");
+    const { recoveryCheckpointId } = result.terminal;
     c.db.close();
     control();
     const id = events.find((e) => e.type === "RunStarted")!.runId;
@@ -640,7 +681,7 @@ async function runCases() {
       const { c: current } = newRun(changed, [done]);
       try {
         refusals.push(
-          await rejects(async () => drain(current.runtime.resume(id, { recoveryDecision: "CONTINUE" }))),
+          await rejects(async () => drain(current.runtime.resume(id, { recoveryCheckpointId, recoveryDecision: "CONTINUE" }))),
         );
       } finally {
         current.db.close();

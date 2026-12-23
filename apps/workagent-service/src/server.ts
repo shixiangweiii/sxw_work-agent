@@ -9,7 +9,7 @@ import { statSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RunEvent } from "@workagent/harness-runtime";
-import { BudgetDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
+import { BudgetDecisionConflict, RecoveryDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
 import { parseExecution, type NewRunBudget } from "../../cli/src/execution-budgets.js";
 import { parseApprovalMode } from "../../cli/src/execution-policy.js";
 import { ResumeToolsetMismatchError, SkillSelectionError } from "../../cli/src/compose.js";
@@ -114,7 +114,8 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
         return;
       }
       // 【定】错误原文交给界面，不翻译成某个状态码之外的语义（决 6）。
-      const conflict = err instanceof ResumeToolsetMismatchError || err instanceof ConversationConflict || err instanceof BudgetDecisionConflict;
+      const conflict = err instanceof ResumeToolsetMismatchError || err instanceof ConversationConflict ||
+        err instanceof BudgetDecisionConflict || err instanceof RecoveryDecisionConflict;
       const invalid = err instanceof InvalidCommand || err instanceof SkillSelectionError;
       sendJson(res, conflict ? 409 : invalid ? 400 : 500, { error: (err as Error).message });
     });
@@ -416,7 +417,7 @@ async function handle(
         ...(increments !== undefined ? { increments: increments as Record<string, number> } : {}),
         ...(guardFailures !== undefined ? { guardFailures } : {}),
       };
-      const result = await owner.resumeRun(runId, undefined, undefined, authorization);
+      const result = await owner.resumeRun(runId, { budgetDecision: authorization });
       sendJson(res, 200, result);
       return;
     }
@@ -427,14 +428,18 @@ async function handle(
       )) throw new InvalidCommand("普通恢复不能变更预算，请使用预算检查点。");
       const decision = body["recoveryDecision"];
       const note = body["recoveryNote"];
+      const checkpointId = body["recoveryCheckpointId"];
       if (decision !== undefined && decision !== "CONTINUE" && decision !== "ABORT")
         throw new InvalidCommand("恢复决策无效。");
+      if (decision ? typeof checkpointId !== "string" || !isSafeId(checkpointId) : checkpointId !== undefined) {
+        throw new InvalidCommand("核实检查点和恢复决策必须一起提交。");
+      }
       if (note !== undefined && (!decision || typeof note !== "string")) throw new InvalidCommand("恢复说明无效。");
-      const r = await owner.resumeRun(
-        runId,
-        decision,
-        typeof note === "string" && note.length > 0 ? note : undefined,
-      );
+      const r = await owner.resumeRun(runId, {
+        recoveryDecision: decision,
+        recoveryCheckpointId: typeof checkpointId === "string" ? checkpointId : undefined,
+        recoveryNote: note,
+      });
       sendJson(res, 200, r);
       return;
     }

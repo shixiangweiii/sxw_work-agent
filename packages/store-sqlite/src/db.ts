@@ -31,6 +31,18 @@ import { DatabaseSync } from "node:sqlite";
 
 export type Db = DatabaseSync;
 
+/** 检查历史时绝不初始化不存在的源库，也不改变源库的日志模式。 */
+export function openHistoryDb(path: string): Db {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    assertSchemaShape(db, path);
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
 export interface OpenDbOptions {
   /**
    * 库文件路径。`:memory:` 是**同一条 SQLite 代码路径**，只是不落盘 ——

@@ -156,7 +156,9 @@ export async function runMeeting(root: string, scenario: Scenario, opts: {
       // 模拟人只在完整核对远端状态后继续，绝不对真实账号使用自动决策。
       if (remote.writes === 2 && [first, second].every((item) =>
         remote.todos.some((row) => row.subject === item.title && row.dueTime === Date.parse(item.due_at)))) {
-        result = await drain(c.runtime.resume(runId, { recoveryDecision: "CONTINUE" }));
+        result = await drain(c.runtime.resume(runId, {
+          recoveryCheckpointId: result.terminal.recoveryCheckpointId, recoveryDecision: "CONTINUE",
+        }));
       }
     }
     const elapsedMs = Date.now() - start;

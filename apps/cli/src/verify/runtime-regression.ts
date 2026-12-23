@@ -323,7 +323,8 @@ async function recovery() {
       }
     }
     const paused = await drive(c.runtime.resume(id));
-    const result = await drive(c.runtime.resume(id, { recoveryDecision: "CONTINUE" }));
+    const recoveryCheckpointId = (await c.runtime.inspect(id))?.recoveryCheckpointId;
+    const result = await drive(c.runtime.resume(id, { recoveryCheckpointId, recoveryDecision: "CONTINUE" }));
     const messages = await c.ports.transcript.rebuildMessages(id);
     rows.push([calls, paused.terminal.reason, result.outcome?.kind, findUnpairedToolUses(messages).length,
       (await c.runtime.inspect(id))!.unmetCauseCounts["BLOCKED"]]);

@@ -575,7 +575,9 @@ function renderRunbar() {
       el("option", { value: "", text: "子 Agent · " + d.subagents.length }),
       ...d.subagents.map((child) => el("option", {
         value: child.runId,
-        text: (child.outcome?.kind || child.status) + " · " + child.taskPreview + " · " + child.runId,
+        text: (child.outcome?.kind || child.status) +
+          (child.receipt ? child.receipt.needsResolution ? " · 仍待处理" : " · 已领取" : "") +
+          " · " + child.taskPreview + " · " + child.runId,
       })),
     ]);
     bar.appendChild(picker);
@@ -1995,6 +1997,10 @@ function renderTrace(view, d) {
 // ── 恢复
 
 function renderRecovery(view, d) {
+  const { checkpointId, decisions } = d.recovery;
+  const renderItem = (item) => el("p", {
+    text: "· " + [item.what, item.sideEffectState, item.toolCallId, item.actionId, item.jobId].filter(Boolean).join(" · "),
+  });
   view.appendChild(el("h4", { text: "§18.2 三条分支的命中次数" }));
   const keys = Object.keys(d.recovery.branchCounts);
   view.appendChild(
@@ -2008,8 +2014,7 @@ function renderRecovery(view, d) {
   view.appendChild(
     el("p", {
       class: "muted",
-      text: "IDEMPOTENT_RETRY = 直接重跑；OBSERVE_FIRST = 先观察外部世界再定；" +
-        "RECOVERY_REQUIRED = 非幂等且不可观察，只能交人。第三条的占比就是阶段 2 那个研究问题。",
+      text: "IDEMPOTENT_RETRY 直接重跑，OBSERVE_FIRST 先观察外部状态，RECOVERY_REQUIRED 等待人工核实。",
     }),
   );
 
@@ -2018,19 +2023,25 @@ function renderRecovery(view, d) {
     view.appendChild(el("p", { class: "muted", text: "（无）" }));
   } else {
     for (const i of d.recovery.items) {
-      view.appendChild(el("p", { text: "· " + i.what + "（" + i.sideEffectState + "）" }));
+      view.appendChild(renderItem(i));
     }
   }
 
-  if (!d.parentRunId && d.status === "RECOVERY_REQUIRED") {
-    const note = el("input", { type: "text", placeholder: "写一句你确认了什么（会进 Trace）" });
-    view.appendChild(el("h4", { text: "带决策继续" }));
+  if (checkpointId) view.appendChild(el("p", { class: "mono", text: "核实检查点 · " + checkpointId }));
+  if (d.status === "RECOVERY_REQUIRED" && (!checkpointId || !d.recovery.items.length)) {
+    view.appendChild(el("p", { text: "缺少核实检查点或操作记录，请刷新后核对。" }));
+  } else if (!d.parentRunId && !d.liveInThisProcess && d.status === "RECOVERY_REQUIRED") {
+    const note = el("input", { type: "text", placeholder: "核实说明（保存到本地历史和 Trace）" });
+    view.appendChild(el("h4", { text: "处理本次核实" }));
     view.appendChild(note);
     const scope = commandScope();
+    const decide = (recoveryDecision) => cmd(d.runId, "/resume", {
+      recoveryCheckpointId: checkpointId, recoveryDecision, recoveryNote: note.value,
+    }, scope);
     const resume = el("button", {
       class: "primary",
       text: "CONTINUE（我已人工确认外部状态）",
-      onclick: () => cmd(d.runId, "/resume", { recoveryDecision: "CONTINUE", recoveryNote: note.value }, scope),
+      onclick: () => decide("CONTINUE"),
     });
     const context = document.createElement("atlas-resume-context");
     context.configure(d, S.service, (ready) => { resume.disabled = !ready; });
@@ -2039,18 +2050,25 @@ function renderRecovery(view, d) {
       el("button", {
         class: "danger",
         text: "ABORT（不继续，收在 CANCELLED）",
-        onclick: () => cmd(d.runId, "/resume", { recoveryDecision: "ABORT", recoveryNote: note.value }, scope),
+        onclick: () => decide("ABORT"),
       }),
     ]));
     view.appendChild(
       el("p", {
         class: "muted",
-        text: "【定】停在 RECOVERY_REQUIRED 之后必须带一个显式决策才能走 —— " +
-          "否则「交用户决定」会退化成「停一次，下次自动放行」。",
+        text: "本次决策只适用于上方检查点。停止执行后仍需核实外部操作是否已经生效。",
       }),
     );
   }
 
+  if (decisions.length) view.appendChild(el("h4", { text: "人工核实记录" }));
+  for (const entry of decisions) {
+    view.appendChild(el("p", {
+      text: [entry.decision, new Date(entry.at).toLocaleString(), entry.recoveryCheckpointId].join(" · "),
+    }));
+    for (const item of entry.items) view.appendChild(renderItem(item));
+    if (entry.note) view.appendChild(el("p", { class: "muted", text: "说明 · " + entry.note }));
+  }
   if (d.outcome && d.outcome.incompleteItems.length) {
     view.appendChild(el("h4", { text: "未完成项" }));
     for (const i of d.outcome.incompleteItems) {

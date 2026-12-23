@@ -27,7 +27,9 @@ import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   asId,
-  type BudgetDecision,
+  isLocalStop,
+  stopPausedRun,
+  type ResumeOptions,
   ToolRegistry,
   type ExecutionPrivilege,
   type RecoveryItem,
@@ -490,12 +492,7 @@ export class RunHost {
     }
   }
 
-  async resumeRun(
-    runId: string,
-    recoveryDecision?: "CONTINUE" | "ABORT",
-    recoveryNote?: string,
-    budgetDecision?: BudgetDecision,
-  ): Promise<{ runId: string }> {
+  async resumeRun(runId: string, options: ResumeOptions = {}): Promise<{ runId: string }> {
     this.claimForeground(runId);
     try {
       const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
@@ -503,17 +500,21 @@ export class RunHost {
       if (spec.origin.kind === "SUBAGENT") throw new ConversationConflict("请恢复父任务。");
       this.conversations.requireOpen(spec.origin.kind === "WEB" ? spec.origin.conversationId ?? runId : runId);
       this.foregroundSpec = spec;
+      // 本地结束仍要核对工作区、权限和检查点，但不依赖原模型或工具仍可用。
+      this.revokeRunElevation(runId);
+      if (isLocalStop(options)) {
+        const gen = stopPausedRun({
+          workspaceRoot: this.opts.workspaceRoot,
+          currentExecutionPrivilege: this.executionPrivilege(),
+          ports: this.defaultEnvironment.ports,
+        }, asId<RunId>(runId), options);
+        return await this.drive(gen, runId);
+      }
       const { endpointId, modelId } = spec.agentSpec.model;
       const endpoint = this.opts.modelCatalog.forResume(endpointId, modelId);
       const environment = this.environment(endpoint, spec.agentSpec.agentSpecId === MEETING_AGENT);
       this.foregroundEnvironment = environment;
-      // 恢复时按当前展示的审批档位继续，不复活上一段授予的临时自动批准。
-      this.revokeRunElevation(runId);
-      const gen = environment.runtime.resume(asId<RunId>(runId), {
-        ...(budgetDecision ? { budgetDecision } : {}),
-        ...(recoveryDecision ? { recoveryDecision } : {}),
-        ...(recoveryNote ? { recoveryNote } : {}),
-      });
+      const gen = environment.runtime.resume(asId<RunId>(runId), options);
       return await this.drive(gen, runId);
     } catch (error) {
       this.releaseForeground(runId);

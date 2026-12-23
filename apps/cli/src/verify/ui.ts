@@ -2269,7 +2269,9 @@ async function main(): Promise<void> {
         );
 
         const ack = await call(svcR, `/api/runs/${runIdR}/resume`, {
-          method: "POST", body: { recoveryDecision: "CONTINUE" },
+          method: "POST", body: {
+            recoveryCheckpointId: (d?.["recovery"] as { checkpointId?: string })?.checkpointId, recoveryDecision: "CONTINUE",
+          },
         });
         const settled = await waitFor(async () => {
           const r = await call(svcR, `/api/runs/${runIdR}`);

@@ -301,6 +301,7 @@ export interface UiModelInvocationAudit {
 }
 
 export interface UiBudgetUsage {
+  unconfirmedModelCalls?: number;
   turns: number;
   modelCalls: number;
   toolCalls: number;
@@ -507,6 +508,20 @@ export interface UiBudgetDecision {
   guardFailures?: boolean;
 }
 
+export interface UiRecoveryItem {
+  what: string;
+  sideEffectState: string;
+  toolCallId?: string;
+  actionId?: string;
+  jobId?: string;
+}
+
+export interface UiRecoveryDecision {
+  recoveryCheckpointId: string;
+  recoveryDecision: "CONTINUE" | "ABORT";
+  recoveryNote?: string;
+}
+
 export interface UiRunBudget {
   policy: {
     mode: UiBudgetMode;
@@ -616,6 +631,7 @@ export interface UiSubagent {
   runId: string;
   taskPreview: string;
   status: string;
+  receipt?: { truncated: boolean; needsResolution: boolean; resolution?: string };
   liveInThisProcess: boolean;
   outcome?: { kind: string };
   usage: UiBudgetUsage;
@@ -687,7 +703,15 @@ export interface UiRunDetail {
   artifacts: UiArtifactRecord[];
   recovery: {
     /** 停在 RECOVERY_REQUIRED 时的未销账项。 */
-    items: Array<{ what: string; sideEffectState: string }>;
+    items: UiRecoveryItem[];
+    checkpointId?: string;
+    decisions: Array<{
+      recoveryCheckpointId: string;
+      decision: UiRecoveryDecision["recoveryDecision"];
+      at: number;
+      items: UiRecoveryItem[];
+      note?: string;
+    }>;
     branchCounts: Record<string, number>;
   };
   outcome?: {
@@ -704,6 +728,7 @@ export interface UiRunDetail {
      * §17 的结论本身，也是这个界面存在的理由。
      */
     deliveredArtifactIds: string[];
+    compensated?: { skipped: string; verifiedBy: string }[];
   };
   /** 投影时两条轨道各读到多少条。缺口一眼可见（比如 `--no-trace` 跑的 Run）。 */
   tracks: { transcriptEntries: number; events: number; traceFile?: string };

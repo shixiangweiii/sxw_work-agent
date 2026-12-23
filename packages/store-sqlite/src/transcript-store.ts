@@ -12,7 +12,9 @@
 import { randomUUID } from "node:crypto";
 import {
   BudgetDecisionConflict,
+  cancelledChildFacts,
   makeRunFactsEntry,
+  readRunFacts,
   rebuildFromEntries,
   type TranscriptAppend,
   type ContextMessage,
@@ -50,7 +52,7 @@ function ownerAlive(owner: SegmentOwner): boolean {
 
 export class SqliteTranscriptStore implements TranscriptStorePort {
   private readonly factsWriter = new FactsWriter();
-  constructor(private readonly db: Db) {}
+  constructor(private readonly db: Db, private readonly captureFiles?: () => string) {}
 
   /**
    * 【定】D-2：事件与 transcript 条目共用一条单调序列，这里是唯一取号点。
@@ -96,7 +98,18 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
     return next;
   }
 
+  enqueueInterjection(runId: RunId, id: string, content: string, at: number): void {
+    this.writeEntry({
+      runId, kind: "RUN_META", createdAt: at, meta: { metaKind: "INTERJECTION_QUEUED", id, content },
+    });
+  }
+
   async append(entry: TranscriptAppend): Promise<number> {
+    if (entry.decisionPoint && this.captureFiles) {
+      // 文件采集是可选的本地实验。失败不得伪造可用清单，也不得把失败的分支当成模型请求。
+      const files = this.captureFiles();
+      return this.writeEntry({ ...entry, meta: { ...entry.meta, files } });
+    }
     return this.writeEntry(entry);
   }
 
@@ -136,22 +149,24 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
           `UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ? AND status = ?
              AND (? IS NULL OR ? = COALESCE((SELECT MAX(sequence) FROM transcript_entries WHERE run_id = ?), 0))`,
         ).run(transition.to, createdAt, runId, transition.from, expected, expected, runId);
-        if (result.changes !== 1) throw new BudgetDecisionConflict("预算状态已变化，请刷新后确认");
+        if (result.changes !== 1) throw new BudgetDecisionConflict("执行状态已变化，请刷新后确认");
         if (claim) {
           // 已在同一写事务取得 CAS，才检查持有者。另一进程不能在检查和写入之间再认领。
-          const row = this.db.prepare(
-            `SELECT json_extract(payload_json, '$.meta.budgetOwner') AS owner
-               FROM transcript_entries WHERE run_id = ? AND json_type(payload_json, '$.meta.budgetOwner') = 'object'
-               ORDER BY sequence DESC LIMIT 1`,
-          ).get(runId) as { owner: string } | undefined;
-          if (row && ownerAlive(JSON.parse(row.owner))) {
-            throw new BudgetDecisionConflict("任务仍有执行者，请勿重复恢复");
-          }
+          this.assertIdle(runId);
+          if (entry.cancelPendingChildren) this.cancelChildren(runId, createdAt);
         }
       }
       const { pairedToolResult } = entry;
       const count = 1 + Number(!!pairedToolResult) + Number(!!pairedFacts);
       const sequence = this.allocate(runId, 0, count);
+      if (entry.decisionPoint) {
+        const children = entry.decisionPoint.hasChildren ? this.db.prepare(
+          `SELECT r.run_id AS runId, r.status, (SELECT MAX(sequence) FROM transcript_entries t
+            WHERE t.run_id = r.run_id) AS sequence FROM runs r JOIN run_specs s ON s.run_spec_id = r.run_spec_id
+            WHERE json_extract(s.spec_json, '$.origin.parentRunId') = ? ORDER BY r.rowid`,
+        ).all(runId) : [];
+        entry = { ...entry, meta: { ...entry.meta, children } };
+      }
       committed = this.insert(entry, sequence);
       if (pairedToolResult) {
         this.insert({ runId, kind: "MESSAGE", createdAt, message: pairedToolResult }, sequence + 1);
@@ -164,6 +179,34 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
     const last = inTransaction(this.db, write);
     committed?.();
     return last;
+  }
+
+  private assertIdle(runId: RunId) {
+    const row = this.db.prepare(
+      `SELECT json_extract(payload_json, '$.meta.budgetOwner') AS owner
+         FROM transcript_entries WHERE run_id = ? AND json_type(payload_json, '$.meta.budgetOwner') = 'object'
+         ORDER BY sequence DESC LIMIT 1`,
+    ).get(runId) as { owner: string } | undefined;
+    if (row && ownerAlive(JSON.parse(row.owner))) {
+      throw new BudgetDecisionConflict("任务仍有执行者，请勿重复恢复");
+    }
+  }
+
+  /** 已独占父执行。只处理直接子任务，关闭失败时与父决策一起回滚，不启动任何执行器。 */
+  private cancelChildren(parentId: RunId, at: number) {
+    const pending = this.db.prepare(
+      `SELECT r.run_id FROM runs r JOIN run_specs s ON s.run_spec_id = r.run_spec_id
+       WHERE json_extract(s.spec_json, '$.origin.parentRunId') = ? AND r.status IN ('PAUSED','RUNNING')`,
+    ).all(parentId) as unknown as { run_id: RunId }[];
+    for (const { run_id: id } of pending) {
+      this.assertIdle(id);
+      const facts = readRunFacts(this.readEntries(id));
+      if (!facts) throw new Error("子任务缺少运行记录，无法安全结束。");
+      const lastSequence = this.allocate(id);
+      const cancelled = { ...cancelledChildFacts(facts), lastSequence };
+      this.insert(makeRunFactsEntry(id, cancelled, at), lastSequence);
+      this.db.prepare("UPDATE runs SET status = 'CANCELLED', updated_at = ? WHERE run_id = ?").run(at, id);
+    }
   }
 
   private insert(entry: Omit<TranscriptEntry, "sequence">, sequence: number) {
@@ -190,6 +233,10 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
   }
 
   async readAll(runId: RunId): Promise<TranscriptEntry[]> {
+    return this.readEntries(runId);
+  }
+
+  private readEntries(runId: RunId): TranscriptEntry[] {
     const rows = this.db
       .prepare(
         `SELECT run_id, sequence, kind, payload_json, created_at

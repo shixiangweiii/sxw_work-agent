@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  asId, executionPrivilegeOf, isThinkingEffort, readBudgetLimits, readRunFacts,
+  asId, executionPrivilegeOf, isThinkingEffort, needsResolution, readBudgetLimits, readRunFacts,
+  type DelegatedResult,
   type RecoveryItem, type RunEvent, type RunId, type RunSnapshot, type TranscriptEntry,
 } from "@workagent/harness-runtime";
 import { isInsideWorkspace, openSingleLinkFile } from "@workagent/tools-common";
@@ -95,7 +96,8 @@ export class RunHistory {
       }
     }
 
-    const subagents = spec.origin.kind === "SUBAGENT" ? [] : await this.subagents(id, spec.workspace.workspaceId);
+    const subagents = spec.origin.kind === "SUBAGENT" ? []
+      : await this.subagents(id, spec.workspace.workspaceId, facts?.delegation?.collected);
     return {
       runId,
       ...(spec.origin.kind === "SUBAGENT" ? { parentRunId: spec.origin.parentRunId } : {}),
@@ -147,9 +149,10 @@ export class RunHistory {
       turns,
       artifacts: displayArtifacts,
       recovery: {
-        items: recoveryItems.map((i) => ({
-          what: i.what,
-          sideEffectState: i.sideEffectState,
+        checkpointId: snapshot.recoveryCheckpointId,
+        items: recoveryItems.map(toRecoveryItem),
+        decisions: snapshot.recoveryDecisions.map(({ items, ...decision }) => ({
+          ...decision, items: items.map(toRecoveryItem),
         })),
         branchCounts: snapshot.resumeBranchCounts,
       },
@@ -166,6 +169,7 @@ export class RunHistory {
               // 【定】原样转述 Runtime 的判定，不在这里重算（决 5 / 边界 9）。
               // 登记过的产物并不一定都已交付。
               deliveredArtifactIds: [...outcome.deliveredArtifactIds],
+              compensated: outcome.compensated,
             },
           }
         : {}),
@@ -180,7 +184,7 @@ export class RunHistory {
     };
   }
 
-  private async subagents(parentId: RunId, workspaceId: string): Promise<UiSubagent[]> {
+  private async subagents(parentId: RunId, workspaceId: string, collected: DelegatedResult[] = []): Promise<UiSubagent[]> {
     const children: UiSubagent[] = [];
     const { transcript } = this.source.ports;
     for (const row of await this.source.runtime.children(parentId)) {
@@ -190,8 +194,12 @@ export class RunHistory {
       const facts = readRunFacts(entries);
       if (!facts) continue;
       const preview = row.task.trim().replace(/\s+/gu, " ");
+      const item = collected.find((entry) => entry.agentId === runId);
       children.push({
         runId,
+        ...(item ? { receipt: {
+          truncated: item.truncated, needsResolution: needsResolution(item), resolution: item.resolution,
+        } } : {}),
         taskPreview: preview.length > 80 ? preview.slice(0, 79).replace(/[\uD800-\uDBFF]$/, "") + "…" : preview,
         status: row.status,
         liveInThisProcess: this.runs.get(runId)?.segmentActive === true,
@@ -399,6 +407,10 @@ async function readArtifact(path: string, limit = 0) {
   } finally {
     await handle.close();
   }
+}
+
+function toRecoveryItem({ what, sideEffectState, toolCallId, actionId, jobId }: RecoveryItem) {
+  return { what, sideEffectState, toolCallId, actionId, jobId };
 }
 
 function toUiArtifact(r: {

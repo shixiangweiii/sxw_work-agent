@@ -160,10 +160,10 @@ async function browserCheck(service: RunningService, page: Page, id: string, chi
   await page.getByRole("button", { name: "查看父任务" }).click();
   await page.locator("#runbar .rid").filter({ hasText: id }).waitFor();
   fact("子任务卡片和可用操作", [text, controls]);
-  // 注入 E：RunView 子卡片显示 inputTokens 代替 billedInputTokens，输入变为 71。
-  verdict(text.includes(childTask) && text.includes("计费输入 80 / 输出 13") && text.includes("已完成") &&
+  // 注入 E：run-history 将 item 置空，重开再无领取状态。
+  verdict(text.includes(childTask) && text.includes("计费输入 80 / 输出 13") && text.includes("已完成") && text.includes("已领取") &&
     width === 390 && opened === childId && controls.join() === "查看父任务",
-    "390px 工作台展示子任务费用与状态，打开只读检查器后能回到父任务");
+    "390px 工作台展示子任务费用与领取状态，打开只读检查器后能回到父任务");
 }
 
 await runVerify(async () => {

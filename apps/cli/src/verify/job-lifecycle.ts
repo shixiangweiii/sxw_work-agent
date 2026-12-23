@@ -199,7 +199,8 @@ async function recovery() {
     const blocked = await c.ports.runs.getStatus(c.id()) === "RECOVERY_REQUIRED" && c.model.turnsConsumed === 1;
     fact("已配对 / 旧句柄数 / 恢复阻塞", [before.paired, before.facts.pendingJobs?.length, blocked]);
     if (blocked) {
-      for await (const _ of c.runtime.resume(c.id(), { recoveryDecision: "CONTINUE" })) { /* 显式决策 */ }
+      const recoveryCheckpointId = (await c.runtime.inspect(c.id()))?.recoveryCheckpointId;
+      for await (const _ of c.runtime.resume(c.id(), { recoveryCheckpointId, recoveryDecision: "CONTINUE" })) { /* 显式决策 */ }
     }
     const after = await c.records();
     // D1 把 facade/index.ts 中 priorFacts.pendingJobs ?? [] 改成 []，恢复会越过人工核实。

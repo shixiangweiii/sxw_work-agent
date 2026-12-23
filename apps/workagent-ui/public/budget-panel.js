@@ -30,7 +30,8 @@
   const privilege = (value) => value === "UNRESTRICTED" ? "无沙箱" : "沙箱内";
   class ResumeContext extends HTMLElement {
     configure(detail, service, enable) {
-      const key = "atlas.resume." + detail.runId + "." + (detail.budget.checkpoint?.checkpointId ?? detail.cursor);
+      const key = "atlas.resume." + detail.runId + "." +
+        (detail.budget.checkpoint?.checkpointId ?? detail.recovery.checkpointId ?? detail.cursor);
       const mode = service.approvalModeId;
       const previous = sessionStorage.getItem(key);
       if (!previous) sessionStorage.setItem(key, mode);

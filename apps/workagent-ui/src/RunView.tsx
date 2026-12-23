@@ -6,7 +6,7 @@ import {
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiServiceInfo, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
-import { PendingAction, RecoveryAction, toolTitle, type RunAction } from "./RunActions.js";
+import { PendingAction, RecoveryAction, RecoveryHistory, toolTitle, type RunAction } from "./RunActions.js";
 import { LiveExecution } from "./LiveExecution.js";
 import { Artifacts } from "./RunArtifacts.js";
 import { axisNames } from "./BudgetControls.js";
@@ -200,6 +200,7 @@ const results: Record<string, string> = {
   CANCELLED: "已取消", FAILED: "执行失败",
 };
 const statuses: Record<string, string> = {
+  PAUSED: "已暂停 · 等待接续",
   COMPLETED: "已结束", RUNNING: "运行中", WAITING_FOR_APPROVAL: "等待审批",
   WAITING_FOR_INTERACTION: "等待回复", RECOVERY_REQUIRED: "待核实", BUDGET_REQUIRED: "待追加预算",
 };
@@ -218,6 +219,10 @@ function Subagents({ detail, inspect }: Pick<RunProps, "detail" | "inspect">) {
       <button key={child.runId} onClick={() => inspect(child.runId)} title={"查看独立执行记录 · " + child.runId}>
         <span>
           <strong>{resultText(child)}</strong> · {child.taskPreview}
+          <small>{child.receipt
+            ? ["已领取", child.receipt.truncated && "结论被截断", child.receipt.needsResolution && "仍待处理",
+              child.receipt.resolution && "父任务记录　" + child.receipt.resolution].filter(Boolean).join(" · ")
+            : child.status === "PAUSED" ? "父任务可按原编号接续" : !child.liveInThisProcess && "尚未领取结果"}</small>
           <small>模型 {child.usage.modelCalls} 次 · 计费输入 {child.usage.billedInputTokens.toLocaleString()} / 输出 {child.usage.outputTokens.toLocaleString()} Token</small>
         </span>
         <ChevronRight size={15} />
@@ -260,6 +265,9 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
       </div>}
     <Subagents detail={detail} inspect={inspect} />
     <Artifacts detail={detail} />
+    {!!outcome?.compensated?.length && <p className="rv-muted">已核验补做 {outcome.compensated.length} 项，保留原未启动记录。</p>}
+    {!live && !!usage.unconfirmedModelCalls &&
+      <p className="rv-warning">{usage.unconfirmedModelCalls} 次模型请求的用量未确认，已计入调用次数。</p>}
     {detail.budget.policy.mode === "UNLIMITED" && <div className="rv-long" data-testid="long-meter">
       <strong>长任务 · 不设资源上限</strong>
       <span>{usage.turns} 轮 · 模型 {usage.modelCalls} 次 · 工具 {usage.toolCalls} 次 · 已计入预算 {(usage.activeWallClockMs / 1000).toFixed(1)} 秒</span>
@@ -268,7 +276,8 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
     </div>}
     {detail.status === "BUDGET_REQUIRED" && detail.budget.checkpoint &&
       (history ? <p className="rv-warning">已保存进度，当前任务结束后可处理预算。</p> : <BudgetPanel detail={detail} act={act} service={service} />)}
-    {!history && !waiting.length && <RecoveryAction detail={detail} act={act} service={service} />}
+    <RecoveryHistory detail={detail} />
+    {!history && !waiting.length && <RecoveryAction key={detail.recovery.checkpointId ?? runId} detail={detail} act={act} service={service} />}
     <footer className="rv-tools">
       {!live && reply && <CopyText text={reply} />}
       <button title="查看执行详情" aria-label="查看执行详情" onClick={() => openDetails(runId)}>

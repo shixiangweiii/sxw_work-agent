@@ -151,7 +151,18 @@ export interface RunBudgets {
   softLimitRatio: number;
 }
 
+export interface ModelAttempt {
+  invocationId: string;
+  turn: number;
+  startedAt: Timestamp;
+  /** DISPATCHED 在调用前提交。网络交付无法与本机事务原子化，不能据此断言已计费。 */
+  phase: "DISPATCHED" | "STREAMING" | "COMPLETED" | "FAILED" | "INTERRUPTED_UNKNOWN_USAGE";
+  retryOf?: string;
+}
+
 export interface BudgetUsage {
+  /** 已占用调用次数，尚未确认完整用量。包含在途请求和只有部分回执的中断。 */
+  unconfirmedModelCalls?: number;
   turns: number;
   modelCalls: number;
   toolCalls: number;
@@ -174,6 +185,10 @@ export interface BudgetUsage {
  * 否则「反复 crash + resume」就能把预算清零，硬墙形同虚设。
  */
 export interface ResumableRunFacts {
+  /** 只记录最后一笔，完整调用轨迹在各次提交的 RUN_FACTS 中。 */
+  modelAttempt?: ModelAttempt;
+  /** 仅在等待人工核实时存在，与该批待核实项和状态一起提交。 */
+  recoveryCheckpointId?: string;
   /** 与工具配对一起提交。budgetUsage 已包含这里的子用量。 */
   delegation?: import("../budget/delegation.js").DelegationFacts;
   /** 活句柄仅在原执行段有效。中断后不得据此重启外部操作。 */
@@ -305,6 +320,16 @@ export interface RunHistoryEntry {
 }
 
 export interface RunInput {
+  /** 研究分支的来源。历史只能作为证据，新 Run 独立计量，不承接旧租约、工具或审批。 */
+  fork?: {
+    sourceRunId: RunId;
+    sequence: number;
+    turn: number;
+    files?: string;
+    evidenceRefs: string[];
+    /** 下一代分支按冻结清单验证文本证据，禁止从模型生成的内容中反解析资源 ID。 */
+    textRefs: Pick<import("./resource.js").ResourceReference, "ref" | "contentHash" | "sizeBytes">[];
+  };
   /** 只由子任务专属分页工具读取。编译模型请求时不得把附件全文拼入任务。 */
   attachment?: { name: string; text: string };
   explicitSkills?: SkillActivation[];
@@ -348,7 +373,7 @@ export interface RunSpec {
 // ────────────────────────────────────────────────── Status & Outcome
 
 /**
- * 没有 PAUSED —— 消息级恢复下它与「cancel() 后稍后 resume()」行为一致。
+ * PAUSED 表示已释放活执行段，保留同一任务的检查点。子任务只能通过父任务接续。
  * 也没有 CREATED：`createRun()` 一律以 RUNNING 落库，没有第二个起点。
  *
  * WAITING_FOR_* 不是「循环停下来等一个 durable request」，而是循环阻塞在一个 await 上。
@@ -360,6 +385,7 @@ export interface RunSpec {
  */
 export type RunStatus =
   | "RUNNING"
+  | "PAUSED"
   | "WAITING_FOR_APPROVAL"
   | "WAITING_FOR_INTERACTION"
   | "RECOVERY_REQUIRED"
@@ -384,7 +410,16 @@ export interface RecoveryItem {
   toolCallId?: string;
 }
 
+export interface AppliedRecoveryDecision {
+  recoveryCheckpointId: string;
+  decision: "CONTINUE" | "ABORT";
+  at: Timestamp;
+  items: RecoveryItem[];
+  note?: string;
+}
+
 export interface RunOutcome {
+  compensated?: { skipped: ActionId; verifiedBy: ActionId }[];
   kind:
     | "SUCCESS"
     | "COMPLETED_WITH_LIMITS"
@@ -404,6 +439,9 @@ export interface RunOutcome {
 
 /** 只读投影，不是恢复来源。恢复走 transcript。 */
 export interface RunSnapshot {
+  modelAttempt?: ModelAttempt;
+  recoveryCheckpointId?: string;
+  recoveryDecisions: AppliedRecoveryDecision[];
   jobs: import("../ports/index.js").ToolJobSnapshot[];
   runId: RunId;
   runSpecId: RunSpecId;

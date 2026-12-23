@@ -6,9 +6,7 @@
  *   代码：写一份说明文档、生成配置
  *   聊天：把提取出来的待办写成纪要
  *
- * 形态：幂等（覆盖写同样内容两次 == 一次）＋ 可观察 → §18.2 分支一。
- * 「可观察」的声明保留：`recoveryObservation` 说的是「原则上能不能观察」，
- * 与走哪条分支是两件事，而 Action 级验证仍然要靠它把「写下去的是不是计划的那份」验出来。
+ * 幂等覆盖只在没有插入其他写入时成立。恢复先核验前态与预期后态，避免抹掉离线修改。
  *
  * ── 与阶段 1 的 `write_note` 的差别 ──────────────────────────────────
  *
@@ -42,7 +40,7 @@ import {
 
 export const writeFileDefinition: ToolDefinition = {
   id: asId("tool_write_file"),
-  version: "1.2.0",
+  version: "1.3.0",
   name: "write_file",
   // 1.1.0：`kindOf` 改为共享的 `artifactKindOf`，`.png` 这类扩展名从
   // `text` 变成 `binary` —— **跑的检查器变了**，是语义变化。
@@ -85,28 +83,6 @@ export const writeFileDefinition: ToolDefinition = {
     },
   },
   redaction: { profile: "STANDARD" },
-  /**
-   * 【定】幂等。消息级恢复下这个声明是恢复正确性的前提（原则十五）。
-   *
-   * 覆盖写同样的内容写两次，结果与写一次完全一样 —— 崩溃后**直接重跑**是
-   * 安全的，所以它落 §18.2 分支一。
-   *
-   * ── 它曾经被标成非幂等，那是一句为测量而写的谎（阶段 3 收口批改回）──────
-   *
-   * 原注释自己承认：「覆盖写严格说是幂等的，这里标成非幂等，是为了让
-   * 『非幂等但可观察』这条路径有**通用工具**可测」。而这与本阶段
-   * 把 `delay_ms` 赶出本工具、交给 `cases/` 的 `slow_write` 的理由
-   * **是同一条纪律** —— 能力面不得被测量需求反向定义，只是那次改的是入参，
-   * 这次藏在一个布尔字段里。
-   *
-   * 后果不是纸面上的：`facade` 的分支判定里 `isIdempotent` 是**第一个**
-   * 判别项（决 6 只把「分支二 vs 分支三」挪到了 Action 级事实，
-   * 「分支一 vs 其余」仍由这个声明决定）。于是最常用的写工具会把
-   * 阶段 2 的研究问题 —— resume 落进哪条分支的分布 —— 系统性地带偏。
-   *
-   * 分支二现在由 `edit_file` 承载：替换是**相对**操作，它是天然非幂等的，
-   * 不需要谁去假装。
-   */
   idempotency: { isIdempotent: true, isReadOnly: false },
   timeoutPolicy: { timeoutMs: 60_000 },
   progressReporting: { mode: "NONE" },
@@ -115,11 +91,7 @@ export const writeFileDefinition: ToolDefinition = {
     // 唯一能把 SUCCESS 降级为 COMPLETED_WITH_LIMITS 的开关
     requiredForSuccess: true,
   },
-  /**
-   * 覆盖写崩溃后可观察，且**不需要**执行前指纹（决 6）：
-   * 目标内容是绝对的（== 计划内容），不像 append 那样取决于起始状态。
-   */
-  recoveryObservation: { requiresPreFingerprint: false },
+  recoveryObservation: { requiresPreFingerprint: true, observeBeforeRetry: true },
 };
 
 // 受限写入只能原子替换目录项，不在可能被替换为链接的旧 inode 上截断或写入。
@@ -174,44 +146,11 @@ export async function executeWriteFile(
       await writeFile(target, input.content, "utf8");
     }
 
-    /**
-     * §17：产物由**工具显式声明**后登记，Runtime 不扫 workspace 自动派生。
-     *
-     * 【定】只认 DELIVERABLE / INTERMEDIATE 两个值，别的一律不当产物。
-     * 宽松匹配（「只要传了就算产物」）会让模型随手传个 "yes" 就登记一份
-     * 交付物，而 DELIVERABLE 的检查失败会把整个 Run 判成 FAILED ——
-     * 一个拼错的参数值不该有这么大的后果。
-     */
-    const role =
-      input.artifact_role === "DELIVERABLE"
-        ? ("DELIVERABLE" as const)
-        : input.artifact_role === "INTERMEDIATE"
-          ? ("INTERMEDIATE" as const)
-          : undefined;
-
     return {
       ok: true,
       output: `已写入 ${input.path}（${Buffer.byteLength(input.content, "utf8")} 字节）`,
       sideEffectState: "APPLIED",
-      ...(role
-        ? {
-            artifact: {
-              // logicalId 用相对路径：「同一个文件被改了两次」是版本链最自然的来源。
-              logicalId: input.path,
-              role,
-              kind: artifactKindOf(input.path),
-              path: input.path,
-              content: input.content,
-            },
-          }
-        : {
-            /**
-             * ADR-0019 B1：写成功了、却没声明是产物 —— 如实陈述，结算时汇总。
-             * 不在这里替模型补登记：那是 ADR-0019 否决的 G（Runtime 认交付物）的变体，
-             * 用户事先放在那里的同名旧文件会被冒认成本 Run 的交付。
-             */
-            completionSignal: { kind: "UNDECLARED_FILE_WRITE" as const, detail: input.path },
-          }),
+      ...writeEvidence(input),
     };
   } catch (err) {
     return {
@@ -223,6 +162,17 @@ export async function executeWriteFile(
       error: { ...classifyFsError(err, `写入 "${input.path}"`), sideEffectState: "UNKNOWN" },
     };
   }
+}
+
+/** 同一写入在执行和恢复时都必须按工具的显式声明登记，避免丢失未声明交付的事实。 */
+export function writeEvidence(
+  input: { path: string; content: string; artifact_role?: string },
+): Pick<ToolExecutionOutcome, "artifact" | "completionSignal"> {
+  const { path, content, artifact_role: role } = input;
+  if (role !== "DELIVERABLE" && role !== "INTERMEDIATE") {
+    return { completionSignal: { kind: "UNDECLARED_FILE_WRITE", detail: path } };
+  }
+  return { artifact: { logicalId: path, path, role, kind: artifactKindOf(path), content } };
 }
 
 /**

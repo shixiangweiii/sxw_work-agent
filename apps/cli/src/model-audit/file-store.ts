@@ -9,6 +9,7 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -35,6 +36,8 @@ export class FileModelInvocationAuditStore implements ModelInvocationAuditStoreP
     const invocationId = safeComponent(String(start.invocationId), "invocationId");
     const runDir = resolve(this.rootDir, runId);
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    // 恢复时 Run 目录可能已被换成链接。wx 只保护末级文件，写入前还须核对当前目录。
+    if (!lstatSync(runDir).isDirectory()) throw new Error("模型调用审计目录不能是链接。");
     const path = resolve(runDir, `${invocationId}.jsonl`);
     const fd = openSync(path, "wx", 0o600);
     const writer = new FileModelInvocationAuditWriter(fd);

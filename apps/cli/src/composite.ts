@@ -24,6 +24,7 @@
 
 import type {
   ObservationResult,
+  ObservedEffect,
   JsonValue,
   PreparedAction,
   ToolExecutionContext,
@@ -118,7 +119,7 @@ export class CompositeVerifier implements VerificationPort {
     action: PreparedAction,
     ctx: ToolExecutionContext,
     preFingerprint: JsonValue,
-  ): Promise<{ applied: boolean; detail: string } | undefined> {
+  ): Promise<ObservedEffect | undefined> {
     const target = this.routeFor(action.toolName);
     return target?.observePost?.(action, ctx, preFingerprint);
   }

@@ -1,5 +1,8 @@
 /** 首次执行和恢复重放共用工具契约、审批、落盘与事件编号。 */
-import type { ContextMessage } from "../types/transcript.js";
+import { materializeToolResult } from "../action/tool-results.js";
+import { summarizeBatch, type BatchPart } from "./progress-guard.js";
+import type { ModelContent } from "../types/context.js";
+import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
 import { modelSkills } from "../context/skills.js";
 import { executeBatch, type BatchOutcome, type ToolCallRequest, type BatchTokenUsage } from "../action/settle-batch.js";
 import type { RuntimePorts } from "../ports/index.js";
@@ -40,6 +43,29 @@ export function copyEvidence(facts: ResumableRunFacts): Evidence {
   };
 }
 
+interface ActionSettlement extends Evidence {
+  result: Extract<ModelContent, { type: "tool_result" }>;
+  part: BatchPart;
+  halt: boolean;
+}
+
+export function settledActions(entries: TranscriptEntry[]) {
+  const settled = new Map<string, ActionSettlement>();
+  for (const { kind, meta } of entries) {
+    if (kind !== "ACTION_FACT" || meta?.metaKind !== "ACTION_SETTLED") continue;
+    const record = meta.settlement as ActionSettlement;
+    settled.set(record.result.toolCallId, record);
+  }
+  return settled;
+}
+
+export function addEvidence(target: Evidence, source: Evidence) {
+  target.verifications.push(...source.verifications);
+  target.recoveryItems.push(...source.recoveryItems);
+  target.artifactChecks.push(...source.artifactChecks);
+  target.completionSignals.push(...source.completionSignals);
+}
+
 interface RunBatchContext extends BatchTokenUsage {
   messages: ContextMessage[];
   runId: RunId;
@@ -47,6 +73,7 @@ interface RunBatchContext extends BatchTokenUsage {
   ports: RuntimePorts;
   registry: ToolRegistry;
   approvalDecider: ApprovalDecider;
+  reapprove?: boolean;
   workspaceRoot: string;
   signal: AbortSignal;
   jobs?: import("./jobs.js").SegmentJobs;
@@ -65,7 +92,7 @@ export async function* executeRunBatch(
   const now = () => ports.clock.now();
   let sequence = ctx.lastSequence;
   const batch = executeBatch(calls, {
-    jobs: ctx.jobs, runId, invocationId, registry, signal, approvalDecider, workspaceRoot, now,
+    jobs: ctx.jobs, reapprove: ctx.reapprove, runId, invocationId, registry, signal, approvalDecider, workspaceRoot, now,
     skillSnapshots: agentSpec.skillSnapshots,
     activeSkills: agentSpec.skillSnapshots?.length
       ? [...(ctx.spec.input.explicitSkills ?? []), ...modelSkills(ctx.messages)] : [],
@@ -74,6 +101,25 @@ export async function* executeRunBatch(
     approvalPolicy: agentSpec.approvalPolicy, timezone: agentSpec.timezone,
     executionPrivilege: executionPrivilegeOf(agentSpec),
     // 指纹和回执都必须先于本次调用的配对消息持久化。
+    recordSettlement: async (call, outcome, halt) => {
+      const result = outcome.results[0];
+      if (result?.type !== "tool_result" || result.toolCallId !== call.toolCallId) throw new Error("逐项结算错配");
+      // 临时回执也必须脱敏且有界。只存恢复所需的结算字段，绝不持久化原始执行上下文。
+      const packed = await materializeToolResult(result.content, result.resourceRefs, {
+        resources: ports.resources, redaction: ports.redaction,
+        inlineResultLimitTokens: agentSpec.contextPolicy.inlineToolResultLimitTokens,
+      }, 0);
+      const { verifications, recoveryItems, artifactChecks, completionSignals } = outcome;
+      const settlement: ActionSettlement = {
+        result: { ...result, content: packed.text,
+          ...(packed.reference ? { resourceRefs: [...(result.resourceRefs ?? []), packed.reference] } : {}) },
+        verifications, recoveryItems, artifactChecks, completionSignals, halt,
+        part: summarizeBatch(outcome, registry),
+      };
+      sequence = await ports.transcript.append({
+        runId, kind: "ACTION_FACT", createdAt: now(), meta: { metaKind: "ACTION_SETTLED", settlement },
+      });
+    },
     recordReceipt: async (receipt) => {
       sequence = await ports.transcript.append(makeReceiptEntry(runId, receipt, now()));
     },
@@ -90,18 +136,47 @@ export async function* executeRunBatch(
     artifacts: ports.artifacts, artifactChecks: ports.artifactChecks,
   });
 
-  let step = await batch.next();
-  while (!step.done) {
+  const publish = async (value: RunEvent) => {
     sequence = await ports.transcript.nextSequence(runId, sequence);
-    const event = { ...step.value, sequence };
+    const event = { ...value, sequence };
     ports.trace.emit(event);
     await ctx.onEvent(event);
-    yield event;
+    return event;
+  };
+  // 串行执行。同一个 Action 的初次请求、批准与实际投递严格有序。获批只记录审计，不复活旧授权。
+  let proposed: { actionId: string; toolCallId: string } | undefined;
+  let approving = false;
+  const answers: RunEvent[] = [];
+  let step = await batch.next();
+  while (!step.done) {
+    const event = step.value;
+    // 人机工具的完成通知必须晚于脱敏回执落盘。在整批配对前冷启动也能直接复用答复。
+    if (event.type === "InteractionCompleted" || (answers.length &&
+        (event.type === "AttemptCompleted" || event.type === "VerificationCompleted"))) {
+      answers.push(event);
+      step = await batch.next();
+      continue;
+    }
+    for (const answer of answers.splice(0)) yield await publish(answer);
+    if (event.type === "ActionProposed") {
+      proposed = { actionId: event.payload.actionId, toolCallId: event.payload.toolCallId };
+      approving = false;
+    }
+    if (event.type === "ApprovalRequested" || event.type === "ApprovalDecided" ||
+        (approving && event.type === "AttemptStarted")) {
+      if (!proposed || proposed.actionId !== event.payload.actionId) throw new Error("审批与操作不匹配");
+      approving = true;
+      sequence = await ports.transcript.append({
+        runId, kind: "ACTION_FACT", createdAt: now(),
+        meta: { metaKind: "ACTION_APPROVAL", ...proposed, phase: event.type,
+          ...(event.type === "ApprovalDecided"
+            ? { approved: event.payload.approved, decidedBy: event.payload.decidedBy } : {}) },
+      });
+    }
+    yield await publish(event);
     step = await batch.next();
   }
-  evidence.verifications.push(...step.value.verifications);
-  evidence.recoveryItems.push(...step.value.recoveryItems);
-  evidence.artifactChecks.push(...step.value.artifactChecks);
-  evidence.completionSignals.push(...step.value.completionSignals);
+  for (const answer of answers) yield await publish(answer);
+  addEvidence(evidence, step.value);
   return step.value;
 }

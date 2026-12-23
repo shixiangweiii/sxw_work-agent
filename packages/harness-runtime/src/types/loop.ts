@@ -74,6 +74,8 @@ export type Terminal =
    * 走了哪条路径」的兑现方式。
    */
   | { reason: "COMPLETED_WITH_LIMITS" }
+  /** 父任务暂停时收回子执行段，同一子 Run 仍可接续，没有最终结算。 */
+  | { reason: "PAUSED" }
   | { reason: "ABORTED_STREAMING" }
   | { reason: "ABORTED_TOOLS" }
   | { reason: "CONTEXT_EXHAUSTED" }
@@ -90,7 +92,7 @@ export type Terminal =
    * 和「任务本来就需要 20 轮」在 Trace 上不可区分。
    */
   | { reason: "NO_PROGRESS"; toolName: string; repeats: number }
-  | { reason: "RECOVERY_REQUIRED"; recoveryItems: RecoveryItem[] };
+  | { reason: "RECOVERY_REQUIRED"; recoveryCheckpointId: string; recoveryItems: RecoveryItem[] };
 
 /**
  * 构造下一轮状态的唯一入口。

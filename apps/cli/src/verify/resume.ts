@@ -34,6 +34,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   CollectingTraceSink,
+  RecoveryDecisionConflict,
   findUnpairedToolUses,
   makeActionFactEntry,
   readRunFacts,
@@ -277,20 +278,16 @@ async function main(): Promise<void> {
   fact("outcome 一致", `${sameOutcome}（${baseline.outcome} vs ${interrupted.outcome}）`);
   fact("工具调用集合覆盖基线", `${sameCallSet}（基线 ${baselineCalls.length} 个）`);
 
-  const cOk = bothCompleted && noUnpaired && transcriptGrew && sameArtifact && sameCallSet;
+  // C1 去掉 settle-outcome 中未启动目标与后续核验的关联，会留下不应再阻塞的旧缺口。
+  const cOk = bothCompleted && noUnpaired && transcriptGrew && sameArtifact && sameCallSet && sameOutcome &&
+    interrupted.factsAfterResume?.finalOutcome?.compensated?.length === 1 &&
+    interrupted.factsAfterResume.verifications.some((v) => v.unmetCause === "CANCELLED");
   verdict(
     cOk,
     cOk
       ? "消息级恢复成立：丢弃内存状态后仅凭 transcript 重建并继续到终态，**且产物与基线逐字一致、基线做过的工具调用一个不少**"
       : "恢复到了终态，但结果与基线不一致 —— 「到终态」不等于「做对了」",
   );
-  if (!sameOutcome) {
-    console.log(
-      "\n   \x1b[33m注意\x1b[0m：outcome 与基线不同。这不一定是错的 —— 恢复路径上多出的\n" +
-        "   那次观察本身就是事实。但它必须是**被解释过**的差异，而不是被判据放过的差异。",
-    );
-  }
-
   // ═══════════════════════════════════ C2. 事件与 transcript 的定序（D-2）
   section("C2. 跨 resume 的序号是不是一条线（D-2）");
   console.log(
@@ -326,23 +323,12 @@ async function main(): Promise<void> {
   await verifyAtomicPairing();
 
   // ═══════════════════════════════════════════ D. 代价的正面陈述
-  section("D. 这个取舍的代价（不是缺陷，是选择）");
+  section("D. 工具执行前后的恢复证据");
   console.log(
-    "   §18.2 的窗口 A（工具未执行）与窗口 B（工具已执行但 result 未落盘）\n" +
-      "   在 transcript 上**无法区分** —— 你不知道那个工具到底跑没跑。\n\n" +
-      "   因此 resume() 只能按 idempotency 声明分三条分支：\n" +
-      "     · 幂等或只读        → 重新执行一遍（走完整的 Policy/Approval/Verification 链）\n" +
-      "     · 有 Observation    → 先观察外部世界，把 UNKNOWN 变成已知，再据结果决定\n" +
-      "     · 非幂等且不可观察   → 停在 RECOVERY_REQUIRED，交用户决定，期间不得再调模型\n\n" +
-      "   本次实际走到的分支与它们的行为证据见 B2 段。这就是把「Tool 是否幂等」\n" +
-      "   从可选属性抬成恢复正确性前提的原因（原则十五）。",
-  );
-
-  section("阶段 2 要用真实数据回答的问题");
-  console.log(
-    "   跑够多真实任务，统计有多少次 resume() 落进了「非幂等且不可观察」那条分支。\n" +
-      "   比例低到可忽略 → 本架构的恢复粒度选择是对的；\n" +
-      "   比例不低       → 该把粒度往细里推 —— 但那时会有真实数据，而不是推演。\n",
+    "   已提交逐项结算的动作直接复用结果。尚未配对的调用按已有证据和冻结契约处理。\n" +
+      "   允许重发的只读或幂等工具仍走审批与验证。文件写先核对前态与预期结果，\n" +
+      "   发现离线冲突或缺少必要证据时停在 RECOVERY_REQUIRED，等待用户核实。\n" +
+      "   具体文件冲突和同批多次写入的反例见 verify:file-recovery。\n",
   );
 
   /**
@@ -487,7 +473,7 @@ async function runOnce(opts: {
  * 这是进程硬崩在 transcript 上留下的形态，也是 §18.2 三条分支的唯一触发条件。
  * 注入三个不同性质的工具，三条分支才都被走到：
  *   list_dir    只读幂等              → IDEMPOTENT_RETRY
- *   write_file  非幂等 + REOBSERVE     → OBSERVE_FIRST
+ *   edit_file   非幂等 + REOBSERVE     → OBSERVE_FIRST
  *   append_log  非幂等 + 无 Observation → RECOVERY_REQUIRED
  *
  * 第三个是补上来的：只有前两个时，第三条分支在这套工具集下永远不可达 ——
@@ -529,7 +515,7 @@ async function simulateHardCrash(decision: "CONTINUE" | "ABORT" = "CONTINUE"): P
     // 先起一个 Run 把 runId 与 RunSpec 注册进 runtime，然后立刻 cancel。
     // 【定】不能让它跑到 COMPLETED —— 终态 Run 现在会被 resume 拒绝，
     // 而这正是要的行为：重跑终态 Run 会重复已经结算过的副作用。
-    // cancel 后的 CANCELLED 是可 resume 的（V05 §10：没有 PAUSED，cancel 后 resume）。
+    // 用户取消的父任务允许在原执行上恢复。
     const spec = composed.makeRunSpec("被中断的任务");
     const gen = composed.runtime.start(spec);
     let runId = "";
@@ -543,14 +529,7 @@ async function simulateHardCrash(decision: "CONTINUE" | "ABORT" = "CONTINUE"): P
     }
 
     /**
-     * ── 分支二的载体：阶段 3 收口批从 `write_file` 换成 `edit_file` ──────────
-     *
-     * 覆盖写**本来就是幂等的**，它当年被标成非幂等只是为了给分支二凑一个
-     * 通用工具（见 write-file.ts 的注释）—— 那等于拿被测对象身上的一个
-     * 假声明去测分支分布。现在 `write_file` 诚实地落分支一，
-     * 分支二交给天然非幂等的 `edit_file`（替换是**相对**操作）。
-     *
-     * 【定】换载体的同时必须注入 **ACTION_FACT 前置指纹**。
+     * 必须注入 **ACTION_FACT 前置指纹**。
      * `edit_file` 声明了 `requiresPreFingerprint: true`，而 `canObserve`
      * 的最后一个合取项就是「这次拍到指纹没有」—— 光注入 tool_call 的话
      * 它会落**分支三**，分支二在这条脚本里就静默地不可达了，
@@ -566,13 +545,14 @@ async function simulateHardCrash(decision: "CONTINUE" | "ABORT" = "CONTINUE"): P
     writeFileSync(resolve(ws.root, "done.txt"), AFTER, "utf8");
     writeFileSync(resolve(ws.root, "crash.txt"), BEFORE, "utf8");
 
-    /** 与 `CommonVerifier.snapshotFile()` 同构：exists / bytes / sha256(原始字节)。 */
-    const fingerprintOf = (content: string): { exists: boolean; bytes: number; sha256: string } => {
+    /** 与 CommonVerifier.observePre 一致，实际和预期的字节摘要都必须存在。 */
+    const fingerprintOf = (content: string) => {
       const buf = Buffer.from(content, "utf8");
       return {
         exists: true,
         bytes: buf.byteLength,
         sha256: createHash("sha256").update(buf).digest("hex"),
+        expectedSha256: createHash("sha256").update(AFTER).digest("hex"),
       };
     };
 
@@ -670,6 +650,7 @@ async function simulateHardCrash(decision: "CONTINUE" | "ABORT" = "CONTINUE"): P
     let afterDecisionModelCalls = 0;
     let afterDecisionLoopTerminated = false;
     const gen3 = composed.runtime.resume(runId as RunId, {
+      recoveryCheckpointId: (await composed.runtime.inspect(runId as RunId))?.recoveryCheckpointId,
       recoveryDecision: decision,
       recoveryNote: `verify:resume 模拟人工${decision === "ABORT" ? "中止" : "确认"}`,
     });
@@ -694,7 +675,7 @@ async function simulateHardCrash(decision: "CONTINUE" | "ABORT" = "CONTINUE"): P
       afterDecisionOutcome: r3.value.outcome?.kind,
       afterDecisionLoopTerminated,
       afterDecisionSummary: r3.value.outcome?.summary,
-      // 分支二的行为证据：两个 write_file 必须得到**不同**的观察结论。
+      // 分支二的行为证据：两个 edit_file 必须得到不同的观察结论。
       observedStatus: resultStatusOf(after, "tc_crash_edit"),
       observedAppliedStatus: resultStatusOf(after, "tc_crash_edit_done"),
       modelCallsAfterResume,
@@ -759,7 +740,7 @@ async function verifyAtomicPairing(): Promise<void> {
       if (where === "unknown") {
         const middle = connect(new ScriptedModelPort([]));
         try {
-          // 恢复已补 result，但还没把 runs.status 投影成 RECOVERY_REQUIRED。
+          // 收到事件时检查点与状态已经提交。此处直接退出，不消费迭代器的返回值。
           for await (const event of middle.runtime.resume(id)) if (event.type === "RecoveryRequired") break;
         } finally { middle.db.close(); }
       }
@@ -767,23 +748,31 @@ async function verifyAtomicPairing(): Promise<void> {
       const second = connect(model);
       try {
         const unpaired = findUnpairedToolUses(await second.ports.transcript.rebuildMessages(id)).length;
-        const usage = readRunFacts(await second.ports.transcript.readAll(id))?.budgetUsage;
-        const gen = second.runtime.resume(id);
-        let step = await gen.next();
-        while (!step.done) step = await gen.next();
+        const facts = readRunFacts(await second.ports.transcript.readAll(id));
+        const usage = facts?.budgetUsage;
+        let result: string;
+        try {
+          const gen = second.runtime.resume(id);
+          let step = await gen.next();
+          while (!step.done) step = await gen.next();
+          result = step.value.outcome?.kind ?? step.value.terminal.reason;
+        } catch (error) {
+          if (where !== "unknown" || !(error instanceof RecoveryDecisionConflict) || !facts?.recoveryCheckpointId) throw error;
+          result = "仍需核实";
+        }
         const row = [where, rolledBack, unpaired, usage?.turns, usage?.modelCalls, usage?.toolCalls,
-          step.value.outcome?.kind ?? step.value.terminal.reason, model.turnsConsumed].join("/");
+          result, model.turnsConsumed].join("/");
         rows.push(row);
       } finally { second.db.close(); }
     } finally { ws.cleanup(); }
   }
   fact("退出点 / 注入失败 / 未配对数 / 轮次 / 模型 / 工具 / 结算 / 续跑模型调用", rows.join(" · "));
-  // 依次去掉主循环结果的配套事实、SQLite append 事务、恢复时结果的配套事实，各使本判据翻红。
+  // 去掉主循环结果的配套事实、SQLite append 事务，或在恢复 one 时漏掉 RECOVERY_REQUIRED 状态提交，均会翻红。
   verdict(rows.join(",") === [
     "denied/false/0/1/1/1/USER_REJECTED/1",
     "gap/false/0/1/1/1/COMPLETED_WITH_LIMITS/1",
     "rollback/true/1/1/1/1/USER_REJECTED/1",
-    "unknown/false/0/1/1/1/RECOVERY_REQUIRED/0",
+    "unknown/false/0/1/1/1/仍需核实/0",
   ].join(","), "拒批与未满足声明均保留，第二行写失败不会留下孤立配对，恢复再崩仍需人工核实");
 }
 

@@ -1,6 +1,6 @@
 import { createElement, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, CircleHelp, Hand, RotateCcw, ShieldCheck, TriangleAlert } from "lucide-react";
-import type { UiPending, UiRunDetail, UiServiceInfo } from "../../web-api.js";
+import type { UiPending, UiRecoveryDecision, UiRecoveryItem, UiRunDetail, UiServiceInfo } from "../../web-api.js";
 
 export type RunAction = (path: string, body: unknown) => Promise<void>;
 
@@ -157,6 +157,29 @@ interface ResumeContext extends HTMLElement {
   configure(detail: UiRunDetail, service: UiServiceInfo, enable: (ready: boolean) => void): void;
 }
 
+function RecoveryItems({ items }: { items: UiRecoveryItem[] }) {
+  return items.map((item, i) => {
+    const ids = [item.toolCallId, item.actionId, item.jobId].filter(Boolean).join(" · ");
+    return <p key={i}><bdi>{item.what}</bdi> · {item.sideEffectState}
+      {ids && <small className="rv-muted"> · <bdi>{ids}</bdi></small>}
+    </p>;
+  });
+}
+
+export function RecoveryHistory({ detail }: { detail: UiRunDetail }) {
+  const { decisions } = detail.recovery;
+  if (!decisions.length) return null;
+  return <details className="rv-issues" data-testid="recovery-history">
+    <summary>人工核实记录 · {decisions.length}<ChevronRight className="rv-caret" size={14} /></summary>
+    {decisions.map((entry) => <div key={entry.recoveryCheckpointId}>
+      <strong>{entry.decision === "ABORT" ? "停止执行" : "已核实，继续执行"}</strong>
+      <span className="rv-muted"> · {new Date(entry.at).toLocaleString()} · {entry.recoveryCheckpointId}</span>
+      <RecoveryItems items={entry.items} />
+      {entry.note && <p>说明 · <bdi>{entry.note}</bdi></p>}
+    </div>)}
+  </details>;
+}
+
 export function RecoveryAction({ detail, act, service }: { detail: UiRunDetail; act: RunAction; service: UiServiceInfo }) {
   const [note, setNote] = useState("");
   const [ready, setReady] = useState(false);
@@ -169,15 +192,21 @@ export function RecoveryAction({ detail, act, service }: { detail: UiRunDetail; 
   if (detail.liveInThisProcess) return null;
   // 有未知副作用时必须显式选择，普通恢复按钮不能绕过这一步。
   if (detail.status === "RECOVERY_REQUIRED") {
+    const { checkpointId, items } = detail.recovery;
+    if (!checkpointId || !items.length) return <p className="rv-danger">缺少核实检查点或操作记录，请刷新后核对。</p>;
+    const decide = (recoveryDecision: UiRecoveryDecision["recoveryDecision"]) => submit({
+      recoveryCheckpointId: checkpointId, recoveryDecision, recoveryNote: note,
+    } satisfies UiRecoveryDecision);
     return <fieldset className="rv-action" disabled={busy} aria-busy={busy}>
       <h3><TriangleAlert size={18} />请先核实操作结果</h3>
       <p>以下操作可能已经生效。请到目标位置核实后再决定是否继续。</p>
-      {detail.recovery.items.map((item, i) => <p key={i}>{item.what} · {item.sideEffectState}</p>)}
-      <textarea rows={2} aria-label="核实说明" placeholder="记录核实结果（会写入 Trace）" value={note} onChange={(e) => setNote(e.target.value)} />
+      <small className="rv-muted">检查点 · {checkpointId}</small>
+      <RecoveryItems items={items} />
+      <textarea rows={2} aria-label="核实说明" placeholder="记录核实结果（保存到本地历史和 Trace）" value={note} onChange={(e) => setNote(e.target.value)} />
       {environment}
       <div className="rv-buttons">
-        <button className="rv-primary" disabled={!ready} onClick={() => submit({ recoveryDecision: "CONTINUE", recoveryNote: note })}>已核实，继续执行</button>
-        <button className="rv-danger" onClick={() => submit({ recoveryDecision: "ABORT", recoveryNote: note })}>停止并取消</button>
+        <button className="rv-primary" disabled={!ready} onClick={() => decide("CONTINUE")}>已核实，继续执行</button>
+        <button className="rv-danger" onClick={() => decide("ABORT")}>停止并取消</button>
       </div>
     </fieldset>;
   }

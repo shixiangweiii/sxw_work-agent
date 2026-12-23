@@ -43,7 +43,7 @@ export interface SettleInput {
   recoveryItems: RecoveryItem[];
   summary?: string;
   replyTruncated?: boolean;
-  uncollected?: readonly string[];
+  delegatedGaps?: readonly IncompleteItem[];
   /**
    * 第二层（Artifact 级）Verification 的事实（阶段 3 S8，§10.4）。
    *
@@ -55,24 +55,42 @@ export interface SettleInput {
   completionSignals?: CompletionSignalFact[];
 }
 
+/** 旧事实留在审计里。只有明确未启动的请求可以由稍后独立核验通过的同一目标补足。 */
+export function unresolvedVerifications(items: VerificationResult[]) {
+  const later = new Map<string, VerificationResult["actionId"]>();
+  const compensated: NonNullable<RunOutcome["compensated"]> = [];
+  const failed: VerificationResult[] = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const v = items[i]!;
+    if (!v.required) continue;
+    if (v.status === "PASSED") {
+      if (v.obligationKey) later.set(v.obligationKey, v.actionId);
+      continue;
+    }
+    const verifiedBy = v.obligationKey && later.get(v.obligationKey);
+    if (verifiedBy && v.unmetCause === "CANCELLED") compensated.push({ skipped: v.actionId, verifiedBy });
+    else failed.push(v);
+  }
+  return { failed: failed.reverse(), compensated: compensated.reverse() };
+}
+
 export function settleOutcome(input: SettleInput): RunOutcome {
   const art = splitArtifactChecks(input.artifactChecks ?? []);
   const gaps = completionGaps(input.completionSignals ?? [], input.artifactChecks ?? []);
-  for (const id of input.uncollected ?? []) {
-    gaps.push({ what: `子任务 ${id} 未收取`, why: "父任务收尾时尚未取得该任务的终态回执。" });
-  }
+  gaps.push(...(input.delegatedGaps ?? []));
   if (input.replyTruncated) {
     gaps.push({ what: "模型回复被截断", why: "达到单次输出上限，仅保留已收到的正文。" });
   }
   // 先保留每个缺口，再决定总状态。提前按优先级返回会吞掉其他失败的依据。
-  const failed = input.verifications.filter((v) => v.required && v.status !== "PASSED");
+  const { failed, compensated } = unresolvedVerifications(input.verifications);
   const unknown = input.recoveryItems.map((item) => ({
     what: item.what, why: `副作用状态 ${item.sideEffectState}，需要人工确认`, actionId: item.actionId,
   }));
   const other = [...art.failedDeliverables, ...art.failedOthers, ...unknown, ...gaps];
-  const incompleteItems = [...unmetRequired(input.verifications), ...other];
+  const incompleteItems = [...unmetRequired(failed), ...other];
   const onlyRefused = other.length === 0 && failed.length > 0 && failed.every((v) => v.unmetCause === "USER_REJECTED");
   return {
+    ...(compensated.length ? { compensated } : {}),
     kind: art.failedDeliverables.length ? "FAILED"
       : !incompleteItems.length ? "SUCCESS"
       : onlyRefused ? "USER_REJECTED" : "COMPLETED_WITH_LIMITS",
@@ -291,12 +309,14 @@ export function settleWallOutcome(
   input: SettleInput,
 ): RunOutcome {
   const art = splitArtifactChecks(input.artifactChecks ?? []);
+  const { failed, compensated } = unresolvedVerifications(input.verifications);
   const incompleteItems = [
-    ...unmetRequired(input.verifications),
+    ...unmetRequired(failed),
     ...art.failedDeliverables,
     ...art.failedOthers,
     // 撞墙的 kind 不受它影响，但 handoff 要把「哪一步没人接、哪些写入没声明」说出来。
     ...completionGaps(input.completionSignals ?? [], input.artifactChecks ?? []),
+    ...(input.delegatedGaps ?? []),
     ...input.recoveryItems.map((r) => ({
       what: r.what,
       why: `副作用状态 ${r.sideEffectState}`,
@@ -305,6 +325,7 @@ export function settleWallOutcome(
   ];
   return {
     kind,
+    ...(compensated.length ? { compensated } : {}),
     summary: deterministicWallHandoff(kind, input, art.delivered, incompleteItems),
     // 撞墙也可能已经产出了合格的交付物 —— 撞墙的是 Run，不是那份产物。
     // 恒空会让「跑到一半没预算了，但清单已经写好了」在 outcome 上看不出来。

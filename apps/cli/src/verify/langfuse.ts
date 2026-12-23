@@ -173,6 +173,7 @@ async function verifyEntrypoints(canary: string) {
     web.stdout.on("data", (data) => { output += data; });
     web.stderr.resume();
     let id: string;
+    let recoveryCheckpointId: string;
     try {
       const url = await until(async () => {
         if (web.exitCode !== null) throw Error("隔离 Web 服务提前退出");
@@ -187,14 +188,16 @@ async function verifyEntrypoints(canary: string) {
           signal: AbortSignal.timeout(5000),
         });
         if (!response.ok) throw Error("回环服务返回 HTTP " + response.status);
-        return await response.json() as { runId: string; pending: { pendingId: string }[]; status: string };
+        return await response.json() as {
+          runId: string; pending: { pendingId: string }[]; status: string; recovery: { checkpointId?: string };
+        };
       };
       const state = await api("state") as unknown as import("../../../web-api.js").UiStateResponse;
       const scope = { activeWorkspaceId: state.activeWorkspaceId, expectedApprovalMode: state.service.approvalModeId };
       id = (await api("runs", { ...scope, expectedBudgetVersion: state.service.budgetVersion, task: canary })).runId;
       const card = await until(async () => (await api("state")).pending[0]);
       await api("pending/" + card.pendingId, { ...scope, runId: id, kind: "APPROVAL", approved: true });
-      await until(async () => (await api("runs/" + id)).status === "RECOVERY_REQUIRED" || undefined);
+      recoveryCheckpointId = await until(async () => (await api("runs/" + id)).recovery.checkpointId);
     } finally {
       web.kill("SIGTERM");
       const timer = setTimeout(() => web.kill("SIGKILL"), 5000);
@@ -202,7 +205,8 @@ async function verifyEntrypoints(canary: string) {
     }
     const cli = (...rest: string[]) => promisify(execFile)(process.execPath, args("cli", ...rest),
       { ...opts, timeout: 30000, encoding: "utf8" });
-    const resumed = await cli("--resume", id, "--recovery-decision", "CONTINUE", "--recovery-note", canary);
+    const resumed = await cli("--resume", id, "--recovery-checkpoint", recoveryCheckpointId,
+      "--recovery-decision", "CONTINUE", "--recovery-note", canary);
     const [run = [], resume = []] = requests;
     const traceId = run[0]?.traceId ?? "";
     const jsonl = readFileSync(join(workspace, ".workagent/runs", id + ".jsonl"), "utf8")

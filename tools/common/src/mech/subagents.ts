@@ -17,24 +17,27 @@ export interface SubagentChannel {
   spawn(action: PreparedAction, ctx: ToolExecutionContext, input: { task: string; file?: string }): Promise<ToolExecutionOutcome>;
   wait(action: PreparedAction, ctx: ToolExecutionContext, input: { agentId: string; timeoutMs?: number }): Promise<ToolExecutionOutcome>;
   cancel(action: PreparedAction, ctx: ToolExecutionContext, input: { agentId: string }): Promise<ToolExecutionOutcome>;
+  resolve(action: PreparedAction, ctx: ToolExecutionContext, input: { agentId: string; resolution: string }): Promise<ToolExecutionOutcome>;
 }
 
 export const agentToolDefinition: ToolDefinition = {
   id: asId("tool_agenttool"),
-  version: "1.0.0",
+  version: "2.0.0",
   name: "agenttool",
   description:
     "管理本次任务的独立子 Agent。spawn 只传自包含的 task 和可选的一份文件快照 file，子 Agent 看不到父对话，不能访问其他文件或外部工具。" +
     "互不依赖的任务可同批多次 spawn 并行执行。每个子任务消耗模型额度，简单工作直接完成。" +
-    "拿到 agentId 后用 wait 取回结果。RUNNING 表示仍在执行，可以继续等，不能假定任务已完成。cancel 取消指定子任务。",
+    "wait 领取结果或按原编号接续 PAUSED。RUNNING 仍在执行。timeoutMs=0 只查状态，不接续也不领取。cancel 取消指定子任务。" +
+    "若领取回执含 needsResolution，请核实后用 resolve 记录实际补救或无需继续的理由。未解决则保留缺口。",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     properties: {
-      action: { type: "string", description: "spawn、wait 或 cancel" },
+      action: { type: "string", description: "spawn、wait、cancel 或 resolve" },
       task: { type: "string", description: `仅 spawn 必填。写全目标、必要背景、约束和期望的结果，最多 ${MAX_TASK_CHARS} 个 UTF-16 字符` },
       file: { type: "string", description: "仅 spawn 可选。工作区相对路径，一份普通 UTF-8 文本，最多 128 KiB，禁止链接、凭证与内部状态文件" },
-      agentId: { type: "string", description: "仅 wait、cancel 必填。传入本次 spawn 返回的 agentId" },
+      agentId: { type: "string", description: "wait、cancel、resolve 必填。传入本次 spawn 返回的 agentId" },
+      resolution: { type: "string", description: "仅 resolve 必填。已补做的依据或不再需要的理由，1～512 个字符" },
       timeoutMs: { type: "number", description: `仅 wait 可选。等待毫秒数，整数 0～${MAX_WAIT_MS}，默认 ${DEFAULT_WAIT_MS}，0 立即查询` },
     },
     required: ["action"],
@@ -77,7 +80,8 @@ function rejected(reason?: string): ToolExecutionOutcome {
 export async function executeAgentTool(
   input: Record<string, unknown>, action: PreparedAction, ctx: ToolExecutionContext, channel?: SubagentChannel,
 ): Promise<ToolExecutionOutcome> {
-  const { action: op, task, file, agentId, timeoutMs } = input;
+  const { action: op, task, file, agentId, timeoutMs, resolution } = input;
+  if (op !== "resolve" && resolution !== undefined) return rejected("只有 resolve 可以传入 resolution。");
   if (op === "spawn") {
     if (agentId !== undefined || timeoutMs !== undefined) return rejected("spawn 仅接受 task 和可选的 file。");
     if (typeof task !== "string" || !task.trim() || task.length > MAX_TASK_CHARS) {
@@ -89,9 +93,16 @@ export async function executeAgentTool(
     if (!channel) return rejected();
     return channel.spawn(action, ctx, file === undefined ? { task } : { task, file });
   }
-  if (op !== "wait" && op !== "cancel") return rejected("action 须为 spawn、wait 或 cancel。");
+  if (op !== "wait" && op !== "cancel" && op !== "resolve") return rejected("action 须为 spawn、wait、cancel 或 resolve。");
   if (typeof agentId !== "string" || !agentId.trim()) return rejected("请提供 spawn 返回的 agentId。");
   if (task !== undefined || file !== undefined) return rejected("只有 spawn 可以传入 task 或 file。");
+  if (op === "resolve") {
+    if (timeoutMs !== undefined || typeof resolution !== "string" || !resolution.trim() || resolution.length > 512) {
+      return rejected("resolve 只接受 agentId 和 1～512 个字符的非空 resolution。");
+    }
+    if (!channel) return rejected();
+    return channel.resolve(action, ctx, { agentId, resolution: resolution.trim() });
+  }
   if (op === "cancel") {
     if (timeoutMs !== undefined) return rejected("cancel 仅接受 agentId。");
     if (!channel) return rejected();

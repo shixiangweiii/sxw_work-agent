@@ -128,6 +128,8 @@ export function readReceipts(entries: TranscriptEntry[]): Map<string, ActionRece
 }
 
 export interface ActionPreFingerprint {
+  /** 同批连续改写同一目标时，仅最后一步能直接与当前文件比较。 */
+  targetId?: string;
   toolCallId: string;
   toolName: string;
   /** Verifier 定义的内容，Runtime 不解释（见 ObservationResult.fingerprint）。 */

@@ -12,6 +12,7 @@ import type {
   ResourceReference,
   ResourceStorePort,
   ResourceTextPage,
+  RunSpecId,
 } from "@workagent/harness-runtime";
 import { MAX_RESOURCE_BYTES, imageDimensions, isModelImageMediaType } from "@workagent/harness-runtime";
 import type { Db } from "./db.js";
@@ -31,8 +32,17 @@ interface ResourceRow {
 
 export class SqliteResourceStore implements ResourceStorePort {
   private static readonly MAX_PAGE_CHARS = 12_000;
+  private readonly childPrefix?: string;
 
-  constructor(private readonly db: Db) {}
+  constructor(private readonly db: Db, childSpecId?: RunSpecId) {
+    // ref 是唯一主键。把归属写入新引用即可复用现有内容存储，已提交的每一条引用都不可改属。
+    // 读取时用冻结规格重新算前缀，不能从模型提供的 ref 选择权限。普通工作区也不得读子任务专属引用。
+    if (childSpecId) this.childPrefix = "res_child_" + createHash("sha256").update(childSpecId).digest("hex") + "_";
+  }
+
+  private owns(ref: string) {
+    return this.childPrefix ? ref.startsWith(this.childPrefix) : !ref.startsWith("res_child_");
+  }
 
   async put(input: ResourcePutInput): Promise<ResourceReference> {
     if (input.kind === "text" && typeof input.content !== "string") {
@@ -81,7 +91,7 @@ export class SqliteResourceStore implements ResourceStorePort {
     }
 
     const contentHash = createHash("sha256").update(bytes).digest("hex");
-    const ref = `res_${contentHash.slice(0, 12)}_${Math.random().toString(36).slice(2, 8)}`;
+    const ref = `${this.childPrefix ?? "res_"}${contentHash.slice(0, 12)}_${Math.random().toString(36).slice(2, 8)}`;
     const createdAt = Date.now();
 
     inTransaction(this.db, () => {
@@ -121,6 +131,28 @@ export class SqliteResourceStore implements ResourceStorePort {
         : { suggestedFilename: input.suggestedFilename }),
       redactionDisposition: input.redactionDisposition,
     };
+  }
+
+  /** 新实验库只接收父回执明确列出的已脱敏文本。保留原 ref，绝不复制整个源库。 */
+  importTextReferences(source: Db, refs: Pick<ResourceReference, "ref" | "contentHash" | "sizeBytes">[]) {
+    const original = new SqliteResourceStore(source);
+    const unique = new Map(refs.map((ref) => [ref.ref, ref]));
+    inTransaction(this.db, () => {
+      for (const [ref, expected] of unique) {
+        const row = original.select(ref, true);
+        if (this.childPrefix || !row?.content || row.kind !== "text" || row.redaction_disposition !== "TEXT_REDACTED" ||
+            row.content_hash !== expected.contentHash || row.content.length !== expected.sizeBytes ||
+            createHash("sha256").update(row.content).digest("hex") !== expected.contentHash) {
+          throw new Error("历史文本证据缺失或不一致，拒绝导入。");
+        }
+        this.db.prepare("INSERT OR IGNORE INTO resource_blobs (content_hash, size_bytes, content) VALUES (?, ?, ?)")
+          .run(row.content_hash, row.content.length, row.content);
+        this.db.prepare(`INSERT INTO resource_refs
+          (ref, content_hash, kind, media_type, label, suggested_filename, redaction_disposition, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(ref, row.content_hash, row.kind, row.media_type, row.label,
+          row.suggested_filename, row.redaction_disposition, Date.now());
+      }
+    });
   }
 
   async getMetadata(ref: string): Promise<ResourceReference | undefined> {
@@ -217,6 +249,7 @@ export class SqliteResourceStore implements ResourceStorePort {
 
   async discardUncommitted(refs: string[]): Promise<void> {
     const unique = [...new Set(refs)];
+    if (unique.some((ref) => !this.owns(ref))) throw new Error("拒绝清理其他任务的资源。");
     if (unique.length === 0) return;
     inTransaction(this.db, () => {
       const hashes = unique.flatMap((ref) => {
@@ -238,6 +271,7 @@ export class SqliteResourceStore implements ResourceStorePort {
   }
 
   private select(ref: string, withContent: boolean): ResourceRow | undefined {
+    if (!this.owns(ref)) return undefined;
     const contentColumn = withContent ? ", b.content AS content" : "";
     const row = this.db
       .prepare(

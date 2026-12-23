@@ -1,28 +1,7 @@
-/**
- * 中断机制（V05 §9.1）。
- *
- * 三种中断，三种机制，全都不持久化：
- *
- *   Cancel           单个 AbortController          立即，协作式
- *   Interject        进程内队列                    每轮迭代开始处排空
- *   Approval 决策     审批回调的 await              Action 执行前
- *
- * 「不持久化」是消息级恢复的直接推论：进程死了 Run 就结束，
- * 恢复时读 transcript 重来。队列里没排空的东西不是事实。
- *
- * 没有 Pause / Unpause —— 产品上的「暂停」实现为 cancel() ＋ 稍后 resume()。
- */
-
+/** 取消信号只在段内有效。插话先写入收件记录，恢复时根据已投递的 USER 消息去重。 */
 import { SegmentJobs } from "../jobs.js";
+import type { TranscriptEntry } from "../../types/transcript.js";
 
-/**
- * 进程内插话队列。
- *
- * 【定】已排空并落盘为消息的才是事实，队列里的不是。
- * 因此 drain() 之后调用方必须先把它们落盘再进内存 messages（不变量 5）。
- *
- * 以唯一 ID 关联发送回执和已提交消息，避免相同文本相互误认。
- */
 interface Interjection {
   id: string;
   content: string;
@@ -32,6 +11,22 @@ export class InterjectQueue {
   private wake = new AbortController();
   get signal(): AbortSignal { return this.wake.signal; }
   private items: Interjection[] = [];
+  accepting = true;
+
+  get pending() { return this.items.length > 0; }
+
+  restore(entries: TranscriptEntry[]) {
+    const queued = new Map<string, Interjection>();
+    for (const { meta, message } of entries) {
+      if (meta?.metaKind === "INTERJECTION_QUEUED") {
+        const { id, content } = meta;
+        if (typeof id !== "string" || typeof content !== "string") throw new Error("插话收件记录损坏");
+        queued.set(id, { id, content });
+      }
+      if (message?.origin === "USER" && message.interjectionId) queued.delete(message.interjectionId);
+    }
+    for (const item of queued.values()) this.push(item);
+  }
 
   push(item: Interjection): void {
     this.items.push(item);
@@ -54,6 +49,7 @@ export class InterjectQueue {
  * 一个 Run 一个 controller —— 不要为每一步新建，否则取消传不下去。
  */
 export class RunInterrupts {
+  paused = false;
   delegation?: import("../../budget/delegation.js").DelegationSession;
   private readonly controller = new AbortController();
   readonly interjections = new InterjectQueue();

@@ -242,7 +242,7 @@ export type RunEvent =
       axis: string; used: number; limit: number;
       context?: Pick<TokenCount, "source" | "accuracy" | "baseTokens" | "fallbackReason"> & { reservedOutputTokens: number; irreducibleTokens?: number };
     }>
-  | Ev<"RecoveryRequired", { items: number }>
+  | Ev<"RecoveryRequired", { recoveryCheckpointId: string; items: number }>
   | Ev<"ProgressWarning", ProgressSignal>
   | Ev<"NoProgressDetected", ProgressSignal>
   /**
@@ -250,7 +250,7 @@ export type RunEvent =
    * 【定】没有这条事件，Run 不得从 RECOVERY_REQUIRED 继续 ——
    * 「交用户决定」必须真的拿到一个决定，而不是下次 resume() 自动放行。
    */
-  | Ev<"RecoveryResolved", { decision: "CONTINUE" | "ABORT"; items: number; note?: string }>
+  | Ev<"RecoveryResolved", { recoveryCheckpointId: string; decision: "CONTINUE" | "ABORT"; items: number; note?: string }>
   | Ev<"RuntimeErrorOccurred", { error: RuntimeErrorRecord; invocationId?: ModelInvocationId }>
   | Ev<"ModelInvocationAuditFailed",
       {

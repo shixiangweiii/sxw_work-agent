@@ -461,10 +461,10 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
         "ERROR",
       );
     case "RecoveryRequired":
-      return mk(`需要人工确认的未知副作用：${ev.payload.items} 项`, "ERROR");
+      return mk(`需要人工核实 · ${ev.payload.recoveryCheckpointId} · ${ev.payload.items} 项`, "ERROR");
     case "RecoveryResolved":
       return mk(
-        `恢复决策 ${ev.payload.decision}（${ev.payload.items} 项）` +
+        `恢复决策 ${ev.payload.decision} · ${ev.payload.recoveryCheckpointId} · ${ev.payload.items} 项` +
           (ev.payload.note ? `：${ev.payload.note}` : ""),
         "WARN",
       );

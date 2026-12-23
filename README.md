@@ -2,7 +2,7 @@
 
 用于个人研究和日常办公的 Agent Harness。重点是执行可观察、中断可恢复、交付能核实。
 
-**2026-12-23 · 支持通过 `agenttool` 异步派生上下文隔离的子 Agent。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
+**2026-12-23 · 父子任务可从 SQLite 接续，人工核实按检查点处理。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可用 `agenttool` 异步派生上下文隔离的子 Agent，或用独立的 `checkpoint` 命令回看决策、创建实验分支。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
 
 历史实测覆盖百炼、DeepSeek、跨进程恢复、Web 多轮任务、浏览器、真实桌面键盘操作和云沙箱。范围和限制见[10 月集成报告](sxw_aicoding/验收报告/2026-10-16-Atlas集成fcsandbox全量验收报告.md)。下文列出的日常回归使用本地替身。
 
@@ -42,7 +42,7 @@ npm run dev -- --task "看看根目录里有什么，然后写一份 summary.txt
 - 恢复、预算决策、切换审批方式和应答都要带项目 ID 及预期审批方式，应答另带对应 `runId`。插话与取消要求项目 ID，保存偏好必须带预算版本。损坏的请求拒绝执行，目标已变化时刷新确认。插话回执按 ID 匹配，同一句可以多次发送。
 - 两个视图显示全局档位和当前 Run 的临时自动批准状态，可撤销。更换项目回到服务启动时的档位。执行权限只能在启动时设置。
 - 工作区按真实目录登记，拒绝根目录、用户主目录和指向它们的别名。切换前先校验目标。写入注册表使用短时 `.lock`，若进程异常终止留下锁文件，先核对文件中的进程号及有无其他写入者。
-- 恢复沿用冻结的提示和工具顺序。工具增删、声明变化、执行权限或端点身份不符时明确拒绝。当前 RunSpec 必须含预算策略。升级前请先结束旧任务，缺少策略的历史快照不做迁移。
+- 继续执行沿用冻结的提示和工具顺序。工具增删、声明变化、执行权限或端点身份不符时明确拒绝。只想结束暂停的任务时，可在原工作区和原沙箱档位下选择预算 `STOP` 或核实 `ABORT`，无需恢复旧模型和工具。当前 RunSpec 必须含预算策略，旧快照缺少策略或核实编号时不自动迁移。
 
 ### 把耗时分析交给子 Agent
 
@@ -50,14 +50,16 @@ npm run dev -- --task "看看根目录里有什么，然后写一份 summary.txt
 
 > 用 agenttool 并行派两个子 Agent 分别审阅 a.md 和 b.md。各自只拿对应文件，找出三处缺少依据的结论并给出原文位置。你先整理评判标准，等两边结果回来后再统一核对和汇总。
 
-父模型只有一个新增工具。它用 `spawn` 交付自包含的任务，拿到 `agentId` 后可以继续做别的事。子任务结束时，父模型在下一轮收到状态提示，使用 `wait` 取回短结论与用量。等待可被插话唤醒。用 `cancel` 可定向停止子任务。等待超时的 `RUNNING` 只说明仍在执行。
+父模型用 `agenttool` 的 `spawn` 交付自包含的任务，拿到 `agentId` 后可以继续做别的事。后续轮次会提示已完成或暂停的子任务。
 
-- **数据范围**。子任务有独立系统提示和消息记录，只接收明确转交的任务文字和可选的一份工作区 UTF-8 文本快照。子模型能按页读快照、声明未满足项，不能自行读盘、写入、联网、使用父技能、MCP 或再派生。勿在任务或材料里夹带无关历史和凭证。
+- **查询和领取**用同一条 `wait`。传 `timeoutMs: 0` 只查状态，即使已完成也不领取。省略超时或传正整数可按原编号接续 `PAUSED`、等待并领取短结论与用量。插话可提前结束等待。`RUNNING` 表示仍在执行，`cancel` 可定向停止并领取实际终态。
+- **处理缺口**时看领取回执的 `needsResolution`。子任务未成功或结论被截断时，父模型核实、补做后用 `resolve` 记录依据，或说明为何不再需要这项工作。正常收尾时，未领取和未处置的结果都会保留在未完成项中。处置说明由父模型提供，仍需核对原证据。
+- **数据范围**限于明确转交的任务文字、可选的一份工作区 UTF-8 文本快照和子任务自己的回执及压缩索引。子模型能按页读快照和自有资源、声明未满足项，不能自行读盘、写入、联网、使用父技能、MCP 或再派生。勿在任务或材料里夹带无关历史和凭证。
 - **开销**。每个父 Run 最多同时运行 3 个、累计创建 6 个子任务。子模型沿用父端点，模型与工具调用次数、计费输入和输出计入父预算。标准模式下子任务另有限额。**长任务模式下，新派生的子任务默认也按长任务执行**，继承连续失败保护设置。父任务在预算检查点改成长任务后，后续派生同样生效。多开模型可能增加总开销。串行依赖强或简单的工作直接处理。
-- **查看和恢复**。工作台的「子 Agent」卡片展示状态和用量，点击查看独立白盒记录。`--list-runs` 在父任务下列出子任务。取消或结束父执行段会回收仍在运行的子任务。进程意外退出后恢复父编号，已提交的结果可复用，仍在途的子任务在重放派生或等待时按原编号接续。
-- **升级**。原有数据库仍可打开。旧任务若因冻结工具清单不同而无法恢复，请新建任务。受限的会后跟进预设没有 `agenttool`。
+- **查看和恢复**时使用父任务编号。工作台的「子 Agent」卡片展示状态、用量、领取和处置记录，点击查看独立白盒记录。`--list-runs` 在父任务下列出子任务。父任务等待追加预算或人工核实时，在途子任务暂停。强杀后恢复父任务会重新登记失联子任务，按 `PAUSED` 处理。重放同一次派生仅返回原编号，普通等待可接续，已完成的结果可复用。父任务取消或结束时，尚未完成的委派会被取消。
+- **升级**后 `agenttool` 使用 2.0.0 契约。原有数据库仍可打开，冻结工具契约不匹配的旧任务请用原装配续跑或新建任务。受限的会后跟进预设没有 `agenttool`。
 
-详见[官方实践对比、工具参数和验证记录](sxw_aicoding/架构设计/Atlas隔离子任务.md)。可运行 `npm run verify:subagents` 和 `npm run verify:subagent-ui`，均使用本地替身模型。
+详见[官方实践对比、工具参数和验证记录](sxw_aicoding/架构设计/Atlas隔离子任务.md)。可运行 `npm run verify:subagents`、`npm run verify:subagent-resume` 和 `npm run verify:subagent-ui`，均使用本地替身模型。
 
 ### 模型配置
 
@@ -170,7 +172,7 @@ MCP 工具档位只能来自人写的配置，不读取服务器自述的 `annot
 }
 ```
 
-缺省关闭。启动时查本地版本、账号及已启用命令的契约。`read` 可查询本人今天到期的待办和本人全部未完成待办，例如“查询我今天到期的钉钉待办，在当前工作区生成 Markdown 摘要”。`read-write` 再开放给自己创建待办，支持带时区的截止时间。改配置后重启服务。一个服务使用一个钉钉账号，可切换本地工作区。恢复旧 Run 需要匹配原账号、工具集及二进制版本。
+缺省关闭。启动时查本地版本、账号及已启用命令的契约。`read` 可查询本人今天到期的待办和本人全部未完成待办，例如“查询我今天到期的待办，在当前工作区生成 Markdown 摘要”。`read-write` 再开放给自己创建待办，支持带时区的截止时间。改配置后重启服务。一个服务使用一个钉钉账号，可切换本地工作区。继续执行旧 Run 需要匹配原账号、工具集及二进制版本。
 
 DWS 在宿主机使用已登录的身份。这些专用工具约束自身调用，通用 shell 继续执行原审批与沙箱策略。任务 ID、标题、截止时间和状态可进入当前模型与本地请求审计。每次创建都有独立的确认卡，AUTO 模式也要人工批准。回读同时核对 ID、标题及截止时间。未设置截止时间时发现远端有日期，同样需要人工核实。远端可能已创建而结果不明时，Run 显示 `RECOVERY_REQUIRED`，依据任务 ID 或钉钉客户端实际状态核实，再从 CLI 或 Web 选择继续或取消。继续不会重新提交旧的创建。
 
@@ -353,11 +355,11 @@ npm run ui -- --max-turns 50 --on-budget ask
 npm run dev -- --budget-mode unlimited --task "逐个核对当前目录中的报告，生成汇总"
 npm run dev -- --budget-mode standard --on-budget stop --max-turns 10 --task "列出项目文件"
 
-# 暂停后使用终端显示的 Run ID、检查点 ID、工作目录和原入口参数
-npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision extend --add-budget turns=10,modelCalls=10
-npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision summary
-npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision unlimited
-npm run dev -- --resume <runId> --budget-checkpoint <id> --budget-decision stop
+# 暂停后按终端提示填入工作目录、Run ID、预算检查点 ID 和原入口参数，四选一
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID" --budget-checkpoint "$BUDGET_ID" --budget-decision extend --add-budget turns=10,modelCalls=10
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID" --budget-checkpoint "$BUDGET_ID" --budget-decision summary
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID" --budget-checkpoint "$BUDGET_ID" --budget-decision unlimited
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID" --budget-checkpoint "$BUDGET_ID" --budget-decision stop
 ```
 
 TTY 也可在提示时输入 `+10`、`turns=5,modelCalls=5`、`summary`、`unlimited` 或 `stop`，直接回车保留暂停。非交互式入口打印续跑命令后退出，AUTO 也不会替人追加。长任务用 `--failure-guard on|off` 控制连续失败保护。普通 `--resume` 不接受 `--max-*`。
@@ -366,12 +368,56 @@ TTY 也可在提示时输入 `+10`、`turns=5,modelCalls=5`、`summary`、`unlim
 
 工作台默认读取最近 40 轮，按需加载更早步骤。内存保留近期 8 次已结束执行的回退数据，较早的诊断依赖落盘 Trace。白盒保留完整执行记录。Trace 是诊断来源，恢复使用 SQLite。工作台与白盒都可追溯调整时间、修订号及检查点。已登记文件若在暂停后发生变化，预算卡会提示原验证状态失效。
 
+### 中断恢复与人工核实
+
+CLI 与 Web 共用工作区内的 SQLite 库，可跨入口接续。恢复时使用原工作区、原沙箱档位和相同任务预设。若指定过 `--db`，仍需指向原库。未完成的普通执行可能立即调用模型或工具。请将以下命令中的变量替换为实际路径和终端显示的编号。
+
+```bash
+npm run dev -- --workspace "$WORKSPACE" --list-runs
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID"
+```
+
+| 读到的状态 | 如何处理 |
+|---|---|
+| `RUNNING`、等待审批或等待接管，且原执行进程已退出 | 恢复原 Run。已提交的工具结果和拒批记录会保留。尚未完成的审批或接管可能再次询问。 |
+| `BUDGET_REQUIRED` | 按上节处理预算检查点。仅总结阶段不再接收插话。 |
+| `RECOVERY_REQUIRED` | 单独传 `--resume` 会打印待核实项、当前检查点和可用命令。先核对实际文件、外部账号或作业状态，再决定是否继续。 |
+| `CANCELLED` | 可以再次恢复父任务。未知操作仍需核实，取消不会撤销已发生的外部写入。 |
+| `COMPLETED`、`FAILED` | 已结算。需要继续工作可发起新任务或追问。 |
+
+#### 核实当前一批操作
+
+使用本次展示的 `RECOVERY_ID`，下列两条命令只选其一。继续执行时还要带回原有的工具配置等入口参数。会后跟进用 `npm run meeting`，继续执行须使用原 DWS 配置。
+
+```bash
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID" --recovery-checkpoint "$RECOVERY_ID" --recovery-decision CONTINUE --recovery-note "已核对原始记录，操作已生效"
+npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID" --recovery-checkpoint "$RECOVERY_ID" --recovery-decision ABORT
+```
+
+- `CONTINUE` 记录本批核实结果并继续原 Run。核实决定不授权新操作。可选说明仅保存在本地决策记录和已启用的 Trace 中，不作为模型指令。需要改变后续任务时另行补充说明。
+- `ABORT` 保留未知项并将任务收在 `CANCELLED`。它与预算 `STOP` 均在本地完成，连同未完成子任务的取消一起提交。CLI 无需加载旧的 DWS、MCP 或模型环境。Web 仍需能启动当前服务，启动时配置的常驻进程照常运行。
+- 两个界面都展示当前核实编号和历史决策。HTTP 从 `GET /api/runs/:id` 读取 `recovery.checkpointId`、`recovery.items` 及 `recovery.decisions`。向 `POST /api/runs/:id/resume` 提交 `activeWorkspaceId`、`expectedApprovalMode`、`recoveryCheckpointId`、`recoveryDecision` 和可选的 `recoveryNote`。决策漏传编号返回 400，旧编号不能处理同一 Run 后来出现的核实项，收到 409 请刷新并重新核对。预算决策使用独立的 `/budget` 接口。
+
+#### 恢复时能保留什么
+
+- **运行事实**存放在 SQLite。执行状态、工具结算、人工决定和已完成的交接可在重启后读回。已入队的插话按编号恢复，写入用户消息后不再重复投递。连续失败、无进展检查和累计用量沿用已提交的记录。一次执行的 Trace 和调用审计仅用于诊断。
+- **工具写入**按调用逐项判断。已结算的同批前项直接复用。尚未配对的 `write_file`、`edit_file` 和 `materialize_resource` 会比对操作前的内容、预期字节与当前文件。已达目标时补核验和相应登记，仍在前态且未达目标时记录未完成，出现第三种内容或缺少必要证据时暂停核实。恢复不会用旧内容覆盖离线编辑。
+- **模型请求**按派发阶段记账。编帧或打开审计时取消，不占用调用次数。进入派发阶段后，Runtime 先持久化调用记录再请求模型。进程失联时可能无法确认请求是否到达供应商，已占用的调用次数仍保留。缺少最终用量的请求记入 `unconfirmedModelCalls`，只累计已知用量。流式残句不进入恢复消息，后续重试会关联 `retryOf`，可能再次计费。
+
+#### 历史决策与分支实验
+
+用 `npm run checkpoint -- --help` 查看独立实验入口。它读取工作区默认的 `.workagent/runs.db`。先用 `list` 查父任务在模型请求前保存的决策点，再选其中一个 `sequence` 回看。这里的序号和人工核实、追加预算使用的编号各自独立。
+
+```bash
+npm run checkpoint -- list --workspace "$WORKSPACE" --run "$RUN_ID"
+npm run checkpoint -- show --workspace "$WORKSPACE" --run "$RUN_ID" --at "$SEQUENCE"
+```
+
+`list`、`show` 和 `fork` 不调用模型。`fork` 在源目录外的新目录建立独立的暂停分支，原 Run 保持不变。只有当时已采集文件快照，分支才会还原相应文件。日常运行默认不采集文件，实验可用 `run --files` 主动启用。`run` 和 `resume` 会调用所选模型，默认允许写入实验目录。历史回看和分支不能回滚外部操作。完整流程、文件范围和局限见[Atlas 持久化与历史检查点](sxw_aicoding/架构设计/Atlas持久化与历史检查点.md)。
+
 ### 其余入口
 
 ```bash
-npm run dev -- --list-runs                        # 库里有哪些 Run
-npm run dev -- --resume <runId>                   # 接上一个没跑完的 Run
-npm run dev -- --resume <runId> --recovery-decision CONTINUE --recovery-note "已人工确认"
 npm run dev -- --endpoint bailian --task "..."   # 换对照端点（受枚举约束，拼错立刻失败）
 npm run dev -- --mcp-config ./my-mcp.json --task "..."  # 使用其他 MCP 配置
 ```
@@ -410,6 +456,13 @@ npm run verify:budget-workspace    # 双视图浏览器预算流程
 npm run verify:long-run            # 1,000 轮、重启、压缩、分页与回放
 npm run verify:long-context        # DeepSeek 形状千轮换段、取消和重启续跑
 npm run verify:context-checkpoint  # 已配对检查点、预警与不可压缩时的硬限
+npm run verify:durable-loop       # 逐项结算、拒批、插话、流中断与保护状态
+npm run verify:model-accounting   # 派发前取消、回环 SDK 流未结束与用量口径
+npm run verify:file-recovery      # 文件前态、目标态、离线冲突与产物复核
+npm run verify:recovery-decision  # 核实编号、重启读回、过期操作与本地结束
+npm run verify:subagent-resume    # 父子暂停、按原编号接续、证据隔离和缺口处置
+npm run verify:checkpoint-files   # 文件快照去重、还原、链接与敏感文件边界
+npm run verify:history-checkpoint # 回看当时的父子记录、独立分支和证据导入
 npm run verify:all                 # 运行全部已注册脚本，每条打印可读证据与判据合计
 ```
 
@@ -422,6 +475,13 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:resume` | 恢复粒度选错了 —— 这是删掉纯 Kernel 的主要理由 |
 | `verify:compact` | Compact 有实现但没真跑过 |
 | `verify:persistence` | 真 `kill -9` 之后只凭 SQLite 接不上 |
+| `verify:durable-loop` | 恢复后丢失插话、拒批、终态、批内结算或连续失败与重复观察保护 |
+| `verify:model-accounting` | 未派发即扣调用次数、流式用量下限被当成最终值，或仅总结阶段接受无法送达的插话 |
+| `verify:file-recovery` | 旧写入覆盖离线修改、同批前项重复执行、物化来源或文件验证丢失 |
+| `verify:recovery-decision` | 决策与状态未一起提交、旧核实编号被接受、历史依赖 Trace 或结束必须恢复旧配置 |
+| `verify:subagent-resume` | 暂停被当成取消、查询触发新请求、跨子任务读取资源、丢失用量或未处置限制 |
+| `verify:checkpoint-files` | 文件快照丢失版本、覆盖已有目录、接受损坏对象或越过链接与敏感文件限制 |
+| `verify:history-checkpoint` | 读取了之后的事实、混用原任务身份和预算、分支擅自执行或证据缺失 |
 | `verify:budget` | 八条预算轴有一条撞不到墙，或墙钟没扣掉等待 |
 | `verify:budget-resume` | 预算检查点、跨进程续跑、总结限制、授权事务或长任务保护失效 |
 | `verify:budget-cli` | 默认模型、命令行预算与跨进程追加不一致 |
@@ -517,6 +577,8 @@ tools/cloud-sandbox/         一次性云沙箱租约和出网校验
 cases/meeting-actions/       Case 02 任务说明、文件范围与审批前置检查
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
 apps/cli/src/compose.ts      装配、恢复检查与 RunSpec 创建
+apps/cli/src/checkpoint.ts   历史决策点查询、创建独立实验分支和执行实验
+apps/cli/src/subagents.ts    子任务派生、接续、领取、处置与取消
 apps/cli/src/                endpoints、execution-policy、paths、system-prompts、redaction 各自管理一项规则
 apps/cli/                    Composition Root ＋ 终端入口 ＋ 本地验收脚本 ＋ 一次性探针
 apps/workagent-service/      ★阶段 4。Layer 2：投影 / Runtime Host / 三条人机通道 / HTTP ＋ SSE
@@ -593,6 +655,8 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | 二进制 Resource 不做文本扫描，按不透明本地字节保存 | 事件明确记录 `OPAQUE_BINARY_NOT_TEXT_SCANNED`；只允许批准后原样物化 |
 | 基于进展的「还活着」判定（进展是批结算时才排空的） | 需先把工具执行改成 generator |
 | Web 入口同时只允许一个前台 Run（接管/提问通道不带 runId） | 一个前台可派生多个隔离子任务，子任务不接人机通道 |
+| 恢复不能接上供应商已中断的流，未确认请求的最终费用可能高于本地统计 | 核对未确认次数与供应商用量，按需决定是否续跑 |
+| 历史分支只能还原当时已经采集的文件，不会撤销外部写入或继承子任务句柄 | 在独立实验目录复现，外部状态另行核实 |
 | MCP 仅支持本地 stdio；resources/prompts/OAuth 与远程传输未实现 | 出现真实服务器需求时扩协议面 |
 | MCP resource link 只保留链接元数据，不主动拉取链接目标 | 出现需要递归获取的真实服务器需求时再扩协议面 |
 | MCP 登录态、cwd 与磁盘残留位于 transcript/workspace 边界之外 | 保持显式提示；需要会话身份与清理需求时再建机制 |
@@ -612,6 +676,8 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | 文档 | 作用 |
 |---|---|
 | [CLAUDE.md](CLAUDE.md) | 面向协作的工程说明，**最常读的那份** |
+| [Atlas 持久化与历史检查点](sxw_aicoding/架构设计/Atlas持久化与历史检查点.md) | 日常恢复与独立分支实验的边界、命令和验证 |
+| [Atlas 隔离子任务](sxw_aicoding/架构设计/Atlas隔离子任务.md) | 子任务权限、父子暂停、结果领取与缺口处置 |
 | [架构设计 V05](sxw_aicoding/架构设计/历史归档/WorkAgent架构设计_V20260823_05.md) | 历史设计基线；现行行为以源码、本文和验收为准 |
 | [上位基线 v0.4](sxw_aicoding/方案讨论/历史归档/WorkAgent目标定位与技术架构三次对焦讨论进展.md) | 历史目标与原则，用于理解设计来路 |
 | [历史 ADR](sxw_aicoding/ADR/历史归档/) | ADR-0001…0015 及模板；保留决策背景，不冒充现行目录 |

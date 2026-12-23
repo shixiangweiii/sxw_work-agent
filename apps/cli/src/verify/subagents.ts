@@ -171,11 +171,11 @@ async function isolated(root: string, historySize: number) {
       (await c.runtime.list()).every((r) => !rows.some((child) => child.runId === r.runId)),
     "A2 请求、冻结规格和消息均不含父历史、技能、插话、工具观察或兄弟任务，父子关系独立可查");
     // A3 无附件子任务也注册 attachmentSnapshot。
-    verdict(left.tools.map((t) => t.name).sort().join() === "declare_unmet,read_attachment" &&
-      right.tools.map((t) => t.name).join() === "declare_unmet" && !c.requests.has("recursive") &&
+    verdict(left.tools.map((t) => t.name).sort().join() === "declare_unmet,read_attachment,read_resource" &&
+      right.tools.map((t) => t.name).join() === "declare_unmet,read_resource" && !c.requests.has("recursive") &&
       ["recursive", "steal", "guess"].every((key) => result(right, key)?.is_error) &&
       !JSON.stringify(right).includes("附件首段"),
-    "A3 无附件只见 declare_unmet，伪造递归派生、读盘和猜测附件调用全部被拒");
+    "A3 无附件只见缺口声明和自有资源工具，伪造递归派生、读盘和猜测附件调用全部被拒");
     const page = receipt(left, "page"), next = receipt(left, "next");
     fact("冻结附件分页位置 / 末页长度", [page?.nextOffset, next?.content?.length]);
     // A4 将 read_attachment 的 offset 固定为 0。
@@ -331,7 +331,16 @@ async function recover(root: string) {
     const id = (await c.runtime.list())[0]!.runId;
     const before = await c.runtime.children(id);
     const pending = findUnpairedToolUses(await c.ports.transcript.rebuildMessages(id)).length;
-    for await (const _e of c.runtime.resume(id)) { /* 重新打开同一数据库，完整消费恢复事件 */ }
+    const working = before.find((r) => r.status === "RUNNING")!.runId;
+    let interruptedId: string | undefined;
+    for await (const e of c.runtime.resume(id)) {
+      if (e.type === "ResumeStarted") {
+        const saved = await c.facts(working);
+        if ((await c.ports.runs.getStatus(working)) === "PAUSED" && saved.modelAttempt?.phase === "INTERRUPTED_UNKNOWN_USAGE") {
+          interruptedId = saved.modelAttempt.invocationId;
+        }
+      }
+    }
     const after = await c.runtime.children(id);
     const messages = await c.ports.transcript.rebuildMessages(id);
     const parent = c.last("recover");
@@ -349,6 +358,11 @@ async function recover(root: string) {
     verdict(c.bodies("working").length === 1 && receipt(c.last("working"), "before")?.content === "崩溃前证据" &&
       receipt(parent, "wait-working")?.summary === "续跑结论" && (await c.facts(id)).finalOutcome?.kind === "SUCCESS",
     "D2 在途子任务从自己的工具回执继续，保留原始证据，父任务可正常综合");
+    const retried = await c.facts(working);
+    fact("子请求中断 / 重试关联 / 用量未确认次数", [interruptedId, retried.modelAttempt?.retryOf, retried.budgetUsage.unconfirmedModelCalls]);
+    // D3 让 interruptedChildFacts 保留 DISPATCHED，父恢复登记时将无法查到已中断状态。
+    verdict(!!interruptedId && retried.modelAttempt?.retryOf === interruptedId && retried.budgetUsage.modelCalls === 3 &&
+      retried.budgetUsage.unconfirmedModelCalls === 1, "D3 子任务暂停时标明失联请求，重试能关联原编号且不返还调用次数");
   } finally { c.db.close(); }
 }
 

@@ -48,6 +48,7 @@ import {
 import {
   agentToolSnapshot,
   CommonArtifactChecker,
+  diskDeliveryCheck,
   CommonToolHandler,
   CommonVerifier,
   SHELL_RESOLVER_KEY,
@@ -123,6 +124,8 @@ export function gitProvenance(): GitProvenance {
 export type RunEntry = "CLI" | "WEB" | "EVAL";
 
 export interface ComposeOptions {
+  /** 仅用于用户显式选择的历史实验工作区。 */
+  captureFiles?: () => string;
   meeting?: boolean;
   skillsCatalog?: ReturnType<typeof prepareSkills>;
   /** Web 服务启动时解析的配置，各 workspace 共用同一份。 */
@@ -134,6 +137,7 @@ export interface ComposeOptions {
   trace: TraceSinkPort;
   childTrace?: ChildTrace;
   subagentExcludedPaths?: string[];
+  assertAttachmentPath?: (target: string) => void;
   /** 默认随 workspace 落在 `.workagent/model-invocations/`；验收可重定向。 */
   modelAuditDir?: string;
   /** 覆盖端点能力声明。verify:endpoint-profile 靠它换 profile。 */
@@ -361,7 +365,7 @@ export function compose(opts: ComposeOptions): Composed {
   const dbPath = opts.dbPath ?? storage.dbPath;
   const db = opts.sharedDb ?? openWorkspaceDb(dbPath);
 
-  const transcript = new SqliteTranscriptStore(db);
+  const transcript = new SqliteTranscriptStore(db, opts.captureFiles);
   const runStore = new SqliteRunStore(db);
   // 阶段 3：大结果外置与产物登记（§11.4 / §17）。同一个库，同一条 SQL 路径。
   const resources = new SqliteResourceStore(db);
@@ -388,6 +392,8 @@ export function compose(opts: ComposeOptions): Composed {
   const auditDir = opts.modelAuditDir ?? storage.modelAuditDir;
   const subagents = delegates ? new SubagentCoordinator({
     ports: () => ports, profile, workspaceRoot: opts.workspaceRoot, childTrace: opts.childTrace,
+    childResources: (spec) => new SqliteResourceStore(db, spec.id),
+    assertAttachmentPath: opts.assertAttachmentPath,
     // 默认目录也可能映射到工作区的普通目录。附件检查需要核对这些路径的实际位置。
     excludedPaths: [dbPath, auditDir, storage.traceDir, ...(opts.subagentExcludedPaths ?? [])],
   }) : undefined;
@@ -434,7 +440,7 @@ export function compose(opts: ComposeOptions): Composed {
     verification:
       opts.portOverrides?.verification ??
       new CompositeVerifier([
-        new CommonVerifier({ recoveryObservationEnabled: !opts.disableRecoveryObservation }),
+        new CommonVerifier({ resources, recoveryObservationEnabled: !opts.disableRecoveryObservation }),
         ...(selectedMeasurements.size > 0
           ? [new MicroCaseVerifier({ recoveryObservationEnabled: !opts.disableRecoveryObservation })]
           : []),
@@ -454,6 +460,7 @@ export function compose(opts: ComposeOptions): Composed {
     artifacts,
     // workspaceRoot：hash 项要读**磁盘上那一份**产物（见检查器文件头）。
     artifactChecks: new CommonArtifactChecker({ workspaceRoot: opts.workspaceRoot }),
+    deliveryCheck: diskDeliveryCheck(opts.workspaceRoot),
   };
 
   if (opts.meeting) {

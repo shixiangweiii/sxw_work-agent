@@ -54,7 +54,7 @@ import type {
   ToolHandlerPort,
   VerificationPort,
 } from "../ports/index.js";
-import type { ActionReceipt } from "../transcript/index.js";
+import type { ActionPreFingerprint, ActionReceipt } from "../transcript/index.js";
 import { ToolRegistry, validateAndNormalize, effectiveRedaction } from "../tool-runtime/index.js";
 import { effectiveTimeoutMs } from "../types/tool.js";
 import { executeWithProgress } from "./progress.js";
@@ -81,6 +81,7 @@ export interface BatchDeps extends MaterializationDeps, BatchTokenUsage {
   effects: EffectResolverPort;
   verification: VerificationPort;
   approvalDecider: ApprovalDecider;
+  reapprove?: boolean;
   /** 随 AgentSpec 冻结的时区，透传给工具（见 ToolExecutionContext.timezone）。 */
   timezone: string;
   /**
@@ -96,8 +97,10 @@ export interface BatchDeps extends MaterializationDeps, BatchTokenUsage {
    * 「事实存在哪」这件事。它只负责说「这是一条事实」，落在哪由上层决定 ——
    * 主循环和恢复重放共用 executeRunBatch，保持回执及指纹写入时序一致。
    */
+  /** 串行批开始下一步前持久化已结算的副作用，不能用重投第一步覆盖后续完成的修改。 */
+  recordSettlement?: (call: ToolCallRequest, outcome: BatchOutcome, halt: boolean) => Promise<void>;
   recordReceipt?: (receipt: ActionReceipt) => Promise<void>;
-  recordActionFact?: (fact: { toolCallId: string; toolName: string; fingerprint: unknown; at: number }) => Promise<void>;
+  recordActionFact?: (fact: ActionPreFingerprint) => Promise<void>;
   approvalPolicy: ApprovalPolicySnapshot;
   ids: IdGeneratorPort;
   now: () => number;
@@ -128,6 +131,16 @@ export interface BatchOutcome {
   completionSignals: CompletionSignalFact[];
   /** 批被中断（cancel）。已结算的事实保留，未启动的合成 SKIPPED result。 */
   aborted: boolean;
+}
+
+/** 只匹配同一冻结工具、同一规范化入参的幂等文件操作。绝不以相同文件名代替相同目标。 */
+export function obligationKey(def: ToolDefinition, input: unknown) {
+  if (!def.idempotency.isIdempotent || !def.recoveryObservation.observeBeforeRetry) return undefined;
+  const normalized = validateAndNormalize(input, def.inputSchema, def.name);
+  if (!normalized.ok) return undefined;
+  return digest(JSON.stringify([def.name, def.version, normalized.normalized], (_k, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value));
 }
 
 export async function* executeBatch(
@@ -220,6 +233,37 @@ export async function* executeBatch(
     executionMode: "SEQUENTIAL",
   };
 
+  let saved = -1;
+  let offsets = { artifacts: 0, completion: 0, recovery: 0 };
+  const saveStep = async (index: number) => {
+    if (index <= saved || !deps.recordSettlement) return;
+    const call = calls[index]!;
+    const result = ledger.get(call.toolCallId);
+    if (!result || result.type !== "tool_result") return;
+    const action = prepared.at(-1)?.batchIndex === index ? prepared.at(-1) : undefined;
+    const def = deps.registry.get(call.name)?.definition;
+    const rejected = causeByCall.get(call.toolCallId);
+    const prev = offsets;
+    offsets = { artifacts: artifactChecks.length, completion: completionSignals.length, recovery: recoveryItems.length };
+    saved = index;
+    // 纯观察、可重放的委派由原恢复策略处理。后台句柄若失联，必须继续走人工核实。
+    if (yielded || (!rejected && !def?.waitsForHumanInteraction && !def?.recoveryObservation.observeBeforeRetry &&
+        def?.idempotency.isIdempotent && !skipRemaining)) return;
+    if (rejected === "USER_REJECTED") result.deniedByHuman = true;
+    const unmet: VerificationResult[] = [];
+    recordUnmetRequired([call], deps, ledger, verifiedCallIds, actionIdByCall, unmet, causeByCall);
+    const id = actionIdByCall.get(call.toolCallId);
+    await deps.recordSettlement(call, {
+      batch: { ...batch, actions: action ? [{ ...action, batchIndex: 0 }] : [] },
+      results: [result], verifications: [...verifications.filter((v) => v.actionId === id), ...unmet],
+      attempts: attempts.filter((a) => a.actionId === id),
+      rejectedInputs: rejectedInputs.filter((item) => item.batchIndex === index),
+      recoveryItems: recoveryItems.slice(prev.recovery),
+      artifactChecks: artifactChecks.slice(prev.artifacts),
+      completionSignals: completionSignals.slice(prev.completion), aborted,
+    }, skipRemaining);
+  };
+
   yield ev(deps, "ActionBatchPlanned", {
     batchId,
     callCount: calls.length,
@@ -228,6 +272,7 @@ export async function* executeBatch(
 
   try {
     for (let i = 0; i < calls.length; i++) {
+      if (i) await saveStep(i - 1);
       const call = calls[i]!;
 
       // Cancel 落在批中间：未启动 Action 标记 SKIPPED 并合成 result（不变量 7）
@@ -347,11 +392,17 @@ export async function* executeBatch(
           reason: verdict.reason,
         });
         // 失败、超时和取消也必须闭合等待事件，否则预算事务会读到 WAITING_FOR_APPROVAL。
-        const { decision, failure } = await requestApproval(action, deps);
+        // 即使本次入口允许自动审批，恢复中断的审批仍须重新确认，避免离线变化被旧授权覆盖。
+        const proposal = deps.reapprove && !action.resolvedEffect.humanApproval ? {
+          ...action, resolvedEffect: { ...action.resolvedEffect,
+            humanApproval: { summary: "上次审批后未开始执行，请重新核对当前操作。", details: [call.name, resolvedEffect.scope.value] },
+          },
+        } : action;
+        const { decision, failure } = await requestApproval(proposal, deps);
         if (decision.approved && decision.decidedBy === "HUMAN") {
           humanApproval = { actionId, inputDigest: action.inputDigest };
         }
-        yield ev(deps, "ApprovalDecided", {
+        const approvalEvent = ev(deps, "ApprovalDecided", {
           actionId,
           approved: decision.approved,
           reason: decision.reason,
@@ -364,8 +415,10 @@ export async function* executeBatch(
           if (failure) {
             causeByCall.set(call.toolCallId, failure.category === "CANCELLED" ? "CANCELLED" : "NO_APPROVAL");
             settle(call.toolCallId, renderError(failure), true);
-            yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_APPROVAL", reason: failure.safeMessage });
             haltIfDeclared(def);
+            await saveStep(i);
+            yield approvalEvent;
+            yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_APPROVAL", reason: failure.safeMessage });
             continue;
           }
           const byHuman = decision.decidedBy === "HUMAN";
@@ -389,8 +442,11 @@ export async function* executeBatch(
           // 遍历全部 tool block，不 break、不短路。
           // 人拒了「点这里」，依赖它的「接着输入」不该照常执行（ADR-0013）。
           haltIfDeclared(def);
+          await saveStep(i);
+          yield approvalEvent;
           continue;
         }
+        yield approvalEvent;
       }
 
       // 必须在 AttemptStarted 前拿到指纹。观察失败时恢复按未知状态处理。
@@ -408,6 +464,7 @@ export async function* executeBatch(
               toolCallId: call.toolCallId,
               toolName: call.name,
               fingerprint: pre.fingerprint,
+              targetId: def.recoveryObservation.observeBeforeRetry ? digest(JSON.stringify(resolvedEffect.scope)) : undefined,
               at: pre.at,
             });
           }
@@ -673,7 +730,8 @@ export async function* executeBatch(
         haltIfDeclared(def);
         continue;
       }
-      const vr = { ...vrGuarded.value, detail: safeDetail(deps, def, vrGuarded.value.detail) };
+      const vr = { ...vrGuarded.value, detail: safeDetail(deps, def, vrGuarded.value.detail),
+        obligationKey: vrGuarded.value.status === "PASSED" ? obligationKey(def, call.input) : undefined };
       verifiedCallIds.add(call.toolCallId);
       // 只补全已知的未达成原因，验证器明确给出的原因优先。
       const recordedCause = causeByCall.get(call.toolCallId);
@@ -732,6 +790,7 @@ export async function* executeBatch(
         );
         haltIfDeclared(def);
       }
+      if (def.waitsForHumanInteraction || skipRemaining) await saveStep(i);
     }
   } finally {
     /**
@@ -889,8 +948,8 @@ export async function* executeBatch(
 }
 
 /** 写入权限与交付归属分别判定。登记失败时保留真实写入结果，同时给结算留下缺口。 */
-async function* registerArtifact(
-  deps: BatchDeps, callId: string, produced: ProducedArtifact, checks: ArtifactCheckFact[],
+export async function* registerArtifact(
+  deps: Pick<BatchDeps, "artifacts" | "artifactChecks" | "workspaceRoot" | "runId" | "now">, callId: string, produced: ProducedArtifact, checks: ArtifactCheckFact[],
 ): AsyncGenerator<RunEvent, string> {
   if (!deps.artifacts) return "";
   const { workspaceRoot, artifacts } = deps;
@@ -1008,6 +1067,7 @@ function recordUnmetRequired(
     const settledText = settled?.type === "tool_result" ? settled.content : "无结算记录";
     verifications.push({
       id: `ver_unmet_${c.toolCallId}`,
+      obligationKey: causeByCall.get(c.toolCallId) === "CANCELLED" ? obligationKey(def, c.input) : undefined,
       actionId: actionIdByCall.get(c.toolCallId)!,
       mode: def.verification.mode,
       required: true,
@@ -1163,7 +1223,7 @@ function safeDetail(deps: BatchDeps, def: ToolDefinition, detail: string): strin
 }
 
 function ev<T extends RunEvent["type"]>(
-  deps: BatchDeps,
+  deps: Pick<BatchDeps, "runId" | "now">,
   type: T,
   payload: Extract<RunEvent, { type: T }>["payload"],
 ): RunEvent {

@@ -58,17 +58,7 @@ const W = (id: string, path: string, content: string) => ({
   text: `写 ${path}`,
   toolCalls: [{ toolCallId: id, name: "write_file", input: { path, content } }],
 });
-/**
- * 分支二的载体（阶段 3 收口批换成它）。
- *
- * 【定】以前这里用的是 `write_file` —— 但覆盖写**本来就是幂等的**，
- * 它当年被标成非幂等就是为了给分支二凑一个通用工具（见 write-file.ts 的注释）。
- * 那等于拿被测对象身上的一个假声明去测分支分布。
- *
- * `edit_file` 是天然的：替换是**相对**操作，重跑一次结果不同，
- * 而且它声明了 `requiresPreFingerprint: true` —— 崩溃后能不能观察，
- * 真的取决于执行前那条 ACTION_FACT 拍到没有（决 6 要的形状）。
- */
+/** 替换和覆盖写都先观察。替换的预期字节依赖原文。 */
 const E = (id: string, path: string, oldStr: string, newStr: string) => ({
   text: `改 ${path}`,
   toolCalls: [
@@ -105,10 +95,9 @@ const CASES: Case[] = [
     resumeOffset: 1,
   },
   {
-    // 阶段 3 收口批新增：覆盖写现在诚实地声明幂等，它该落分支一。
-    name: "窗口 A ＋ 分支一：覆盖写执行前崩溃 → 直接重跑（幂等）",
+    name: "窗口 A ＋ 分支二：覆盖写执行前崩溃 → 只观察，不重放",
     killAt: "AttemptStarted#1",
-    expectBranch: "IDEMPOTENT_RETRY",
+    expectBranch: "OBSERVE_FIRST",
     script: [W("c1", "w.txt", "内容"), END],
     resumeOffset: 1,
   },
@@ -246,6 +235,7 @@ async function main(): Promise<void> {
             script: c.script,
             measurementTools: c.measurementTools,
             scriptOffset: c.resumeOffset,
+            recoveryCheckpointId: readRunFacts(await readEntries(dbPath, runId))?.recoveryCheckpointId,
             recoveryDecision: c.decision,
             ...(c.disableObservation ? { disableObservation: true } : {}),
           });

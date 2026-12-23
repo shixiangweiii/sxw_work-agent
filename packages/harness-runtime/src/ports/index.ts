@@ -153,6 +153,10 @@ export interface FrameValidation {
 
 /** 配套事实只用于写入。工具结果和本次结算的 RUN_META 必须在同一个事务内提交。 */
 export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & {
+  /** 已闭合的父任务决策点。存储层在同一事务中固定子任务各自的消息上界。 */
+  decisionPoint?: { hasChildren: boolean };
+  /** 纯本地结束父任务时，直接子任务的取消也须在提交父决策的同一事务内完成。 */
+  cancelPendingChildren?: boolean;
   pairedFacts?: ResumableRunFacts;
   /** 流中断时的未执行回执，与包含工具调用的消息一起提交。 */
   pairedToolResult?: ContextMessage;
@@ -177,6 +181,8 @@ export interface RunSegment {
  * append 是 async 且必须 await 完成才允许更新内存 —— 接口形态本身强制这条。
  */
 export interface TranscriptStorePort {
+  /** 交还插话 ID 前必须已经提交。取消或重启不会重复注入已投递的消息。 */
+  enqueueInterjection(runId: RunId, id: string, content: string, at: number): void;
   /** 返回最后一条已提交记录的序号，含可选的配套事实。 */
   append(entry: TranscriptAppend): Promise<number>;
   /** 授权写入和执行权必须一起获取。持有者仍活着时，普通崩溃恢复也不能并发启动。 */
@@ -547,7 +553,16 @@ export interface VerificationPort {
     action: PreparedAction,
     ctx: ToolExecutionContext,
     preFingerprint: JsonValue,
-  ): Promise<{ applied: boolean; detail: string } | undefined>;
+  ): Promise<ObservedEffect | undefined>;
+}
+
+/** 仅在确认目标达成后，工具可重建与正常执行相同的产物和完成信号。 */
+export interface ObservedEffect {
+  /** null 表示已观察到冲突，既不能认领为成功，也不能断言原操作未发生。 */
+  applied: boolean | null;
+  detail: string;
+  artifact?: ProducedArtifact;
+  completionSignal?: CompletionSignal;
 }
 
 export interface ObservationResult {
@@ -777,6 +792,8 @@ export interface RuntimePorts {
    * 把检查跑起来，并把结果记进事实表。
    */
   artifactChecks: ArtifactCheckerPort;
+  /** 结算时只读核对当前交付文件。登记时的结构检查不能覆盖后续编辑或离线改动。 */
+  deliveryCheck?: (record: ArtifactRecord) => Promise<boolean>;
 }
 
 /**

@@ -81,6 +81,9 @@ export async function verifyMeetingFiles(): Promise<void> {
 
     const target = path("plan.md");
     const write = action("plan.md", true);
+    // 链接替换前先拿到合法指纹。传 null 会被通用观察器直接拒绝，无法检验任务侧的约束。
+    const before = await verification.observePre?.(write, ctx);
+    if (!before) throw new Error("正常单链接文件没有可用的执行前指纹");
     const link = (hard: boolean) => {
       rmSync(target);
       if (hard) linkSync(canary, target);
@@ -91,7 +94,7 @@ export async function verifyMeetingFiles(): Promise<void> {
       link(hard);
       const read = await tools.execute(action("plan.md"), ctx);
       const pre = await verification.observePre?.(write, ctx);
-      const post = await verification.observePost?.(write, ctx, null);
+      const post = await verification.observePost?.(write, ctx, before.fingerprint);
       const outcome = await tools.execute(write, ctx);
       blocked.push(read.error?.code === "MEETING_FILE_DENIED" && outcome.error?.code === "MEETING_FILE_DENIED" &&
         !pre && !post && readFileSync(canary, "utf8") === sentinel);

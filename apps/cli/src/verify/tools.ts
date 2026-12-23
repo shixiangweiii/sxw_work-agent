@@ -869,7 +869,7 @@ async function sectionCompositeRouting(): Promise<void> {
     "   只路由 verify、让 observePre 返回 undefined，后果不是「少一个观察」：\n" +
       "   前置指纹拍不到 → 崩溃后一律判「观察不了」→ §18.2 分支二的工具**全部\n" +
       "   静默退化成分支三**。没有任何报错，盘上也看不出来。\n" +
-      "   edit_file 是批 1 唯一天然落在分支二的场景工具，所以这条第一次真正生效。\n",
+      "   用 edit_file 同时核验原文与预期替换结果的指纹。\n",
   );
 
   const tmp = mkdtempSync(join(tmpdir(), "workagent-tools-e-"));
@@ -915,7 +915,6 @@ async function sectionCompositeRouting(): Promise<void> {
         runId: seg1.runId,
         script,
         scriptOffset: 1,
-        recoveryDecision: "CONTINUE",
         ...(breakRouting ? { breakVerifierRouting: true } : {}),
       });
 

@@ -7,6 +7,7 @@
 
 import type { RunEvent } from "@workagent/harness-runtime";
 import { contextDiagnostic } from "./context-diagnostics.js";
+import { stripUnsafeDisplayChars } from "./execution-policy.js";
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -277,8 +278,8 @@ export function renderEvent(e: RunEvent): void {
 
     case "RecoveryResolved":
       console.log(
-        `${tag("恢复决策", YELLOW)} ${e.payload.decision} · ${e.payload.items} 项` +
-          (e.payload.note ? `：${e.payload.note}` : ""),
+        `${tag("恢复决策", YELLOW)} ${e.payload.recoveryCheckpointId} · ${e.payload.decision} · ${e.payload.items} 项` +
+          (e.payload.note ? `：${stripUnsafeDisplayChars(e.payload.note)}` : ""),
       );
       break;
 
@@ -335,7 +336,7 @@ export function renderEvent(e: RunEvent): void {
       break;
 
     case "RecoveryRequired":
-      console.log(`${tag("RECOVERY_REQUIRED", RED)} ${e.payload.items} 项需要人工确认`);
+      console.log(`${tag("RECOVERY_REQUIRED", RED)} ${e.payload.recoveryCheckpointId} · ${e.payload.items} 项需要人工确认`);
       break;
 
     case "LoopTerminated":

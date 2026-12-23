@@ -1,24 +1,67 @@
 /** 并发循环只共享用量计数。父轮次、墙钟、失败计数和对话各自独立。 */
 import type { RunId } from "../types/ids.js";
-import type { BudgetUsage, ResumableRunFacts, RunSpec } from "../types/run.js";
+import type { BudgetUsage, IncompleteItem, ResumableRunFacts, RunOutcome, RunSpec } from "../types/run.js";
+import { settleWallOutcome } from "../verification/settle-outcome.js";
 import { budgetVerdicts, type BudgetVerdict } from "./index.js";
 import type { BudgetState } from "./policy.js";
 
 const axes = ["modelCalls", "toolCalls", "inputTokens", "billedInputTokens", "outputTokens"] as const;
-type Charges = Pick<BudgetUsage, typeof axes[number]>;
+type Charges = Pick<BudgetUsage, typeof axes[number] | "unconfirmedModelCalls">;
 
 export interface DelegationFacts {
   usage: Charges;
-  collected: RunId[];
+  collected: DelegatedResult[];
+}
+
+/** 领取只证明父模型收到回执。失败、受限和截断结果如何补救，须另有父模型的明确说明。 */
+export interface DelegatedResult {
+  agentId: RunId;
+  outcome: RunOutcome["kind"];
+  truncated: boolean;
+  resolution?: string;
+}
+
+export function needsResolution(result: DelegatedResult): boolean {
+  return !result.resolution && (result.outcome !== "SUCCESS" || result.truncated);
+}
+
+/** 正常回复和本地交接使用同一份领取规则。运行中的上下文另列在途编号，仅传领取记录。 */
+export function delegationGaps(
+  collected: readonly DelegatedResult[] = [], childIds: readonly RunId[] = [],
+): IncompleteItem[] {
+  const gaps = collected.filter(needsResolution).map(({ agentId, outcome, truncated }) => ({
+    what: `子任务 ${agentId} 已领取，${outcome}${truncated ? "，结论被截断" : ""}`,
+    why: "没有记录补救结果或不再需要该项的理由。",
+  }));
+  for (const id of childIds) {
+    if (collected.some((item) => item.agentId === id)) continue;
+    gaps.push({ what: `子任务 ${id} 未收取`, why: "父任务收尾时尚未取得该任务的终态回执。" });
+  }
+  return gaps;
+}
+
+/** 失联子任务的上次请求已占额度。保留 invocationId，后续接续才能审计 retryOf。 */
+export function interruptedChildFacts(facts: ResumableRunFacts): ResumableRunFacts {
+  const attempt = facts.modelAttempt;
+  if (!attempt || (attempt.phase !== "DISPATCHED" && attempt.phase !== "STREAMING")) return facts;
+  return { ...facts, modelAttempt: { ...attempt, phase: "INTERRUPTED_UNKNOWN_USAGE" } };
+}
+
+/** 只在父任务已持有执行权、子任务不在执行时调用。不能为终止孤儿而调用子模型。 */
+export function cancelledChildFacts(facts: ResumableRunFacts): ResumableRunFacts {
+  const finalOutcome = settleWallOutcome("CANCELLED", {
+    ...facts, summary: "父任务已终止这次委派，子任务不会继续执行。",
+  });
+  return { ...interruptedChildFacts(facts), finalOutcome };
 }
 
 export interface DelegationSession {
   pool: DelegationBudget;
   notifications(): string[];
-  collected(): RunId[];
+  collected(): DelegatedResult[];
   outstanding(): RunId[];
   /** 先中断并回收所有在途请求，之后才能提交终态或归还数据库租约。可重复调用。 */
-  close(): Promise<void>;
+  close(mode?: "PAUSE" | "STOP"): Promise<void>;
 }
 
 export interface DelegationPort {
@@ -30,6 +73,7 @@ export interface DelegationPort {
     initial: ResumableRunFacts;
     resume: boolean;
     signal: AbortSignal;
+    pausing: () => boolean;
     steering: () => AbortSignal;
   }): Promise<DelegationSession>;
 }
@@ -45,6 +89,23 @@ export function delegationFacts(session: DelegationSession | undefined, usage: B
   };
 }
 
+/** 父落盘用量已经包含上次计入的子开销。先减旧值再补各子最新提交，查看和恢复走同一算法。 */
+export function projectFamilyUsage(ownFacts: ResumableRunFacts, children: BudgetUsage[]): BudgetUsage {
+  const usage = { ...ownFacts.budgetUsage };
+  const prior = ownFacts.delegation?.usage;
+  if (prior) {
+    for (const key of axes) usage[key] -= prior[key];
+    usage.unconfirmedModelCalls = (usage.unconfirmedModelCalls ?? 0) - (prior.unconfirmedModelCalls ?? 0);
+  }
+  for (const child of children) addCharges(usage, child);
+  return usage;
+}
+
+function addCharges(usage: Charges, child: Charges) {
+  for (const key of axes) usage[key] += child[key];
+  if (child.unconfirmedModelCalls) usage.unconfirmedModelCalls = (usage.unconfirmedModelCalls ?? 0) + child.unconfirmedModelCalls;
+}
+
 export class DelegationBudget {
   private readonly children = new Map<RunId, Charges>();
   private readonly inFlight = new Set<RunId>();
@@ -56,16 +117,15 @@ export class DelegationBudget {
     private readonly budget: BudgetState,
     initial: ResumableRunFacts,
   ) {
-    this.parent = { ...initial.budgetUsage };
+    this.parent = projectFamilyUsage(initial, []);
     this.activeNow = () => this.parent.activeWallClockMs;
-    // 父落盘用量已经包含上次计入的子开销。恢复时各子从自己的提交重建，避免重计。
-    if (initial.delegation) {
-      for (const key of axes) this.parent[key] -= initial.delegation.usage[key];
-    }
   }
 
   /** 由父循环提供扣除人工等待的时钟。等待工具和子模型不能另领一个父执行段。 */
   setActiveClock(clock: () => number): void { this.activeNow = clock; }
+
+  /** 父额度可追加时保留子进度，子自身硬限仍按冻结策略结算。 */
+  get pauseOnLimit() { return this.budget.policy.onExhausted === "ASK_USER" && !this.budget.summaryOnly; }
 
   remainingMs(now: number): number {
     if (this.budget.policy.mode === "UNLIMITED") return Infinity;
@@ -80,15 +140,14 @@ export class DelegationBudget {
   }
 
   childUsage(): Charges {
-    const sum = { modelCalls: 0, toolCalls: 0, inputTokens: 0, billedInputTokens: 0, outputTokens: 0 };
-    for (const child of this.children.values()) for (const key of axes) sum[key] += child[key];
+    const sum: Charges = { modelCalls: 0, toolCalls: 0, inputTokens: 0, billedInputTokens: 0, outputTokens: 0 };
+    for (const child of this.children.values()) addCharges(sum, child);
     return sum;
   }
 
   total(parent: BudgetUsage): BudgetUsage {
     const usage = { ...parent };
-    const children = this.childUsage();
-    for (const key of axes) usage[key] += children[key];
+    addCharges(usage, this.childUsage());
     return usage;
   }
 

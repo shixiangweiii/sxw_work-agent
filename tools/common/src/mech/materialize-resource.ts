@@ -29,7 +29,7 @@ import {
 
 export const materializeResourceDefinition: ToolDefinition = {
   id: asId("tool_materialize_resource"),
-  version: "1.0.0",
+  version: "1.1.0",
   name: "materialize_resource",
   description:
     "把 ResourceRef 的不可变字节原样、原子地写入 workspace，并自动登记 Artifact。" +
@@ -64,7 +64,7 @@ export const materializeResourceDefinition: ToolDefinition = {
   timeoutPolicy: { timeoutMs: 60_000 },
   progressReporting: { mode: "NONE" },
   verification: { mode: "REOBSERVE", requiredForSuccess: true },
-  recoveryObservation: { requiresPreFingerprint: false },
+  recoveryObservation: { requiresPreFingerprint: true, observeBeforeRetry: true },
 };
 
 export async function executeMaterializeResource(

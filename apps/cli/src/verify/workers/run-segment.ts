@@ -16,7 +16,7 @@
  * 用法（由 verify 脚本 spawn，不手工调）：
  *   tsx run-segment.ts --db <path> --workspace <path> --mode start|resume
  *                      [--run-id <id>] --script <base64-json>
- *                      [--kill-at <EventType>[#n]] [--recovery-decision CONTINUE|ABORT]
+ *                      [--kill-at <EventType>[#n]] [--recovery-checkpoint <id> --recovery-decision CONTINUE|ABORT]
  *
  * 正常结束时往 stdout 打一行 `@@RESULT@@{...}`，供父进程解析。
  */
@@ -179,7 +179,9 @@ async function main(): Promise<void> {
 
   const gen =
     mode === "resume"
-      ? composed.runtime.resume(asId<RunId>(runId), decision ? { recoveryDecision: decision } : {})
+      ? composed.runtime.resume(asId<RunId>(runId), {
+          recoveryDecision: decision, recoveryCheckpointId: arg("recovery-checkpoint"),
+        })
       : composed.runtime.start(composed.makeRunSpec("跨进程持久化验收任务"));
 
   let r = await gen.next();

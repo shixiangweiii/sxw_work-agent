@@ -19,7 +19,7 @@ import type {
   TokenCount,
 } from "../types/context.js";
 import type { ContextMessage } from "../types/transcript.js";
-import type { ExecutionPrivilege, RunHistoryEntry } from "../types/run.js";
+import type { ExecutionPrivilege, IncompleteItem, RunHistoryEntry } from "../types/run.js";
 import type { IdGeneratorPort, ModelProtocolPort, ResourceStorePort } from "../ports/index.js";
 import { asId, type ContextFrameId, type ModelInvocationId, type RunId } from "../types/ids.js";
 import type { SkillActivation, SkillSnapshot } from "../types/skill.js";
@@ -45,6 +45,7 @@ export interface CompileDeps {
   summaryOnly?: boolean;
   pendingJobIds?: string[];
   pendingAgentIds?: RunId[];
+  pendingAgentGaps?: IncompleteItem[];
   turn?: number;
   consecutiveNoGain?: number;
   retryTurn?: number;
@@ -260,6 +261,9 @@ async function compileMeasured(
                   `恢复索引：${index.reference.ref}。可用 read_resource 按需查看索引与对应资源。` +
                   (deps.pendingAgentIds?.length
                     ? `尚未收取的子任务编号为 ${deps.pendingAgentIds.join("、")}。用原编号查询，勿重复派生。`
+                    : "") +
+                  (deps.pendingAgentGaps?.length
+                    ? `子任务仍待处理：${deps.pendingAgentGaps.map((item) => item.what).join("、")}。补做或确认无需补做后用 agenttool 的 resolve 记录理由。`
                     : "") +
                   (rotate
                     ? "本次从检查点继续，保留原用户要求和插话。先核对近期观察再按需取回，避免重做。" +

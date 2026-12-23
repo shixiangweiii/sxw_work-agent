@@ -27,6 +27,7 @@ export interface RunSegmentOptions {
   /** `"AttemptStarted#2"`：第 2 个该类型事件到达时 SIGKILL。 */
   killAt?: string;
   recoveryDecision?: "CONTINUE" | "ABORT";
+  recoveryCheckpointId?: string;
   /** 脚本化模型从第几轮开始。恢复段必须传，见 ScriptedModelPort 的说明。 */
   scriptOffset?: number;
   /** 关掉执行前指纹（决 6 的旋钮）。同一个工具会因此掉进第三条分支。 */
@@ -92,6 +93,7 @@ export function runSegment(opts: RunSegmentOptions): SegmentResult {
   if (opts.measurementTools?.length) args.push("--measurement-tools", opts.measurementTools.join(","));
   if (opts.killAt) args.push("--kill-at", opts.killAt);
   if (opts.recoveryDecision) args.push("--recovery-decision", opts.recoveryDecision);
+  if (opts.recoveryCheckpointId) args.push("--recovery-checkpoint", opts.recoveryCheckpointId);
   if (opts.scriptOffset !== undefined) args.push("--script-offset", String(opts.scriptOffset));
   if (opts.disableObservation) args.push("--disable-observation");
   if (opts.breakVerifierRouting) args.push("--break-verifier-routing");

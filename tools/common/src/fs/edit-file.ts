@@ -6,7 +6,7 @@
  *   代码：改一个函数、改一行配置
  *   聊天：在纪要里补一条待办
  *
- * 形态：非幂等 ＋ **可观察**（前置指纹 = 文件 hash）→ §18.2 **分支二**。
+ * 形态：非幂等，执行前计算原文和预期结果的字节摘要。
  *
  * ══════════════════════════════════════════════════════════════════════
  * 为什么是「唯一匹配的字符串替换」而不是「行范围替换」——
@@ -14,17 +14,9 @@
  *
  * · **可验证**：Verification 能读回文件确认替换真的发生了；
  * · **非幂等 ＋ 可观察**：目标状态取决于起始状态，所以需要前置指纹；
- *   而文件 hash 恰好能回答「那次替换发生没发生」；
+ *   比较原文与目标两个摘要才能排除其他无关编辑；
  * · 行范围在文件被并发改动后语义会**悄悄漂**（第 40 行还是不是那一行？），
  *   而唯一匹配失败是一个**显式错误**。
- *
- * ── 它是本批唯一天然落在分支二的「场景工具」───────────────────────
- *
- * 此前只有为测量而生的 `write_note` 落在那条分支上。也就是说
- * §2.4 的 `CompositeVerifier` 三方法路由，在这里第一次被**真正需要**：
- * 路由漏了 `observePre`，前置指纹拍不到，`edit_file` 就会静默退化到分支三，
- * 而**盘上看不出来、没有任何报错**。批 1 验收 E 段专测这一条。
- * ══════════════════════════════════════════════════════════════════════
  *
  * 【定】失败必须给结构化诊断。
  *
@@ -45,7 +37,7 @@ import { cancelledError, classifyFsError, resolveToolPath, writeBoundaryRefusal 
 
 export const editFileDefinition: ToolDefinition = {
   id: asId("tool_edit_file"),
-  version: "1.0.0",
+  version: "1.1.0",
   name: "edit_file",
   description:
     "把文件里的一段文本替换成另一段。old_string 必须在文件中**恰好出现一次**，" +
@@ -89,15 +81,16 @@ export const editFileDefinition: ToolDefinition = {
     mode: "REOBSERVE",
     requiredForSuccess: true,
   },
-  /**
-   * 【定】`requiresPreFingerprint: true`。
-   *
-   * 替换是**相对**操作：目标状态取决于起始状态。崩溃后单看文件内容
-   * 判不出「那次替换发生没发生」—— 新内容可能本来就在那儿。
-   * 只有拿执行前的 hash 比一比，才回答得了。
-   */
-  recoveryObservation: { requiresPreFingerprint: true },
+  recoveryObservation: { requiresPreFingerprint: true, observeBeforeRetry: true },
 };
+
+/** 执行前观察和真正替换复用同一匹配与拼接逻辑，保留原始换行和替换文本中的 $ 等字符。 */
+export function planEdit(original: string, oldText: string, newText: string) {
+  const hits = oldText ? allIndexesOf(original, oldText) : [];
+  if (hits.length !== 1) return { hits };
+  const at = hits[0]!;
+  return { hits, updated: original.slice(0, at) + newText + original.slice(at + oldText.length) };
+}
 
 export async function executeEditFile(
   input: { path: string; old_string: string; new_string: string },
@@ -139,7 +132,7 @@ export async function executeEditFile(
     };
   }
 
-  const hits = allIndexesOf(original, input.old_string);
+  const { hits, updated } = planEdit(original, input.old_string, input.new_string);
 
   // ── 零匹配：给出最接近的候选行（诊断，不是失败信息的装饰）
   if (hits.length === 0) {
@@ -159,7 +152,7 @@ export async function executeEditFile(
   }
 
   // ── 多重匹配：给出**全部**命中行号，提示扩大上下文
-  if (hits.length > 1) {
+  if (updated === undefined) {
     const lineNos = hits.map((i) => lineOf(original, i));
     return {
       ok: false,
@@ -184,8 +177,6 @@ export async function executeEditFile(
   }
 
   const at = hits[0]!;
-  const updated =
-    original.slice(0, at) + input.new_string + original.slice(at + input.old_string.length);
 
   try {
     await writeFile(target, updated, "utf8");

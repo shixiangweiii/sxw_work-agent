@@ -45,39 +45,18 @@ export class ProgressGuard {
     return this.state;
   }
 
-  observeBatch(outcome: BatchOutcome, registry: ToolRegistry): ProgressCheckpoint {
-    // 等待同一作业时，相同入参和静默输出是正常的。仅豁免确实仍在等待的操作。
-    const waiting = new Set(outcome.attempts.filter((a) => a.status === "YIELDED" || a.stillWaiting).map((a) => a.actionId));
-    const observed = outcome.batch.actions.filter((a) =>
-      !waiting.has(a.id) || registry.get(a.toolName)?.definition.backgroundControl);
-    if (waiting.size && !observed.length && !outcome.rejectedInputs.length) return this.state;
-    const samples = observed.map((action) => {
-      const def = registry.get(action.toolName)!.definition;
-      const result = outcome.results[action.batchIndex];
-      const ok = result?.type === "tool_result" && !result.isError;
-      const read = def.idempotency.isReadOnly;
-      // 引用 ID 每次外置都会变。对实际资源比字节哈希，对内联观察比脱敏后的工具正文。
-      // 写操作的回执和耗时也可能每次不同，不把回执变化当作前进。
-      const observation = read && ok
-        ? result.resourceRefs?.length
-          ? result.resourceRefs.map((ref) => ref.contentHash)
-          : digest(result.content)
-        : undefined;
-      return {
-        batchIndex: action.batchIndex,
-        name: action.toolName,
-        input: action.inputDigest,
-        effect: action.resolvedEffect.digest,
-        ok,
-        observation,
-        external: read && def.stateOutsideTranscript,
-        plan: def.contextCheckpoint === "PLAN",
-      };
-    });
-    const all = [
-      ...samples,
-      ...outcome.rejectedInputs.map((r) => ({ ...r, external: false, plan: false })),
-    ].sort((a, b) => a.batchIndex - b.batchIndex);
+  settle(parts: BatchPart[], failures: number, blocked: boolean) {
+    // 同一模型批可能分多次恢复。合并本批全部结果后才计一次失败和进展。
+    const passed = parts.some((part) => part.requiredPassed);
+    const failed = parts.some((part) => part.failed);
+    const consecutiveFailures = passed ? 0 : failures + Number(failed);
+    const checkpoint = blocked || parts.some((part) => part.aborted) ? undefined : this.observe(parts);
+    return { consecutiveFailures, checkpoint };
+  }
+
+  private observe(parts: BatchPart[]): ProgressCheckpoint {
+    const all = parts.flatMap((part) => part.samples);
+    if (!all.length && parts.some((part) => part.waiting)) return this.state;
     const business = all.filter((s) => !s.plan).map(({ batchIndex: _, ...sample }) => sample);
     // 只读外部状态可能在等页面加载，沿用纯观察重置规则。只改计划则计作同一种动作。
     if (!all.length || (business.length > 0 && business.every((s) => s.external))) {
@@ -101,4 +80,48 @@ export class ProgressGuard {
     }
     return this.state;
   }
+}
+
+/** 重放中间态只保存进展摘要。入参、Effect 及正文已在各自的执行记录里。 */
+export type BatchPart = ReturnType<typeof summarizeBatch>;
+
+export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
+  // 等待同一作业时，相同入参和静默输出是正常的。仅豁免确实仍在等待的操作。
+  const waiting = new Set(outcome.attempts.filter((a) => a.status === "YIELDED" || a.stillWaiting).map((a) => a.actionId));
+  const observed = outcome.batch.actions.filter((a) =>
+    !waiting.has(a.id) || registry.get(a.toolName)?.definition.backgroundControl);
+  const samples = observed.map((action) => {
+    const def = registry.get(action.toolName)!.definition;
+    const result = outcome.results[action.batchIndex];
+    const ok = result?.type === "tool_result" && !result.isError;
+    const read = def.idempotency.isReadOnly;
+    // 引用 ID 每次外置都会变。对实际资源比字节哈希，对内联观察比脱敏后的工具正文。
+    // 写操作的回执和耗时也可能每次不同，不把回执变化当作前进。
+    const observation = read && ok
+      ? result.resourceRefs?.length
+        ? result.resourceRefs.map((ref) => ref.contentHash)
+        : digest(result.content)
+      : undefined;
+    return {
+      batchIndex: action.batchIndex,
+      name: action.toolName,
+      input: action.inputDigest,
+      effect: action.resolvedEffect.digest,
+      ok,
+      observation,
+      external: read && def.stateOutsideTranscript,
+      plan: def.contextCheckpoint === "PLAN",
+    };
+  });
+  const all = [
+    ...samples,
+    ...outcome.rejectedInputs.map((r) => ({ ...r, external: false, plan: false })),
+  ].sort((a, b) => a.batchIndex - b.batchIndex);
+  return {
+    samples: all, waiting: waiting.size > 0, aborted: outcome.aborted,
+    requiredPassed: outcome.verifications.some((v) => v.required && v.status === "PASSED"),
+    // 观察已过期且明确未投递时不算一次工具失败。
+    failed: outcome.rejectedInputs.length > 0 || outcome.attempts.some((a) =>
+      a.status === "FAILED" && !(a.error?.retryability === "AFTER_REOBSERVATION" && a.sideEffectState === "NOT_STARTED")),
+  };
 }
