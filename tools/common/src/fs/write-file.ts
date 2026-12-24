@@ -35,7 +35,7 @@ import { asId } from "@workagent/harness-runtime";
 import { artifactKindOf } from "../artifact-checks/index.js";
 import {
   cancelledError, classifyFsError, readFileForVerification, resolveToolPath,
-  writeBoundaryRefusal, type FileToolContext,
+  textFileInputRefusal, writeBoundaryRefusal, type FileToolContext,
 } from "./fs-common.js";
 
 export const writeFileDefinition: ToolDefinition = {
@@ -127,7 +127,7 @@ export async function executeWriteFile(
   // EffectResolver ＋ Policy 已经算过一次 —— 两道都不能省（V05 §22.1）。
   // 【定】判定走 `writeBoundaryRefusal`（唯一一份），不要在这里内联 ——
   // ADR-0012 加了 executionPrivilege 这一维，四个写工具漏改任何一处就会分叉。
-  const refusal = writeBoundaryRefusal(ctx, target, "写入", input.path);
+  const refusal = textFileInputRefusal(input) ?? writeBoundaryRefusal(ctx, target, "写入", input.path);
   if (refusal) {
     return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: refusal };
   }
@@ -183,15 +183,19 @@ export async function verifyWriteFile(
   input: { path: string; content: string },
   ctx: FileToolContext,
 ): Promise<{ ok: boolean; detail: string }> {
+  const refusal = textFileInputRefusal(input);
+  if (refusal) return { ok: false, detail: refusal.safeMessage };
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
   try {
-    const actual = (await readFileForVerification(target, ctx)).toString("utf8");
-    if (actual === input.content) {
-      return { ok: true, detail: `重新读取 ${input.path}，内容与预期一致（${actual.length} 字符）` };
+    const actual = await readFileForVerification(target, ctx);
+    const expected = Buffer.from(input.content, "utf8");
+    // 解码时无效字节也会变成 U+FFFD，按字节比较才能与恢复时的摘要判定一致。
+    if (actual.equals(expected)) {
+      return { ok: true, detail: `重新读取 ${input.path}，内容与预期一致（${actual.length} 字节）` };
     }
     return {
       ok: false,
-      detail: `重新读取 ${input.path}，内容与预期不一致：期望 ${input.content.length} 字符，实际 ${actual.length} 字符`,
+      detail: `重新读取 ${input.path}，内容与预期不一致：期望 ${expected.length} 字节，实际 ${actual.length} 字节`,
     };
   } catch (err) {
     return {

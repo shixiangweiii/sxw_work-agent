@@ -209,6 +209,34 @@ await runVerify(async () => {
     // H10 删除 FileModelInvocationAuditStore 对 runDir 的 lstat 校验。
     verdict(warnings.join() === "OPEN" && !leaked && (await control.runtime.inspect(second.runId))?.status === "COMPLETED",
       "H10 恢复时拒绝将请求审计写入目录链接，产生一次告警，脚本模型仍可完成");
+
+    const original = experiment({ workspaceRoot: source, preparedEndpoint: bailian, modelPortOverride: parent });
+    try {
+      const target = join(ws.root, "retry");
+      original.db.prepare("DELETE FROM resource_refs WHERE ref = ?").run(ref.ref);
+      const missing = await createFork({ ...seed, ...optsB, workspaceRoot: target }).then(() => false,
+        (error) => String(error).includes("历史文本证据缺失"));
+      const occupied = existsSync(target);
+      const retried = await createFork({ ...seed, ...optsB, sequence: points[0]!.sequence, workspaceRoot: target })
+        .catch(() => undefined);
+      fact("文本缺失被拒 / 留下目标目录 / 换健康检查点重试", [missing, occupied, retried?.status]);
+      // H12 删除还原文件前的文本证据预检，损坏证据会留下整份文件副本，无法原地重试。
+      verdict(missing && !occupied && retried?.status === "PAUSED" && !existsSync(join(target, path)),
+        "H12 缺少外置文本时不创建分支目录，可以在同一目标改选健康检查点");
+
+      const damage = original.db.prepare(
+        "UPDATE transcript_entries SET payload_json = 'damaged' WHERE run_id = ? AND sequence > ?",
+      );
+      const parentRows = damage.run(id, sequence).changes;
+      const childRows = damage.run(before!.runId, before!.sequence).changes;
+      const earlier = await inspectPoint(source, id, sequence).catch(() => undefined);
+      const laterFailed = await inspectPoint(source, id, points.at(-1)!.sequence).then(() => false,
+        (error) => String(error).includes("transcript 条目损坏"));
+      fact("损坏的父 / 子后续条目数与早期决策点可读性", [parentRows, childRows, !!earlier]);
+      // H11 父或子读取时去掉截止序号，解析未来损坏条目就会阻塞完好的历史。
+      verdict(!!parentRows && !!childRows && JSON.stringify(earlier) === JSON.stringify(selected) && laterFailed,
+        "H11 历史前缀不依赖父子后续条目，所选前缀内的损坏仍必须报错");
+    } finally { original.db.close(); }
   } finally { branch.db.close(); control.db.close(); }
   await verifyExperimentAttachments();
 }, ws.cleanup);

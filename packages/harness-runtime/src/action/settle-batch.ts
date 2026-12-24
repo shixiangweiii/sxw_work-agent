@@ -49,6 +49,7 @@ import type {
   ArtifactStorePort,
   EffectResolverPort,
   IdGeneratorPort,
+  ObservationResult,
   ToolExecutionContext,
   ToolExecutionOutcome,
   ToolHandlerPort,
@@ -450,6 +451,7 @@ export async function* executeBatch(
       }
 
       // 必须在 AttemptStarted 前拿到指纹。观察失败时恢复按未知状态处理。
+      let preFingerprint: ObservationResult["fingerprint"] | undefined;
       if (deps.verification.observePre) {
         try {
           const pre = await deps.verification.observePre(action, {
@@ -459,6 +461,7 @@ export async function* executeBatch(
             timezone: deps.timezone,
             executionPrivilege: deps.executionPrivilege,
           });
+          preFingerprint = pre?.fingerprint;
           if (pre && deps.recordActionFact) {
             await deps.recordActionFact({
               toolCallId: call.toolCallId,
@@ -706,7 +709,7 @@ export async function* executeBatch(
               .join("；")}`;
 
       // ── ⑦ Verification。Tool Handler 的 "success" 不能替代它。
-      const vrGuarded = await guard(() => deps.verification.verify(action, outcome, ctx), {
+      const vrGuarded = await guard(() => deps.verification.verify(action, outcome, ctx, preFingerprint), {
         code: "PORT_VERIFICATION_THREW",
         source: "VERIFICATION",
         // 同 ⑥：工具已经跑过，副作用状态不因验证挂掉而改变。

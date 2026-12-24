@@ -6,7 +6,7 @@ import {
   type TranscriptEntry,
   type DelegatedResult, type ResourceStorePort,
   type AgentSpecId, type DelegationPort, type DelegationSession, type EndpointCapabilityProfile,
-  type PreparedAction, type RunId, type RunSpec, type RunSpecId, type RunStatus, type RuntimePorts,
+  type PreparedAction, type RunId, type RunListItem, type RunSpec, type RunSpecId, type RunStatus, type RuntimePorts,
   type StartResult, type ToolExecutionContext, type ToolExecutionOutcome, type TraceSinkPort,
 } from "@workagent/harness-runtime";
 import {
@@ -103,6 +103,7 @@ class Family implements DelegationSession {
   private readonly children = new Map<RunId, Child>();
   private readonly received: Map<RunId, DelegatedResult>;
   private closing?: Promise<void>;
+  private unconfirmedLaunch = false;
 
   constructor(
     private readonly parent: Parent,
@@ -117,21 +118,30 @@ class Family implements DelegationSession {
   async restore() {
     // 已重新取得父租约，遗留 RUNNING 的子循环已失联。只恢复登记和成本，禁止自动重发。
     for (const row of await this.ports.runs.children(this.parent.runId)) {
-      const spec = await this.ports.runs.getRunSpec(row.runId);
-      const entries = await this.ports.transcript.readAll(row.runId);
-      const facts = readRunFacts(entries);
-      if (!spec || !facts || spec.origin.kind !== "SUBAGENT" || spec.origin.parentRunId !== this.parent.runId) {
-        throw new Error("子任务缺少派生记录或用量，无法安全接续。");
-      }
-      this.pool.record(row.runId, facts.budgetUsage);
-      const child = { id: row.runId, spec, status: row.status };
-      this.children.set(row.runId, child);
-      if (row.status === "RUNNING") await this.closeInactive(child, "PAUSED", entries);
+      await this.restoreChild(row, "PAUSED");
     }
   }
 
+  private async restoreChild(row: RunListItem, interrupted: "PAUSED" | "FAILED") {
+    const spec = await this.ports.runs.getRunSpec(row.runId);
+    const entries = await this.ports.transcript.readAll(row.runId);
+    const facts = readRunFacts(entries);
+    if (!spec || !facts || spec.origin.kind !== "SUBAGENT" || spec.origin.parentRunId !== this.parent.runId) {
+      throw new Error("子任务缺少派生记录或用量，无法安全接续。");
+    }
+    this.pool.record(row.runId, facts.budgetUsage);
+    const child = { id: row.runId, spec, status: row.status };
+    this.children.set(row.runId, child);
+    if (row.status === "RUNNING") await this.closeInactive(child, interrupted, entries);
+    return child;
+  }
+
   collected() { return [...this.received.values()]; }
-  outstanding() { return [...this.children.keys()].filter((id) => !this.received.has(id)); }
+  outstanding() {
+    // 父批配对前必须有完整的派生登记，否则会把临时查询失败当成未创建，并继续请求模型。
+    if (this.unconfirmedLaunch) throw new Error("无法确认子任务是否已创建，需恢复父任务后重新核对。");
+    return [...this.children.keys()].filter((id) => !this.received.has(id));
+  }
 
   notifications() {
     const notices: string[] = [];
@@ -268,6 +278,7 @@ class Family implements DelegationSession {
     const prior = [...this.children.values()].find(({ spec }) =>
       spec.origin.kind === "SUBAGENT" && spec.origin.toolCallId === action.toolCallId);
     if (prior) return receipt(prior);
+    if (this.unconfirmedLaunch) return reject("尚有派生记录未确认，不能继续创建子任务。");
     if (this.children.size >= MAX_CHILDREN) return reject("本次父任务已累计派生 6 个子任务，请自行完成余下工作。");
     if (this.busy()) {
       return reject("已有 3 个并行子任务，请先等待结果或取消不需要的任务。");
@@ -284,7 +295,18 @@ class Family implements DelegationSession {
       }
     }
     if (ctx.signal.aborted || this.closing) return reject("父任务已结束。");
-    return receipt(await this.launch(childSpec(this.parent, this.ports, action.toolCallId, input)));
+    const spec = childSpec(this.parent, this.ports, action.toolCallId, input);
+    try {
+      return receipt(await this.launch(spec));
+    } catch {
+      // 建子事务先于 RunStarted。首事件失败时按冻结规格核对落盘结果，不能漏掉已占名额的子任务。
+      // 若查询本身也失败，工具层会捕获异常，父批配对时仍须阻止提交不完整的登记。
+      this.unconfirmedLaunch = true;
+      const row = (await this.ports.runs.children(this.parent.runId)).find((r) => r.runSpecId === spec.id);
+      const child = row && await this.restoreChild(row, "FAILED");
+      this.unconfirmedLaunch = false;
+      return child ? receipt(child) : reject("未能创建子任务，请稍后重试。");
+    }
   }
 
   private busy() { return [...this.children.values()].filter((child) => child.active).length >= MAX_ACTIVE; }
@@ -313,10 +335,13 @@ class Family implements DelegationSession {
 
     const steer = this.parent.steering();
     const signal = AbortSignal.any([this.parent.signal, steer]);
-    timeoutMs = Math.min(timeoutMs, this.pool.remainingMs(this.ports.clock.now()));
+    const startedAt = this.ports.clock.now();
+    timeoutMs = Math.min(timeoutMs, this.pool.remainingMs(startedAt));
     if (child.status === "PAUSED" && timeoutMs > 0 && !signal.aborted) {
       if (this.busy()) return reject("已有 3 个并行子任务，请先等待结果或取消不需要的任务。");
       await this.launch(child.spec, child);
+      // 取得执行权、读取旧消息也在本次等待窗口内，接续后不能再领一次父余额。
+      timeoutMs -= Math.max(0, this.ports.clock.now() - startedAt);
     }
     if (child.active && timeoutMs > 0 && !signal.aborted) {
       await new Promise<void>((resolve) => {

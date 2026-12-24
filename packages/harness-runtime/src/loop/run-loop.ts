@@ -20,7 +20,7 @@ import type { ProgressSignal, RunEvent } from "../types/event.js";
 import type { Continue, LoopState, Terminal } from "../types/loop.js";
 import { nextState } from "../types/loop.js";
 import { executionPrivilegeOf } from "../types/run.js";
-import type { RunSpec } from "../types/run.js";
+import type { ModelUsage, RunSpec } from "../types/run.js";
 import type { ContextMessage } from "../types/transcript.js";
 import type { ModelContent } from "../types/context.js";
 import type { RunId } from "../types/ids.js";
@@ -745,26 +745,47 @@ export async function* runLoop(
     } };
     lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     pool?.record(runId, state.budgetUsage);
+    // 首帧、后续用量和最终回复都是同一笔请求的累计值。始终从派发时的余额算，避免重复扣费。
+    const dispatched = state.budgetUsage;
+    const withUsage = (usage: ModelUsage) => ({
+      ...dispatched,
+      inputTokens: dispatched.inputTokens + usage.inputTokens,
+      outputTokens: dispatched.outputTokens + usage.outputTokens,
+      billedInputTokens: dispatched.billedInputTokens + usage.billedInputTokens,
+      activeWallClockMs: activeNow(),
+    });
+    // 只有模型迭代器自身抛出的错误才能按供应商策略重试。消费时的 SQLite 异常必须原样上抛，
+    // 否则本地的写超时会触发第二笔模型请求。for await 在消费失败时还会关闭底层流。
+    const invoke = async function* () {
+      try {
+        const result = yield* ports.model.invoke(request, callSignal, audit.observer);
+        yield { type: "result", result } as const;
+      } catch (error) {
+        yield { type: "failure", error } as const;
+      }
+    };
     let invocation;
+    let failure;
     try {
-      const stream = ports.model.invoke(request, callSignal, audit.observer);
-      while (true) {
-        const r = await stream.next();
-        if (r.done) {
-          invocation = r.value;
-          break;
-        }
-        if (modelAttempt.phase === "DISPATCHED") {
+      for await (const sev of invoke()) {
+        if (sev.type === "result") { invocation = sev.result; break; }
+        if (sev.type === "failure") { failure = sev; break; }
+        if (modelAttempt.phase === "DISPATCHED" || sev.type === "usage") {
           modelAttempt = { ...modelAttempt, phase: "STREAMING" };
+          if (sev.type === "usage") state = { ...state, budgetUsage: withUsage(sev.usage) };
           lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
+          pool?.record(runId, state.budgetUsage);
         }
         const streamWarning = await auditFailureEvent();
         if (streamWarning) yield streamWarning;
-        const sev = r.value;
         // 循环纪律第 4 条：delta 直接 yield，不进 LoopState。
         if (sev.type === "text_delta") yield await emit("ModelStreamDelta", { text: sev.text });
       }
-    } catch (err) {
+    } finally {
+      if (!invocation && !failure) audit.finish({ outcome: "INTERRUPTED", finishedAt: now(), durationMs: now() - startedAt });
+    }
+    if (!invocation) {
+      const err = failure?.error;
       modelAttempt = { ...modelAttempt, phase: callSignal.aborted ? "INTERRUPTED_UNKNOWN_USAGE" : "FAILED" };
       // 未拿到 usage 的异常保留先前扣除的次数，不估算未知的 Token 用量。
       state = {
@@ -883,20 +904,14 @@ export async function* runLoop(
     });
     const usage = invocation.usage;
     // 供应商可能在 message_start 给出非零用量，输出用量仍在增长。保留已知下限，不能视为完整结算。
-    const unknownUsage = invocation.interrupted || invocation.replyIssue === "MODEL_INVALID_USAGE" ||
+    const incomplete = invocation.interrupted || invocation.replyIssue === "MODEL_INVALID_USAGE" ||
       invocation.replyIssue === "MODEL_STREAM_INCOMPLETE";
-    modelAttempt = { ...modelAttempt, phase: unknownUsage ? "INTERRUPTED_UNKNOWN_USAGE"
+    const unknownUsage = incomplete || !!invocation.usageIncomplete;
+    modelAttempt = { ...modelAttempt, phase: incomplete ? "INTERRUPTED_UNKNOWN_USAGE"
       : invocation.replyIssue ? "FAILED" : "COMPLETED" };
     const usageAfter = {
-      ...state.budgetUsage,
-      unconfirmedModelCalls: (state.budgetUsage.unconfirmedModelCalls ?? 1) - (unknownUsage ? 0 : 1),
-      inputTokens: state.budgetUsage.inputTokens + usage.inputTokens,
-      outputTokens: state.budgetUsage.outputTokens + usage.outputTokens,
-      // 【定】计费输入含缓存两项。只读 inputTokens 在命中时低估达 85%。
-      billedInputTokens: state.budgetUsage.billedInputTokens + usage.billedInputTokens,
-      // R-2：累计值，不是 now() - startedAt。等审批的时间与跨段关机的时间
-      // 都不算 active（V05 §16.1【定】）。
-      activeWallClockMs: activeNow(),
+      ...withUsage(usage),
+      unconfirmedModelCalls: (dispatched.unconfirmedModelCalls ?? 1) - (unknownUsage ? 0 : 1),
     };
 
     // 先判定这一轮能否进入会话，再对外发完成事件。消费者可以在任意一次 yield 后退出。
@@ -904,7 +919,7 @@ export async function* runLoop(
     state = { ...state, budgetUsage: usageAfter };
     const observations = [
       drift.observeToolCallCount(invocation.toolCalls.length),
-      compiled.count.source === "REMOTE" && !invocation.interrupted
+      compiled.count.source === "REMOTE" && !incomplete && !invocation.usageIncomplete?.input
         ? drift.observeTokenAccuracy(compiled.count.tokens, usage.billedInputTokens) : null,
     ];
     const callIds = new Set(invocation.toolCalls.map((c) => c.toolCallId));

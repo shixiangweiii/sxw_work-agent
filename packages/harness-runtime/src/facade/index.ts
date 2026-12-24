@@ -107,18 +107,20 @@ type ResumeBranch =
 /** 同一份已提交证据必须得到同样的选择。上一项待核实时，不得重试任何后续调用。 */
 function recoveryBranch(def: ToolSnapshot["definition"] | undefined, facts: {
   blocked: boolean;
+  mayHaveStarted: boolean;
   isolatedChild: boolean;
   canObserve: boolean;
   hasFingerprint: boolean;
   hasReceipt: boolean;
 }): ResumeBranch {
   const { blocked, canObserve, hasFingerprint, hasReceipt } = facts;
-  if (blocked) return "SKIPPED_BLOCKED";
+  // 前项可能在离线期间才失效，此时后项早已投递。仍要核对其副作用，但禁止重发或补做。
+  if (blocked && !facts.mayHaveStarted) return "SKIPPED_BLOCKED";
   // 隔离子任务的白名单由父协调器逐项核验，未登记的调用不可能进入执行器，且子任务没有人工核实入口。
   if (!def) return facts.isolatedChild ? "REJECTED_UNKNOWN_TOOL" : "UNKNOWN_TOOL";
   if (def.pauseOnUncertainEffect) return hasReceipt && canObserve ? "OBSERVE_FIRST" : "RECOVERY_REQUIRED";
   if (!def.recoveryObservation.observeBeforeRetry && (def.idempotency.isReadOnly || def.idempotency.isIdempotent)) {
-    return "IDEMPOTENT_RETRY";
+    return blocked ? "SKIPPED_BLOCKED" : "IDEMPOTENT_RETRY";
   }
   if (canObserve && (!def.recoveryObservation.requiresPreFingerprint || hasFingerprint)) return "OBSERVE_FIRST";
   return "RECOVERY_REQUIRED";
@@ -549,6 +551,7 @@ export class HarnessRuntime {
         const beforeExecution = phase === "ApprovalRequested" || phase === "ApprovalDecided";
         const branch = saved ? "SETTLED" : beforeExecution && def && !blocked() && !halt ? "REAPPROVE" : recoveryBranch(def, {
           isolatedChild: spec.origin.kind === "SUBAGENT" && !!ports.parentBudget,
+          mayHaveStarted: !halt && !beforeExecution && (phase === "AttemptStarted" || !!pre || !!receipt),
           blocked: blocked() || halt, canObserve: typeof ports.verification.observePost === "function",
           hasFingerprint: pre !== undefined, hasReceipt: receipt !== undefined,
         });

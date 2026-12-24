@@ -26,6 +26,20 @@ export interface FileToolContext extends ToolExecutionContext {
   singleLinkFiles?: true;
 }
 
+/** JSON 允许孤立的代理项，Node 编码路径和正文时会将其替换成 U+FFFD。必须在读写和计算预期摘要前拒绝。
+ * 正则的 u 标志使完整的代理对按单个码点匹配，合法的 emoji 和真正的 U+FFFD 不受影响。 */
+export function textFileInputRefusal(input: {
+  path: string; content?: string; old_string?: string; new_string?: string;
+}): RuntimeErrorRecord | undefined {
+  const fields = [input.path, input.content, input.old_string, input.new_string];
+  if (!fields.some((s) => s !== undefined && /[\uD800-\uDFFF]/u.test(s))) return undefined;
+  return makeError({
+    code: "TOOL_FILE_INVALID_UNICODE", source: "TOOL_INPUT", category: "VALIDATION",
+    retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT",
+    safeMessage: "文件路径或文本含孤立的 UTF-16 代理项，无法无损编码，请使用完整字符。",
+  });
+}
+
 /** 检查打开后的描述符。仅检查路径再打开会在两次系统调用之间留下换链窗口。 */
 export async function openSingleLinkFile(path: string) {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

@@ -2,7 +2,7 @@
 import { createServer } from "node:http";
 import { CollectingTraceSink, readRunFacts, type ModelPort, type RunId } from "@workagent/harness-runtime";
 import { compose } from "../compose.js";
-import { closeServer } from "./fixtures/fake-provider.js";
+import { closeServer, startFakeProvider } from "./fixtures/fake-provider.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
 import { banner, fact, runVerify, ScriptedModelPort, section, tempWorkspace, verdict } from "./harness.js";
 
@@ -132,6 +132,73 @@ async function partialStream(cancel: boolean, withTool = false) {
   } finally { server.closeAllConnections(); await closeServer(server); }
 }
 
+async function lostStream() {
+  const provider = await startFakeProvider();
+  try {
+    // 第一笔只回 message_start 就报错，退避重试的第二笔在首段正文处丢失执行者。
+    provider.streamErrorNextMessage();
+    const c = open(undefined, false, provider.baseUrl);
+    let id: RunId | undefined;
+    try {
+      const spec = c.makeRunSpec("在途用量与恢复预算");
+      spec.budgets.maxBilledInputTokens = 26;
+      spec.budgetPolicy.onExhausted = "ASK_USER";
+      for await (const e of c.runtime.start(spec)) {
+        if (e.type === "ModelStreamDelta") {
+          id = e.runId;
+          break;
+        }
+      }
+    } finally { c.db.close(); }
+    if (!id) throw new Error("未抵达重试的首段正文");
+    const next = open(undefined, false, provider.baseUrl);
+    try {
+      const before = (await next.runtime.inspect(id))!;
+      for await (const _ of next.runtime.resume(id)) { /* 两次首帧的已知用量已经耗尽输入额度 */ }
+      const after = (await next.runtime.inspect(id))!;
+      const usage = before.budgetUsage;
+      fact("两次首帧的计费输入 / 未确认次数 / 恢复后请求总数 / 状态",
+        [usage.billedInputTokens, usage.unconfirmedModelCalls, provider.messageBodies.length, after.status]);
+      // M6 去掉 message_start 的用量事件，冷启动只保留次数，会越过输入硬限发出第三次请求。
+      verdict(before.modelAttempt?.phase === "STREAMING" && usage.unconfirmedModelCalls === 2 &&
+        usage.billedInputTokens === 26 && usage.inputTokens === 26 && provider.messageBodies.length === 2 &&
+        after.status === "BUDGET_REQUIRED" && after.budget.checkpoint?.blocked.includes("billedInputTokens") === true,
+      "M6 流内错误及重试中断，已知输入仍计入恢复预算，不再发起超额请求");
+    } finally { next.db.close(); }
+  } finally { provider.server.closeAllConnections(); await closeServer(provider.server); }
+}
+
+async function usageWriteFailure() {
+  const provider = await startFakeProvider();
+  const c = open(undefined, false, provider.baseUrl);
+  try {
+    // 真实 SQLite 拒绝流末用量，错误文案故意含有模型适配器会判作可重试的 timeout。
+    c.db.exec(`CREATE TEMP TRIGGER reject_usage BEFORE INSERT ON transcript_entries
+      WHEN json_extract(NEW.payload_json, '$.meta.facts.modelAttempt.phase') = 'STREAMING'
+        AND json_extract(NEW.payload_json, '$.meta.facts.budgetUsage.outputTokens') = 9
+      BEGIN SELECT RAISE(ABORT, 'local write timeout'); END`);
+    let id: RunId | undefined;
+    let failed = false;
+    try {
+      for await (const e of c.runtime.start(c.makeRunSpec("用量写入故障"))) id = e.runId;
+    } catch (err) { failed = String(err).includes("local write timeout"); }
+    if (!id) throw new Error("执行未启动");
+    c.db.exec("DROP TRIGGER reject_usage");
+    const before = (await c.runtime.inspect(id))!;
+    const sent = provider.messageBodies.length;
+    if (failed) for await (const _ of c.runtime.resume(id)) { /* 只能由显式恢复请求下一次调用 */ }
+    const after = (await c.runtime.inspect(id))!;
+    fact("本地写入失败 / 恢复前后请求数 / 已知计费输入", [failed, sent, provider.messageBodies.length, after.budgetUsage.billedInputTokens]);
+    // M7 在流消费的 finally 前加一行 catch (error) { failure = { type: "failure", error }; } 会触发自动重发。
+    verdict(failed && sent === 1 && before.modelAttempt?.phase === "STREAMING" &&
+      before.budgetUsage.billedInputTokens === 13 && !c.trace.byType("RuntimeErrorOccurred").length &&
+      !c.trace.byType("AttemptStarted").length && after.status === "COMPLETED" &&
+      after.modelAttempt?.retryOf === before.modelAttempt.invocationId && provider.messageBodies.length === 2 &&
+      after.budgetUsage.billedInputTokens === 26 && after.budgetUsage.unconfirmedModelCalls === 1,
+    "M7 本地用量写入失败不能误报为模型超时或自动重发，显式恢复沿用已提交用量");
+  } finally { c.db.close(); provider.server.closeAllConnections(); await closeServer(provider.server); }
+}
+
 async function summaryOnly() {
   const model = new ScriptedModelPort([
     { reasoning: "核对时间", toolCalls: [{ toolCallId: "t", name: "now", input: {} }] },
@@ -175,4 +242,7 @@ await runVerify(async () => {
   section("D. 闭合工具调用之后正文中断");
   await partialStream(false, true);
   await partialStream(true, true);
+  section("E. 流内报错后重试，正文中途退出并冷启动");
+  await lostStream();
+  await usageWriteFailure();
 }, ws.cleanup);

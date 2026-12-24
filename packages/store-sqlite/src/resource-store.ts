@@ -30,6 +30,8 @@ interface ResourceRow {
   content?: Uint8Array;
 }
 
+type TextEvidence = Pick<ResourceReference, "ref" | "contentHash" | "sizeBytes">;
+
 export class SqliteResourceStore implements ResourceStorePort {
   private static readonly MAX_PAGE_CHARS = 12_000;
   private readonly childPrefix?: string;
@@ -133,20 +135,30 @@ export class SqliteResourceStore implements ResourceStorePort {
     };
   }
 
+  private checkedText(expected: TextEvidence) {
+    // select 在返回字节之前已经核对实际大小与内容摘要。还需比对原回执，不能单信当前资源表。
+    const row = this.select(expected.ref, true);
+    if (this.childPrefix || !row?.content || row.kind !== "text" || row.redaction_disposition !== "TEXT_REDACTED" ||
+        row.content_hash !== expected.contentHash || row.size_bytes !== expected.sizeBytes) {
+      throw new Error("历史文本证据缺失或不一致，拒绝导入。");
+    }
+    return row;
+  }
+
+  /** 还原文件前逐条预检，不在内存中保留整份历史。正式复制时仍须重新核对。 */
+  assertTextReferences(refs: Iterable<TextEvidence>) {
+    for (const ref of refs) this.checkedText(ref);
+  }
+
   /** 新实验库只接收父回执明确列出的已脱敏文本。保留原 ref，绝不复制整个源库。 */
-  importTextReferences(source: Db, refs: Pick<ResourceReference, "ref" | "contentHash" | "sizeBytes">[]) {
-    const original = new SqliteResourceStore(source);
+  importTextReferences(original: SqliteResourceStore, refs: TextEvidence[]) {
+    if (this.childPrefix) throw new Error("不能将历史文本导入子任务。");
     const unique = new Map(refs.map((ref) => [ref.ref, ref]));
     inTransaction(this.db, () => {
       for (const [ref, expected] of unique) {
-        const row = original.select(ref, true);
-        if (this.childPrefix || !row?.content || row.kind !== "text" || row.redaction_disposition !== "TEXT_REDACTED" ||
-            row.content_hash !== expected.contentHash || row.content.length !== expected.sizeBytes ||
-            createHash("sha256").update(row.content).digest("hex") !== expected.contentHash) {
-          throw new Error("历史文本证据缺失或不一致，拒绝导入。");
-        }
+        const row = original.checkedText(expected);
         this.db.prepare("INSERT OR IGNORE INTO resource_blobs (content_hash, size_bytes, content) VALUES (?, ?, ?)")
-          .run(row.content_hash, row.content.length, row.content);
+          .run(row.content_hash, row.size_bytes, row.content!);
         this.db.prepare(`INSERT INTO resource_refs
           (ref, content_hash, kind, media_type, label, suggested_filename, redaction_disposition, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(ref, row.content_hash, row.kind, row.media_type, row.label,

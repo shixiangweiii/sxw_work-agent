@@ -164,6 +164,47 @@ async function pause(root: string, mode: "budget" | "calls" | "recovery" | "stop
   } finally { next.db.close(); }
 }
 
+/** 从 PAUSED 接续要读取历史并取得执行权。模拟该过程耗尽父余额，下一次事件循环检查取消信号。 */
+async function resumeDeadline(root: string) {
+  let now = Date.now();
+  let resumed = false, late = false;
+  const c = open(root, async (b, signal) => {
+    if (child(b)) {
+      await barrier(signal);
+      return { ...answer("中断内容"), interrupted: true };
+    }
+    if (!result(b, "spawn")) return tools(spawn);
+    return tools(wait(receipt(b, "spawn").agentId!));
+  }, { event(e) {
+    if (e.type === "ResumeStarted") {
+      resumed = true;
+      now += 4_000;
+    }
+  } });
+  try {
+    c.ports.clock.now = () => now;
+    c.ports.model.countTokens = async (request, signal) => {
+      if (resumed && child(request.body as Body)) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        late = !signal?.aborted;
+      }
+      return 100;
+    };
+    writeFileSync(join(root, "evidence.txt"), "证据");
+    const spec = c.makeRunSpec("接续耗尽父墙钟", { budgetOverrides: { turns: 1, activeWallClockMs: 4_000 } });
+    spec.budgetPolicy.onExhausted = "ASK_USER";
+    await drive(c.runtime.start(spec));
+    const id = (await c.runtime.list())[0]!.runId;
+    const checkpointId = (await c.runtime.inspect(id))!.budget.checkpoint!.checkpointId;
+    await drive(c.runtime.resume(id, { budgetDecision: { checkpointId, decision: "EXTEND" } }));
+    const blocked = (await c.runtime.inspect(id))!.budget.checkpoint?.blocked;
+    fact("子任务已接续 / 触顶项 / 余额耗尽后仍在等待子计数", [resumed, blocked, late]);
+    // P5 删除 Family.result 在 launch 后扣除接续耗时的一行，子计数会在取消前完成。
+    verdict(resumed && blocked?.join() === "activeWallClockMs" && !late,
+      "P5 接续原子任务用完父余额后，不再按旧余额等待");
+  } finally { c.db.close(); }
+}
+
 async function disposition(root: string, mode: "query" | "limited" | "truncated" | "resolve") {
   const done = new AbortController();
   let needs = false;
@@ -265,8 +306,8 @@ async function wallHandoff(root: string, mode: "HARD" | "STOP" | "ABORT" | "SUMM
   } finally { c.db.close(); }
 }
 
-/** 子执行段遇到本机异常，不能只有 FAILED 状态却找不到对应交接。 */
-async function childFailure(root: string) {
+/** 建子事务已提交，首个启动事件或后续推理准备失败，都要能按编号收取失败结果。 */
+async function childFailure(root: string, stage: "start" | "prepare") {
   const c = open(root, (b) => {
     if (!result(b, "spawn")) return tools(spawn);
     if (!result(b, "join")) return tools(wait(receipt(b, "spawn").agentId!));
@@ -274,20 +315,73 @@ async function childFailure(root: string) {
   });
   try {
     writeFileSync(join(root, "evidence.txt"), "证据");
-    const append = c.ports.transcript.append.bind(c.ports.transcript);
     let parent: RunId | undefined;
-    c.ports.transcript.append = async (entry) => {
-      if (parent && entry.runId !== parent && entry.meta?.metaKind === "MODEL_PREPARED") throw new Error("模拟本地准备失败");
-      return append(entry);
-    };
+    const transcript = c.ports.transcript;
+    if (stage === "start") {
+      const next = transcript.nextSequence.bind(transcript);
+      transcript.nextSequence = async (id, atLeast) => {
+        if (parent && id !== parent) throw new Error("模拟子任务首个事件取号失败");
+        return next(id, atLeast);
+      };
+    } else {
+      const append = transcript.append.bind(transcript);
+      transcript.append = async (entry) => {
+        if (parent && entry.runId !== parent && entry.meta?.metaKind === "MODEL_PREPARED") throw new Error("模拟本地准备失败");
+        return append(entry);
+      };
+    }
     for await (const e of c.runtime.start(c.makeRunSpec("核对附件"))) parent = e.runId;
     const row = (await c.runtime.children(parent!))[0]!;
     const facts = await c.facts(row.runId);
     const rootFacts = await c.facts(parent!);
-    fact("子状态 / 子结算 / 父结算", [row.status, facts.finalOutcome?.kind, rootFacts.finalOutcome?.kind]);
-    // R4 删除 closeInactive 为 FAILED 构造 finalOutcome 的分支。
+    const received = rootFacts.delegation?.collected[0];
+    fact("异常位置 / 子状态 / 子结算 / 父已领取 / 父结算",
+      [stage, row.status, facts.finalOutcome?.kind, !!received, rootFacts.finalOutcome?.kind]);
+    // R4 start 在首事件异常时直接抛错会留下 RUNNING 孤儿。prepare 删除 closeInactive 的 FAILED 结算。
     verdict(row.status === "FAILED" && facts.finalOutcome?.kind === "FAILED" && facts.budgetUsage.modelCalls === 0 &&
-      rootFacts.finalOutcome?.kind === "COMPLETED_WITH_LIMITS", "R4 子循环异常终止也有可回读结算，父任务保留缺口");
+      received?.agentId === row.runId && received.outcome === "FAILED" && rootFacts.finalOutcome?.kind === "COMPLETED_WITH_LIMITS",
+    "R4 " + stage + " 子循环异常终止也有可回读结算，父任务收取失败并保留缺口");
+  } finally { c.db.close(); }
+}
+
+/** 子任务已创建，首事件和随后的登记回读都失败。此时必须先停住父任务，避免按不完整的结果继续推理。 */
+async function uncertainLaunch(root: string) {
+  let calls = 0;
+  const c = open(root, (b) => {
+    calls++;
+    if (child(b)) return answer("已核对");
+    if (!result(b, "spawn")) return tools(spawn);
+    if (!result(b, "spawn")?.is_error && !result(b, "join")) return tools(wait(receipt(b, "spawn").agentId!));
+    return answer("结束");
+  });
+  try {
+    writeFileSync(join(root, "evidence.txt"), "证据");
+    let parent: RunId | undefined;
+    const { transcript, runs } = c.ports;
+    const next = transcript.nextSequence.bind(transcript);
+    const children = runs.children.bind(runs);
+    transcript.nextSequence = async (id, atLeast) => {
+      if (parent && id !== parent) {
+        transcript.nextSequence = next;
+        runs.children = async () => { runs.children = children; throw new Error("首次回读失败"); };
+        throw new Error("首事件失败");
+      }
+      return next(id, atLeast);
+    };
+    let stopped = false;
+    try {
+      for await (const e of c.runtime.start(c.makeRunSpec("派生结果未确认"))) parent = e.runId;
+    } catch (err) { stopped = String(err).includes("无法确认子任务"); }
+    const before = calls;
+    const original = (await c.runtime.children(parent!))[0]!;
+    if (stopped) await drive(c.runtime.resume(parent!));
+    const rows = await c.runtime.children(parent!);
+    const facts = await c.facts(parent!);
+    fact("回读失败时已发请求 / 恢复后子任务数 / 子状态 / 父结算", [before, rows.length, rows[0]?.status, facts.finalOutcome?.kind]);
+    // R6 删去 outstanding 中的未确认检查，父任务会在恢复前多发一次请求并配对错误回执。
+    verdict(stopped && before === 1 && rows.length === 1 && rows[0]?.status === "COMPLETED" &&
+      facts.delegation?.collected[0]?.agentId === original.runId && facts.finalOutcome?.kind === "SUCCESS",
+    "R6 首事件和回读同时失败，父任务停止派发，重启后按原编号接续并领取一次");
   } finally { c.db.close(); }
 }
 
@@ -392,10 +486,12 @@ if (process.argv[2] === "--child-guard") {
     banner("父子检查点", "父子任务中断后，证据、额度、结果、执行保护能否一起恢复？");
     section("P. 父暂停、查询与子索引隔离");
     for (const mode of ["budget", "calls", "recovery", "stop"] as const) await pause(join(ws.root, mode), mode);
+    await resumeDeadline(join(ws.root, "deadline"));
     section("Q. 领取与处置");
     for (const mode of ["query", "limited", "truncated", "resolve"] as const) await disposition(join(ws.root, mode), mode);
     for (const mode of ["HARD", "STOP", "ABORT", "SUMMARY"] as const) await wallHandoff(join(ws.root, "wall-" + mode), mode);
-    await childFailure(join(ws.root, "child-failure"));
+    for (const stage of ["start", "prepare"] as const) await childFailure(join(ws.root, "child-" + stage), stage);
+    await uncertainLaunch(join(ws.root, "uncertain-launch"));
     for (const committed of [false, true]) await dispatchFailure(join(ws.root, "dispatch-" + committed), committed);
     section("R. 子任务第三批已规划未配对时强杀，比较正常执行");
     for (const mode of ["failures", "repeat", "unknown"] as const) {

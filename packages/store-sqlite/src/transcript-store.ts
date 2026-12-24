@@ -246,16 +246,17 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
     return restoreFacts(rows.map((r) => toEntry(r)));
   }
 
-  async readForInspection(runId: RunId): Promise<TranscriptEntry[]> {
+  async readForInspection(runId: RunId, throughSequence = Number.MAX_SAFE_INTEGER): Promise<TranscriptEntry[]> {
     // rebuildFromEntries 只取最新的压缩快照。旧边界仍占一个序号和条目，
     // 避免长对话每次刷新都解码成百上千份已经过期的消息副本。
+    // 历史检查点在 SQL 层截断，后续的条目和压缩边界都不能影响这个前缀。
     const rows = this.db.prepare(
       "SELECT run_id, sequence, kind, created_at, " +
       "CASE WHEN kind = 'COMPACT_BOUNDARY' AND sequence < " +
-      "(SELECT MAX(sequence) FROM transcript_entries WHERE run_id = ? AND kind = 'COMPACT_BOUNDARY') " +
+      "(SELECT MAX(sequence) FROM transcript_entries WHERE run_id = ? AND sequence <= ? AND kind = 'COMPACT_BOUNDARY') " +
       "THEN '{}' ELSE payload_json END AS payload_json " +
-      "FROM transcript_entries WHERE run_id = ? ORDER BY sequence ASC",
-    ).all(runId, runId) as unknown as Row[];
+      "FROM transcript_entries WHERE run_id = ? AND sequence <= ? ORDER BY sequence ASC",
+    ).all(runId, throughSequence, runId, throughSequence) as unknown as Row[];
     return restoreFacts(rows.map(toEntry));
   }
 

@@ -104,9 +104,9 @@ export function meetingVerification(workspaceRoot: string, verification: Verific
       const scoped = allowed(action, ctx);
       return scoped ? verification.observePost?.(action, scoped, pre) : undefined;
     },
-    async verify(action, outcome, ctx) {
+    async verify(action, outcome, ctx, preFingerprint) {
       const scoped = allowed(action, ctx);
-      if (scoped) return verification.verify(action, outcome, scoped);
+      if (scoped) return verification.verify(action, outcome, scoped, preFingerprint);
       return {
         id: "ver_" + action.id, actionId: action.id, at: Date.now(),
         status: "FAILED", required: true, mode: "REOBSERVE", detail: refusal,

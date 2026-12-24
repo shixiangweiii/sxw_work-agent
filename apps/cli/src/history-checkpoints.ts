@@ -31,7 +31,7 @@ function points(entries: TranscriptEntry[]): Point[] {
   });
 }
 
-async function sourceRun(root: string, id: RunId) {
+async function sourceRun(root: string, id: RunId, throughSequence?: number) {
   const db = openHistoryDb(workspaceStorage(root).dbPath);
   try {
     const runs = new SqliteRunStore(db);
@@ -39,7 +39,7 @@ async function sourceRun(root: string, id: RunId) {
     const spec = await runs.getRunSpec(id);
     if (!spec || spec.origin.kind === "SUBAGENT") throw new Error("请选择当前工作区的父任务。");
     assertResumeWorkspaceMatches(spec.workspace, root);
-    const entries = await transcript.readAll(id);
+    const entries = await transcript.readForInspection(id, throughSequence);
     return { spec, db, entries, runs, transcript };
   } catch (e) {
     db.close();
@@ -54,11 +54,11 @@ export async function listPoints(root: string, id: RunId) {
 
 /** 截止序号是模型请求前的决策位置。子执行只读父事务当时能看见的最高序号。 */
 export async function inspectPoint(root: string, id: RunId, sequence: number) {
-  const source = await sourceRun(root, id);
+  const source = await sourceRun(root, id, sequence);
   try {
     const point = points(source.entries).find((p) => p.sequence === sequence);
     if (!point) throw new Error("找不到这个完整的决策检查点。请使用 list 列出的 sequence。");
-    const prefix = source.entries.filter((e) => e.sequence <= sequence);
+    const prefix = source.entries;
     const facts = readRunFacts(prefix);
     const messages = rebuildFromEntries(prefix);
     if (!facts || facts.pendingJobs?.length || facts.recoveryItems.length || facts.finalOutcome ||
@@ -67,7 +67,7 @@ export async function inspectPoint(root: string, id: RunId, sequence: number) {
     }
     const children = await Promise.all(point.children.map(async (child) => {
       const spec = await source.runs.getRunSpec(child.runId);
-      const entries = (await source.transcript.readAll(child.runId)).filter((e) => e.sequence <= child.sequence);
+      const entries = await source.transcript.readForInspection(child.runId, child.sequence);
       const state = readRunFacts(entries);
       if (spec?.origin.kind !== "SUBAGENT" || spec.origin.parentRunId !== id || !state ||
           entries.at(-1)?.sequence !== child.sequence) throw new Error("子任务的历史记录不完整。");
@@ -158,19 +158,19 @@ export async function createFork(options: ExperimentOptions & {
   selectEffort(endpoint.profile, options.thinkingEffort);
   const dest = resolve(options.workspaceRoot);
   if (isPathInsideWorkspace(source, dest)) throw new Error("分支必须使用源工作区之外的新目录。");
+  // 只导入已通过原回执持久化的文本引用，绝不从模型自由文本中猜测资源 ID。
+  const textRefs = new Map(point.inheritedText.map((ref) => [ref.ref, ref]));
+  const refs = point.messages.flatMap((m) => m.content.flatMap((c) =>
+    c.type === "tool_result" ? c.resourceRefs?.filter((ref) => ref.kind === "text") ?? [] : []));
+  for (const { ref, contentHash, sizeBytes } of refs) textRefs.set(ref, { ref, contentHash, sizeBytes });
+  using original = openHistoryDb(workspaceStorage(source).dbPath);
+  const evidence = new SqliteResourceStore(original);
+  evidence.assertTextReferences(textRefs.values());
   if (point.files) restoreFiles(source, point.files, dest);
   else createExperimentDirectory(source, dest);
   const env = experiment({ ...options, preparedEndpoint: endpoint });
   try {
-    // 只导入已通过原回执持久化的文本引用，绝不从模型自由文本中猜测资源 ID。
-    const textRefs = new Map(point.inheritedText.map((ref) => [ref.ref, ref]));
-    const original = openHistoryDb(workspaceStorage(source).dbPath);
-    try {
-      const refs = point.messages.flatMap((m) => m.content.flatMap((c) =>
-        c.type === "tool_result" ? c.resourceRefs?.filter((ref) => ref.kind === "text") ?? [] : []));
-      for (const { ref, contentHash, sizeBytes } of refs) textRefs.set(ref, { ref, contentHash, sizeBytes });
-      new SqliteResourceStore(env.db).importTextReferences(original, [...textRefs.values()]);
-    } finally { original.close(); }
+    new SqliteResourceStore(env.db).importTextReferences(evidence, [...textRefs.values()]);
 
     const evidenceRefs: string[] = [];
     const lines = point.messages.map((message) => JSON.stringify(message));

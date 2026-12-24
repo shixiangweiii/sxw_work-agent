@@ -65,7 +65,9 @@ class AnthropicModelPort implements ModelPort {
     let stopped = false;
     let malformed = false;
     let invalidUsage = false;
-    const recordUsage = (raw: Record<string, unknown> | undefined) => {
+    let hasInputUsage = false;
+    let hasOutputUsage = false;
+    const recordUsage = (raw: Record<string, unknown> | undefined, delta = false) => {
       const patch = readUsagePartial(raw, this.profile);
       // 不能让负数抵扣预算，也不能把 NaN 经 JSON 持久化为 null。保留其他已确认字段。
       for (const key of Object.keys(patch) as Array<keyof ModelUsage>) {
@@ -78,6 +80,9 @@ class AnthropicModelPort implements ModelPort {
       const next = mergeUsage(usage, patch, this.profile);
       if (Number.isSafeInteger(next.billedInputTokens)) usage = next;
       else invalidUsage = true;
+      hasInputUsage ||= patch.inputTokens !== undefined;
+      // message_start 的输出只是首帧用量。必须等后续累计值，显式返回 0 也算有值。
+      hasOutputUsage ||= delta && patch.outputTokens !== undefined;
     };
 
     try {
@@ -112,6 +117,7 @@ class AnthropicModelPort implements ModelPort {
             }
             started = true;
             recordUsage(ev.message?.usage);
+            yield { type: "usage", usage };
             break;
           }
           case "content_block_start": {
@@ -182,7 +188,10 @@ class AnthropicModelPort implements ModelPort {
             // message_delta 通常只带累计 output_tokens；整体 spread 一个补 0 的
             // 完整对象，会把 message_start 拿到的 input / cache 两项抹成 0，
             // 进而让 §19.3 的计费公式与 maxInputTokens 预算同时归零。
-            if (u) recordUsage(u);
+            if (u) {
+              recordUsage(u, true);
+              yield { type: "usage", usage };
+            }
             break;
           }
         }
@@ -212,6 +221,7 @@ class AnthropicModelPort implements ModelPort {
       [...blocks.values()].some((block) => block.type !== "tool_use" && !block.closed);
     const incomplete = !interrupted && (malformed || !started || !stopped || !stopReason || openText);
     const result = assemble(blocks, stopReason, usage, interrupted || incomplete, this.profile);
+    if (!hasInputUsage || !hasOutputUsage) result.usageIncomplete = { input: !hasInputUsage, output: !hasOutputUsage };
     if (incomplete) {
       result.replyIssue = "MODEL_STREAM_INCOMPLETE";
     } else if (!interrupted && invalidUsage) {

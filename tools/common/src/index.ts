@@ -37,7 +37,7 @@ import type {
   VerificationResult,
 } from "@workagent/harness-runtime";
 import { makeError } from "@workagent/harness-runtime";
-import { editFileSnapshot, executeEditFile, planEdit, verifyEditFile } from "./fs/edit-file.js";
+import { editFileSnapshot, executeEditFile, planEdit } from "./fs/edit-file.js";
 import { executeListDir, listDirSnapshot } from "./fs/list-dir.js";
 import { executeReadFile, readFileSnapshot } from "./fs/read-file.js";
 import { executeSearch, searchSnapshot } from "./fs/search.js";
@@ -63,7 +63,7 @@ import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/as
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
 import { agentToolSnapshot, executeAgentTool, type SubagentChannel } from "./mech/subagents.js";
-import { isInsideWorkspace, readFileForVerification, resolveToolPath } from "./fs/fs-common.js";
+import { isInsideWorkspace, readFileForVerification, resolveToolPath, textFileInputRefusal } from "./fs/fs-common.js";
 import { artifactKindOf } from "./artifact-checks/index.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
@@ -527,7 +527,7 @@ export class CommonVerifier implements VerificationPort {
     if (action.toolName === "write_file") {
       expectedSha256 = sha256(Buffer.from(input.content!, "utf8"));
     } else if (action.toolName === "edit_file" && before.content) {
-      const { updated } = planEdit(before.content.toString("utf8"), input.old_string!, input.new_string!);
+      const updated = planEdit(before.content, input.old_string!, input.new_string!)?.updated;
       // 非唯一匹配没有可认领的目标。旧文件变成任意其他内容都应暂停核实。
       if (updated !== undefined) expectedSha256 = sha256(Buffer.from(updated, "utf8"));
     } else if (action.toolName === "materialize_resource" &&
@@ -577,6 +577,7 @@ export class CommonVerifier implements VerificationPort {
     action: PreparedAction,
     outcome: ToolExecutionOutcome,
     ctx: ToolExecutionContext,
+    preFingerprint?: unknown,
   ): Promise<VerificationResult> {
     const base = { id: `ver_${action.id}`, actionId: action.id, at: Date.now() };
 
@@ -604,6 +605,16 @@ export class CommonVerifier implements VerificationPort {
       };
     }
 
+    if (action.toolName === "edit_file") {
+      // 拼接处可能重新出现原串，其他改动也可能保留新串。正常核验与强杀恢复都按完整预期字节判断。
+      const observed = await this.observePost(action, ctx, preFingerprint);
+      return {
+        ...base, mode: "REOBSERVE", required: true,
+        status: observed?.applied === true ? "PASSED" : "FAILED",
+        detail: observed?.detail ?? "缺少编辑前的目标指纹或无法回读文件，无法核实替换结果。",
+      };
+    }
+
     const input = action.normalizedInput as Record<string, unknown>;
     const r =
       action.toolName === "write_file"
@@ -611,16 +622,7 @@ export class CommonVerifier implements VerificationPort {
             { path: String(input["path"] ?? ""), content: String(input["content"] ?? "") },
             ctx,
           )
-        : action.toolName === "edit_file"
-          ? await verifyEditFile(
-            {
-              path: String(input["path"] ?? ""),
-              old_string: String(input["old_string"] ?? ""),
-              new_string: String(input["new_string"] ?? ""),
-            },
-            ctx,
-          )
-          : await verifyMaterialized(outcome, String(input["path"] ?? ""), ctx);
+        : await verifyMaterialized(outcome, String(input["path"] ?? ""), ctx);
 
     return {
       ...base,
@@ -656,8 +658,10 @@ async function snapshotFile(
   action: PreparedAction, ctx: ToolExecutionContext,
 ): Promise<{ fingerprint: FileFingerprint; content?: Buffer } | undefined> {
   if (!OBSERVED_TOOLS.has(action.toolName)) return undefined;
-  const path = (action.normalizedInput as Record<string, string>).path;
-  if (!path || ctx.signal.aborted) return undefined;
+  const input = action.normalizedInput as Record<string, string> & { path: string };
+  if (!input.path || ctx.signal.aborted) return undefined;
+  if (action.toolName !== "materialize_resource" && textFileInputRefusal(input)) return undefined;
+  const path = input.path;
   const target = resolveToolPath(ctx.workspaceRoot, path);
   if ((ctx.executionPrivilege !== "UNRESTRICTED" || action.toolName === "materialize_resource") &&
       !isInsideWorkspace(ctx.workspaceRoot, target)) return undefined;

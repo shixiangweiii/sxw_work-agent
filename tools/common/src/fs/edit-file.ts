@@ -25,6 +25,7 @@
  * 要检测的「无进展」形态。与其让守卫去收尸，不如一开始就把线索给够。
  */
 
+import { isUtf8 } from "node:buffer";
 import { readFile, writeFile } from "node:fs/promises";
 import type {
   ToolDefinition,
@@ -33,7 +34,7 @@ import type {
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId, makeError } from "@workagent/harness-runtime";
-import { cancelledError, classifyFsError, resolveToolPath, writeBoundaryRefusal } from "./fs-common.js";
+import { cancelledError, classifyFsError, resolveToolPath, textFileInputRefusal, writeBoundaryRefusal } from "./fs-common.js";
 
 export const editFileDefinition: ToolDefinition = {
   id: asId("tool_edit_file"),
@@ -71,8 +72,7 @@ export const editFileDefinition: ToolDefinition = {
   /**
    * 【定】真的非幂等，不是为了测试才这么标（对比 write_file 的说明）。
    *
-   * 替换执行过一次之后，old_string 就不在文件里了 —— 再执行一次会得到
-   * 「零匹配」而不是同样的结果。这正是分支二存在的意义：崩溃后不能盲目重跑。
+   * 例如在锚点后插入一行时，原串仍在，盲目重试会重复插入。恢复时必须比对整份文件。
    */
   idempotency: { isIdempotent: false, isReadOnly: false },
   timeoutPolicy: { timeoutMs: 30_000 },
@@ -85,11 +85,14 @@ export const editFileDefinition: ToolDefinition = {
 };
 
 /** 执行前观察和真正替换复用同一匹配与拼接逻辑，保留原始换行和替换文本中的 $ 等字符。 */
-export function planEdit(original: string, oldText: string, newText: string) {
+export function planEdit(bytes: Buffer, oldText: string, newText: string) {
+  // 有损解码会连带改写未匹配的字节。执行前计算摘要和真正动手必须在同一处拒绝。
+  if (!isUtf8(bytes)) return undefined;
+  const original = bytes.toString("utf8");
   const hits = oldText ? allIndexesOf(original, oldText) : [];
-  if (hits.length !== 1) return { hits };
+  if (hits.length !== 1) return { original, hits };
   const at = hits[0]!;
-  return { hits, updated: original.slice(0, at) + newText + original.slice(at + oldText.length) };
+  return { original, hits, updated: original.slice(0, at) + newText + original.slice(at + oldText.length) };
 }
 
 export async function executeEditFile(
@@ -99,7 +102,7 @@ export async function executeEditFile(
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
 
   // 【定】与另外三个写工具共用同一份判定（见 `writeBoundaryRefusal`）。
-  const refusal = writeBoundaryRefusal(ctx, target, "编辑", input.path);
+  const refusal = textFileInputRefusal(input) ?? writeBoundaryRefusal(ctx, target, "编辑", input.path);
   if (refusal) {
     return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: refusal };
   }
@@ -120,9 +123,9 @@ export async function executeEditFile(
     };
   }
 
-  let original: string;
+  let bytes: Buffer;
   try {
-    original = await readFile(target, "utf8");
+    bytes = await readFile(target);
   } catch (err) {
     return {
       ok: false,
@@ -132,7 +135,18 @@ export async function executeEditFile(
     };
   }
 
-  const { hits, updated } = planEdit(original, input.old_string, input.new_string);
+  const plan = planEdit(bytes, input.old_string, input.new_string);
+  if (!plan) {
+    return {
+      ok: false, output: "", sideEffectState: "NO_EFFECT",
+      error: makeError({
+        code: "TOOL_EDIT_INVALID_UTF8", source: "TOOL_INPUT", category: "VALIDATION",
+        retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT",
+        safeMessage: `${input.path} 包含无效的 UTF-8 字节，无法无损编辑，原文件未修改。`,
+      }),
+    };
+  }
+  const { original, hits, updated } = plan;
 
   // ── 零匹配：给出最接近的候选行（诊断，不是失败信息的装饰）
   if (hits.length === 0) {
@@ -185,7 +199,7 @@ export async function executeEditFile(
       output: JSON.stringify({
         path: input.path,
         replacedAtLine: lineOf(original, at),
-        bytesBefore: Buffer.byteLength(original, "utf8"),
+        bytesBefore: bytes.length,
         bytesAfter: Buffer.byteLength(updated, "utf8"),
       }),
       sideEffectState: "APPLIED",
@@ -201,60 +215,6 @@ export async function executeEditFile(
   }
 }
 
-/**
- * 独立 Verification：读回文件确认替换真的发生了。
- *
- * 【定】两个条件都要查。只查「新内容在」的话，new_string 恰好是文件里
- * 本来就有的一段时会误判通过 —— 而那正是替换没发生的典型现场。
- *
- * ── 【定】但「原内容不在」**不是所有情况下都成立的后置条件** ──────────────
- *
- * 当 `new_string` **包含** `old_string` 时（在一个锚点后面插入内容，
- * 这是最常见的编辑形态之一），替换成功之后文件里当然还有 old_string ——
- * 它就在 new_string 里面。这时要求「原内容不在」是**逻辑上不可能满足**的，
- * 于是每一次「锚点后插入」都会被判成验证失败。
- *
- * 这不是理论问题：S13 的代码场景任务第一次跑就撞上了 ——
- * 一次完全正确的 `edit_file` 让整个 Run 从 SUCCESS 掉成 COMPLETED_WITH_LIMITS，
- * 而产物本身一个字都没错。一个在正确行为上报警的验证器，
- * 比没有验证器更糟：它会训练人忽略它。
- */
-export async function verifyEditFile(
-  input: { path: string; old_string: string; new_string: string },
-  ctx: ToolExecutionContext,
-): Promise<{ ok: boolean; detail: string }> {
-  const target = resolveToolPath(ctx.workspaceRoot, input.path);
-  try {
-    const actual = await readFile(target, "utf8");
-    const hasNew = input.new_string === "" ? true : actual.includes(input.new_string);
-    // 新内容包含旧内容时，「旧内容消失」根本不是这次编辑的后置条件。
-    const oldMayRemain = input.new_string.includes(input.old_string);
-    const oldGone = oldMayRemain || !actual.includes(input.old_string);
-
-    if (hasNew && oldGone) {
-      return {
-        ok: true,
-        detail: oldMayRemain
-          ? `重新读取 ${input.path}：新内容已就位（新内容包含原内容，属锚点插入，不要求原内容消失）`
-          : `重新读取 ${input.path}：新内容已就位，原内容已不存在`,
-      };
-    }
-    return {
-      ok: false,
-      detail:
-        `重新读取 ${input.path}：` +
-        (hasNew ? "" : "新内容未出现；") +
-        (oldGone ? "" : "原内容仍然存在；") +
-        "替换未按预期完成",
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      detail: `重新读取 ${input.path} 失败：${String((err as Error).message).slice(0, 120)}`,
-    };
-  }
-}
-
 // ══════════════════════════════════════════════════════════ 诊断
 
 function allIndexesOf(haystack: string, needle: string): number[] {
@@ -262,7 +222,8 @@ function allIndexesOf(haystack: string, needle: string): number[] {
   let i = haystack.indexOf(needle);
   while (i !== -1) {
     out.push(i);
-    i = haystack.indexOf(needle, i + needle.length);
+    // 也要计算重叠的匹配，如在 AAA 中替换 AA 有两个可选位置。
+    i = haystack.indexOf(needle, i + 1);
     // 上限：一个短串在大文件里可以有几万个匹配点，列全了没有意义。
     if (out.length > 50) break;
   }

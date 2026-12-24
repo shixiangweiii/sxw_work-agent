@@ -67,25 +67,10 @@ export interface ModelRequest {
   modelId: string;
 }
 
-/**
- * 流式事件。**只有一种**，因为只有一种有消费者。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】这里此前还有四个变体：`reasoning_delta` / `tool_input_delta` /
- * `block_start` / `block_stop`。形状适配器忠实产出它们，而**全仓唯一的
- * 消费者是 `run-loop` 那一句 `if (sev.type === "text_delta")`** ——
- * 另外四个只被一个同样没人调的 `ModelProtocolPort.isBlockClosed` 读过。
- * 两个零消费者互相引用，看起来像一条接好的链路。
- *
- * 【定】删掉它们**不丢任何信息**：块的闭合判定（§8.4「未闭合的 Tool Call
- * 不得转为 ProposedAction」）由形状适配器的 `assemble()` 自己做，
- * 它读的是同一个 `hasExplicitBlockCloseEvent` 声明，而且那份是活的。
- *
- * 要做「界面上显示推理过程」的那天，第一步是写那个消费者，
- * 第二步才是把 `reasoning_delta` 加回来 —— 不是先摆一个没人读的事件类型。
- * ══════════════════════════════════════════════════════════════════════
- */
-export type ModelStreamEvent = { type: "text_delta"; text: string };
+/** 正文增量只用于展示。用量是本次请求截至当前的累计快照，供流内失败和冷启动记账。 */
+export type ModelStreamEvent =
+  | { type: "text_delta"; text: string }
+  | { type: "usage"; usage: ModelUsage };
 
 export interface ModelInvocationResult {
   /** 规范化后的助手消息内容。形状差异已被适配器吸收。 */
@@ -93,6 +78,8 @@ export interface ModelInvocationResult {
   toolCalls: Array<{ toolCallId: string; name: string; input: unknown }>;
   stopReason: string;
   usage: ModelUsage;
+  /** 正文可完整返回，但提供方未给齐累计用量。保留已知值，不把缺失当作零。 */
+  usageIncomplete?: { input: boolean; output: boolean };
   /** 中断时为 true。半截内容不进入后续 Context。 */
   interrupted: boolean;
   /** 协议层发现响应不可采纳。保留原始用量与文本供审计，本轮的所有工具均不得投递。 */
@@ -525,6 +512,8 @@ export interface VerificationPort {
     action: PreparedAction,
     outcome: ToolExecutionOutcome,
     ctx: ToolExecutionContext,
+    /** 与恢复时使用同一份执行前证据。目标依赖原始状态时，不能只检查局部结果。 */
+    preFingerprint?: JsonValue,
   ): Promise<VerificationResult>;
 
   /**

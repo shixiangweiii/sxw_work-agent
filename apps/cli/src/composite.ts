@@ -82,6 +82,7 @@ export class CompositeVerifier implements VerificationPort {
     action: PreparedAction,
     outcome: ToolExecutionOutcome,
     ctx: ToolExecutionContext,
+    preFingerprint?: JsonValue,
   ): Promise<VerificationResult> {
     const target = this.routeFor(action.toolName);
     if (!target) {
@@ -96,7 +97,7 @@ export class CompositeVerifier implements VerificationPort {
         detail: `没有任何 Verifier 认领 "${action.toolName}"`,
       };
     }
-    return target.verify(action, outcome, ctx);
+    return target.verify(action, outcome, ctx, preFingerprint);
   }
 
   /**

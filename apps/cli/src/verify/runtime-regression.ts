@@ -69,22 +69,26 @@ async function streams() {
     { type: "content_block_stop", index: 0 }, { type: "message_delta", delta: { stop_reason: "tool_use" } }];
   const original = globalThis.fetch;
   try {
-    async function replay(events: Array<{ type: string; [key: string]: unknown }>) {
+    async function replay(events: Array<{ type: string; [key: string]: unknown }>, exact = false) {
       let requests = 0;
       globalThis.fetch = async () => new Response((requests++ ? complete("end_turn") : events).map((e) =>
         "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join(""),
       { headers: { "Content-Type": "text/event-stream" } });
-      const local = fakeProfile({ tokens: { hasCountTokensEndpoint: false } });
+      const local = fakeProfile({ tokens: exact
+        ? { hasCountTokensEndpoint: true, countTokensAccuracy: "EXACT" } : { hasCountTokensEndpoint: false } });
+      const port = createAnthropicModelPort({ ...cfg, profile: local });
+      if (exact) port.countTokens = async () => 5_000;
       const c = fixture([], {
         preparedEndpoint: { cfg, contextPolicy: DEFAULT_CONTEXT_POLICY, profile: local, notices: [] },
-        modelPortOverride: createAnthropicModelPort({ ...cfg, profile: local }),
+        modelPortOverride: port,
       });
       const result = await drive(c.runtime.start(c.makeRunSpec("完整回复")));
       const usage = (await c.runtime.inspect(result.id))!.budgetUsage;
       return {
         kind: result.outcome?.kind, attempts: c.trace.byType("AttemptStarted").length,
         prefix: result.outcome?.summary?.includes("前缀") ?? false, gaps: result.outcome?.incompleteItems.length,
-        input: usage.inputTokens, output: usage.outputTokens,
+        input: usage.inputTokens, output: usage.outputTokens, unconfirmed: usage.unconfirmedModelCalls,
+        drift: c.trace.byType("EndpointBehaviorDrift").length,
       };
     }
     type Result = Awaited<ReturnType<typeof replay>>;
@@ -100,6 +104,26 @@ async function streams() {
     // 注入 A01b：run-loop.ts 的 replyTruncated 改为 false。
     verdict(limited.kind === "COMPLETED_WITH_LIMITS" && limited.gaps === 1 && finished.kind === "SUCCESS",
       "A01b 已有正文的输出截断记录缺口，完整回复正常结束");
+
+    const noOutput = [...complete("end_turn").slice(0, -2),
+      { type: "message_delta", delta: { stop_reason: "end_turn" } }, { type: "message_stop" }];
+    const noInput = [{ type: "message_start", message: {} }, ...complete("end_turn").slice(1)];
+    const noOutputUsage = await replay(noOutput);
+    const noInputUsage = await replay(noInput);
+    fact("缺输出 / 缺输入 / 用量完整的未确认次数", [noOutputUsage.unconfirmed, noInputUsage.unconfirmed, finished.unconfirmed]);
+    // A01f 去掉适配器对 usageIncomplete 的标记，缺失用量会被当作已确认的零值。
+    verdict(noOutputUsage.kind === "SUCCESS" && noOutputUsage.unconfirmed === 1 && noOutputUsage.input === 10 &&
+      noInputUsage.kind === "SUCCESS" && noInputUsage.unconfirmed === 1 && noInputUsage.output === 7 &&
+      finished.unconfirmed === 0 && finished.input === 10 && finished.output === 7,
+    "A01f 正文完整也可能缺失最终用量，保留已知字段，正常用量只计一次");
+
+    const known = await replay(noOutput, true);
+    const missing = await replay(noInput, true);
+    fact("精确计数 5000，实际输入为 10 / 缺失时的漂移数", [known.drift, missing.drift]);
+    // A01g 把输入漂移条件改为 !unknownUsage，仅缺输出用量就会绕过精确计数校验。
+    verdict(rejected(known) && known.drift === 1 && known.unconfirmed === 1 &&
+      missing.kind === "SUCCESS" && missing.drift === 0 && missing.unconfirmed === 1,
+    "A01g 缺失输出时仍核对已知输入，缺失输入时不能用零值判定漂移");
 
     const empty = await replay([start, ...complete("end_turn").slice(-2)]);
     const abnormal = [];
@@ -333,6 +357,26 @@ async function recovery() {
   // 注入 A04：facade/index.ts 的 SKIPPED_BLOCKED 分支不再写入必需验证。
   verdict(rows.every((row) => row.join() === "0,RECOVERY_REQUIRED,COMPLETED_WITH_LIMITS,0,1"),
     "A04 后项始终不投递，人工继续后仍保留跳过必需操作的事实");
+
+  const conflicts = [];
+  for (const both of [false, true]) {
+    const a = { ...write, input: { path: "a.txt", content: "A" } };
+    const b = { ...write, toolCallId: "second", input: { path: "b.txt", content: "B" } };
+    const c = fixture([{ toolCalls: [a, b] }, done], { approvalDecider: async () => ({ approved: true }) });
+    const id = await stopAt(c.runtime.start(c.makeRunSpec("同批两个文件")), "ActionBatchSettled");
+    writeFileSync(join(ws.root, "a.txt"), "离线修改 A");
+    if (both) writeFileSync(join(ws.root, "b.txt"), "离线修改 B");
+    const paused = await drive(c.runtime.resume(id));
+    const facts = readRunFacts(await c.ports.transcript.readAll(id))!;
+    const calls = facts.recoveryItems.filter((i) => i.blocksRun).map((i) => i.toolCallId);
+    conflicts.push([paused.terminal.reason, calls.join("+"), facts.verifications.at(-1)?.status,
+      paused.events.filter((e) => e.type === "AttemptStarted").length, c.model.turnsConsumed]);
+  }
+  fact("同批已写两份文件，改动一份 / 两份后的待核实项和末项核验", JSON.stringify(conflicts));
+  // A04b 让 recoveryBranch 在 blocked 时一律跳过，已投递的第二笔写入就会被漏掉。
+  verdict(conflicts[0]!.join() === "RECOVERY_REQUIRED,write,PASSED,0,1" &&
+    conflicts[1]!.join() === "RECOVERY_REQUIRED,write+second,SKIPPED,0,1",
+  "A04b 首项冲突时仍核对已投递的后项，全部冲突一起交给用户，不重新执行");
 
   const closed = [];
   for (const mode of ["error", "deny", "timeout", "cancel"]) {

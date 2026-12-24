@@ -112,6 +112,40 @@ async function crash(name: string, calls: Call[], opts: {
   }
 }
 
+/** 不强杀，允许在工具返回与独立复核之间修改文件。用于和恢复时的整文件核验对照。 */
+async function normalFile(name: string, call: Call, before: string | Buffer, changed?: string | Buffer) {
+  const tmp = tempWorkspace();
+  try {
+    const target = join(tmp.root, String(call.input.path));
+    writeFileSync(target, before);
+    const trace = new CollectingTraceSink();
+    const c = compose({
+      dbPath: ":memory:", workspaceRoot: tmp.root, trace,
+      modelPortOverride: new ScriptedModelPort([{ toolCalls: [{ ...call, toolCallId: "normal" }] }, end]),
+      approvalDecider: async () => ({ approved: true }),
+    });
+    try {
+      const gen = c.runtime.start(c.makeRunSpec("文件结果复核"));
+      let step = await gen.next();
+      while (!step.done) {
+        if (step.value.type === "AttemptCompleted" && changed !== undefined) writeFileSync(target, changed);
+        step = await gen.next();
+      }
+      const actual = readFileSync(target);
+      const status = trace.byType("VerificationCompleted")[0]?.payload.status;
+      const kind = step.value.outcome?.kind;
+      const entries = await c.ports.transcript.readAll(trace.events[0]!.runId);
+      const fingerprint = entries.some((e) => e.meta?.metaKind === "ACTION_PRE_FINGERPRINT");
+      fact(name, [status, kind, actual.toString("utf8"), actual.toString("hex"), fingerprint]);
+      return { status, kind, actual, fingerprint };
+    } finally {
+      c.db.close();
+    }
+  } finally {
+    tmp.cleanup();
+  }
+}
+
 /** 第一次核验通过并完成配对后再换掉目标，让复核必须独立读取磁盘。 */
 async function replaceBeforeDelivery(change: "原件" | "软链接" | "硬链接" | "管道" | "删除") {
   const tmp = tempWorkspace();
@@ -227,6 +261,59 @@ async function main() {
   // F11 compose 中去掉 deliveryCheck 装配，所有过期版本都会被放行。
   verdict(original?.kind === "SUCCESS" && original.deliveredArtifactIds.length === 1 && replaced.every(noDelivery),
     "F11 正常收尾保留原件交付，链接、管道和丢失的文件均不得交付");
+
+  section("D. 正常核验和崩溃恢复都按完整目标字节判断");
+  const seam = { name: "edit_file", input: { path, old_string: "ABC", new_string: "A" } };
+  const intact = await normalFile("替换后在拼接处重新出现原串", seam, "ABCBC");
+  const recovered = await crash("同一替换在落盘后强杀", [seam], { before: "ABCBC" });
+  // F12 CompositeVerifier.verify 不转发 preFingerprint，正确编辑无法取得独立的目标摘要。
+  verdict(intact.actual.toString() === "ABC" && intact.status === "PASSED" && intact.kind === "SUCCESS" &&
+    recovered.observed && recovered.after?.equals(intact.actual) === true && recovered.outcome?.kind === intact.kind,
+  "F12 编辑结果恰好重新拼出原串时，正常与恢复均按预期文件判为成功");
+
+  const changedEdit = await normalFile("编辑后仅保留新串并修改其他内容", edit, "目录旧正文", "目录新噪音");
+  // F13 将编辑复核的 applied === true 改为 applied !== false，第三态就会被误判成功。
+  verdict(changedEdit.actual.toString() === "目录新噪音" && changedEdit.status === "FAILED" &&
+    changedEdit.kind === "COMPLETED_WITH_LIMITS", "F13 新串存在且旧串消失也不能掩盖同长度的其他修改");
+
+  const ambiguous = await normalFile("两个重叠匹配", {
+    name: "edit_file", input: { path, old_string: "AA", new_string: "B" },
+  }, "AAA");
+  // F14 allIndexesOf 按 needle.length 跳过下一处重叠命中时会写出 BA。
+  verdict(ambiguous.actual.toString() === "AAA" && ambiguous.status === "FAILED" &&
+    ambiguous.kind === "COMPLETED_WITH_LIMITS", "F14 重叠的两个匹配仍有歧义，不能擅自修改第一处");
+
+  const corrupt = await normalFile("覆盖写后被换为无效 UTF-8", write("\ufffd", "INTERMEDIATE"), "", Buffer.from([0xff]));
+  // F15 verifyWriteFile 将两个 Buffer 转成 UTF-8 再比较，非法字节和真正的 U+FFFD 会变成相同文本。
+  verdict(corrupt.actual.equals(Buffer.from([0xff])) && corrupt.status === "FAILED",
+    "F15 覆盖写核验能区分无效字节和 UTF-8 替代字符");
+
+  const invalid = Buffer.from([0xff, 0x0a, 0x41]);
+  const preserved = await normalFile("精确替换遇到无效 UTF-8 原文", {
+    name: "edit_file", input: { path, old_string: "A", new_string: "B" },
+  }, invalid);
+  // F16 去掉 planEdit 的 isUtf8 校验，编辑会把无关的 0xff 改成 ef bf bd，预期摘要也跟着错。
+  verdict(preserved.actual.equals(invalid) && preserved.status === "FAILED" && preserved.kind === "COMPLETED_WITH_LIMITS",
+    "F16 无效 UTF-8 原文不能无损编辑，拒绝写入并保留原始字节");
+
+  const source = "🌈旧";
+  const malformed = [
+    await normalFile("覆盖写含孤立代理项", write("\ud83c", "INTERMEDIATE"), source),
+    await normalFile("覆盖写路径含孤立代理项", { name: "write_file", input: { path: "\ud83c.txt", content: "A" } }, source),
+    await normalFile("编辑路径含孤立代理项", { ...edit, input: { ...edit.input, path: "\udf08.txt" } }, source),
+    await normalFile("仅匹配半个字符", { ...edit, input: { ...edit.input, old_string: "\ud83c" } }, source),
+    await normalFile("替换为孤立代理项", { ...edit, input: { ...edit.input, new_string: "\udf08" } }, source),
+  ];
+  // F17 移除 snapshotFile 的文本入参检查，拒绝写入时仍会登记有损编码后的目标指纹。
+  verdict(malformed.every((r) => r.actual.toString() === source && r.status === "FAILED" && !r.fingerprint),
+    "F17 拒绝路径或内容中的孤立代理项，不覆盖同名替代字符文件，不生成错误的恢复指纹");
+
+  const valid = await normalFile("写入完整字符和真正的 U+FFFD", write("🌈\ufffd", "DELIVERABLE"), "");
+  const replacedText = await normalFile("替换完整字符", { ...edit, input: { path, old_string: "🌈", new_string: "🍋" } }, "🌈\ufffd");
+  // F18 去掉代理项正则的 u 标志，完整 emoji 会被误拒。
+  verdict(valid.actual.toString() === "🌈\ufffd" && valid.status === "PASSED" && valid.fingerprint &&
+    replacedText.actual.toString() === "🍋\ufffd" && replacedText.status === "PASSED" && replacedText.fingerprint,
+    "F18 完整 emoji 和真实替代字符可正常写入、编辑和核验");
 }
 
 await runVerify(main);
