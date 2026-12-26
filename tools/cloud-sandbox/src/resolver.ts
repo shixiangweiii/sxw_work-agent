@@ -7,17 +7,17 @@
 
 import { createHash } from "node:crypto";
 import type { JsonValue, ResolvedEffect, TrustedEffectResolver } from "@workagent/harness-runtime";
-import { parseLines, parseNetwork, type NetworkSpec } from "./input.js";
+import { parseLines, parseNetwork, parseOutputs, type NetworkSpec } from "./input.js";
 
 /** scope.value 的前缀，审批与自动放行都按它识别本工具的 effect。 */
-export const CLOUD_SCOPE_PREFIX = "cloud:";
+const CLOUD_SCOPE_PREFIX = "cloud:";
 
 export class CloudShellEffectResolver implements TrustedEffectResolver {
   resolve(normalizedInput: JsonValue, _workspaceRoot: string): ResolvedEffect {
     const input = (normalizedInput ?? {}) as Record<string, JsonValue>;
     const command = typeof input.command === "string" ? input.command : "";
     const inputs = parseLines(input.inputs);
-    const outputs = parseLines(input.outputs);
+    const outputs = parseOutputs(input.outputs);
     const net: NetworkSpec = parseNetwork(input.network);
 
     const riskFacts: string[] = ["MUTATES_EXTERNAL_STATE"];
@@ -38,8 +38,7 @@ export class CloudShellEffectResolver implements TrustedEffectResolver {
      * 外部世界的 durable effect 恰好等于那几个文件 —— 与一次 write_file 同级。
      * 开了网就不成立：命令可以调外部 API，而那是撤不回来的。
      *
-     * ⚠️ 这个区别**现在不改变审批档位**（EXECUTE 照旧逐次问，ADR-0016 决定 5）。
-     * 它存在是为了让事实表说真话，以及为将来那个 auto-grant 的 ADR 留下依据。
+     * DEFAULT 模式使用这些事实判断能否自动放行，执行器还须独立校验平台回显。
      */
     if (net.kind !== "none") riskFacts.push("IRREVERSIBLE");
 

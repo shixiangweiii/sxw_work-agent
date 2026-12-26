@@ -46,7 +46,7 @@ export const atlasToolName = (server: string, tool: string): string =>
   `mcp__${sanitize(server)}__${sanitize(tool)}`;
 
 /** Resource block 到 Atlas ResourceRef 的桥接语义版本。 */
-export const ATLAS_MCP_BRIDGE_PROTOCOL_VERSION = "resource-v1";
+const ATLAS_MCP_BRIDGE_PROTOCOL_VERSION = "resource-v1";
 
 /** 每个 MCP 工具一条 Resolver 注册项的 key。 */
 const resolverRefFor = (atlasName: string, version: string) => ({
@@ -180,9 +180,9 @@ export function bridgeTools(conn: McpConnection): BridgedTool[] {
   return conn.tools.map((t) => {
     const tier = tierOf(conn.config, t.name);
     const name = atlasToolName(conn.serverName, t.name);
-    // 服务自报版本不一定随 schema 升级。恢复时核对工具契约，外部会话仍需重新观察。
+    // 空闲时限由 MCP 客户端执行，步骤超时固定为 0。把实际时限一并冻结，避免恢复时悄然改变。
     const identity = digest(
-      JSON.stringify([t.name, t.description ?? "", t.inputSchema ?? {}, tier]),
+      JSON.stringify([t.name, t.description ?? "", t.inputSchema ?? {}, tier, timeoutMs]),
     ).slice(0, 12);
     const version =
       `mcp-${ATLAS_MCP_BRIDGE_PROTOCOL_VERSION}-${conn.serverVersion}-${identity}`;
@@ -217,7 +217,8 @@ export function bridgeTools(conn: McpConnection): BridgedTool[] {
         tier === "read"
           ? { isIdempotent: true, isReadOnly: true }
           : { isIdempotent: false, isReadOnly: false },
-      timeoutPolicy: { timeoutMs },
+      // 空闲时限由 MCP 进度续期。总时限在请求侧单独限制，避免同值的步骤信号抢跑。
+      timeoutPolicy: { timeoutMs: 0 },
       /**
        * 【定】`NONE`，即使我们真的把 MCP 的 progress notification 接到了
        * `ctx.onProgress`（见 client.ts 细节 ③）。

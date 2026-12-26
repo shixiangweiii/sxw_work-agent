@@ -127,6 +127,15 @@ const OFFICE: Scenario = {
   artifactPath: "客户汇总.md",
 };
 
+const codeDraft = [
+  "# src 模块导出的函数",
+  "",
+  "- `parseHeader` —— src/parser.ts 第 4 行",
+  "- `writeChunk` —— src/writer.ts 第 2 行",
+  "",
+].join("\n");
+const codeHeading = "# src 模块导出的函数\n\n（README.md 不是源码，已排除）";
+
 const CODE: Scenario = {
   id: "B",
   scene: "代码",
@@ -162,39 +171,29 @@ const CODE: Scenario = {
         toolCalls: [{ toolCallId: "c2", name: "stat", input: { path: "src/parser.ts" } }],
       },
       {
-        text: "写说明",
-        toolCalls: [
-          {
-            toolCallId: "c3",
-            name: "write_file",
-            input: {
-              path: "模块说明.md",
-              content: [
-                "# src 模块导出的函数",
-                "",
-                "- `parseHeader` —— src/parser.ts 第 4 行",
-                "- `writeChunk` —— src/writer.ts 第 2 行",
-                "",
-              ].join("\n"),
-              artifact_role: "DELIVERABLE",
-            },
-          },
-        ],
+        text: "写说明草稿",
+        toolCalls: [{
+          toolCallId: "c3", name: "write_file",
+          input: { path: "草稿.md", content: codeDraft, artifact_role: "INTERMEDIATE" },
+        }],
       },
       {
-        // edit_file：三场景里代码场景最常用它，也是唯一天然落 §18.2 分支二的场景工具。
-        text: "补一句说明",
-        toolCalls: [
-          {
-            toolCallId: "c4",
-            name: "edit_file",
-            input: {
-              path: "模块说明.md",
-              old_string: "# src 模块导出的函数",
-              new_string: "# src 模块导出的函数\n\n（README.md 不是源码，已排除）",
-            },
+        text: "在草稿补一句说明",
+        toolCalls: [{
+          toolCallId: "c4", name: "edit_file",
+          input: { path: "草稿.md", old_string: "# src 模块导出的函数", new_string: codeHeading },
+        }],
+      },
+      {
+        // 登记的内容必须是最终版。登记后再 edit_file 会使收尾复核撤下原版本。
+        text: "交付补充后的说明",
+        toolCalls: [{
+          toolCallId: "c5", name: "write_file",
+          input: {
+            path: "模块说明.md", artifact_role: "DELIVERABLE",
+            content: codeDraft.replace("# src 模块导出的函数", codeHeading),
           },
-        ],
+        }],
       },
     ];
   },
@@ -368,6 +367,12 @@ async function main(): Promise<void> {
         artifactBytes = Buffer.byteLength(artifactText, "utf8");
       } catch {
         /* 读不到就是没产出 */
+      }
+      if (!LIVE && sc === CODE) {
+        // 反例：将 c4 的 old_string 改为未命中的文本，最终版仍会写入，但草稿核对会失败。
+        const draft = readFileSync(join(ws.root, "草稿.md"), "utf8");
+        verdict(outcome === "SUCCESS" && draft === artifactText && draft.includes("README.md 不是源码，已排除") &&
+          named.every((name) => draft.includes(name)), "代码任务实际编辑了草稿，最终交付内容与编辑后的磁盘版本一致");
       }
       const registered = artifacts.filter((a) => a.role === "DELIVERABLE");
       const resourceMaterialized = artifacts.some(

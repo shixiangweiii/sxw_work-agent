@@ -27,14 +27,113 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import { randomUUID } from "node:crypto";
+import { lstatSync, renameSync, unlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 export type Db = DatabaseSync;
+
+// node:sqlite 会保留扩展错误码，如 BUSY_SNAPSHOT (517)。低八位是主错误码。
+function sqliteCode(error: unknown) {
+  const code = (error as { errcode?: unknown } | null)?.errcode;
+  return typeof code === "number" ? code & 0xff : undefined;
+}
+
+// 空 SQLite 文件上的写锁由内核管理，不以文件存在或 PID 存活为占用依据。
+// 单独持锁不会阻塞主库的交错写入，进程被强杀时也不依赖清理回调。
+function acquireMutex(path: string, waitMs = 0) {
+  const lock = new DatabaseSync(path);
+  try {
+    if (waitMs) lock.exec(`PRAGMA busy_timeout = ${waitMs}`);
+    lock.exec("BEGIN IMMEDIATE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (sqliteCode(error) === 5) return undefined;
+    throw error;
+  }
+}
+
+// 注册表写入很短，允许等待其他进程。执行段探测仍须立即返回，不能在主库事务内等锁。
+function registryMutex(path: string) {
+  try {
+    return acquireMutex(path, 500);
+  } catch (error) {
+    if (sqliteCode(error) !== 26 || !path.endsWith(".mutex")) throw error;
+    // 仅处理无业务数据的独立锁文件。串行复查，防止并发修复者移走刚建好的有效锁。
+    using repair = acquireMutex(path + ".repair", 500);
+    if (!repair) return;
+    try {
+      return acquireMutex(path, 500);
+    } catch (again) {
+      if (sqliteCode(again) !== 26) throw again;
+      const info = lstatSync(path);
+      if (!info.isFile() || info.nlink !== 1) throw again;
+      renameSync(path, path + ".invalid-" + randomUUID());
+      return acquireMutex(path, 500);
+    }
+  }
+}
+
+export function withFileMutex<T>(path: string, fn: () => T): T {
+  using lock = registryMutex(path);
+  if (!lock) throw new Error("文件正在写入，请重试。");
+  return fn();
+}
+
+export class WorkspaceDb extends DatabaseSync {
+  private readonly locks = new Map<string, DatabaseSync>();
+
+  hold(token: string) {
+    const path = this.location();
+    if (!path) return;
+    const lock = acquireMutex(path + ".segment-" + token);
+    if (!lock) throw new Error("执行段未能取得文件锁。");
+    this.locks.set(token, lock);
+  }
+
+  held(token: string) {
+    const path = this.location();
+    if (!path) return false;
+    if (!/^[a-f0-9-]{36}$/.test(token)) throw new Error("执行段身份无效。");
+    const file = path + ".segment-" + token;
+    const probe = acquireMutex(file);
+    if (!probe) return true;
+    probe.close();
+    // token 仅在一个事务内创建一次，后续执行段绝不会复用同名文件。
+    try { unlinkSync(file); } catch { /* 空锁文件不影响重新认领。 */ }
+    return false;
+  }
+
+  release(token: string) {
+    const lock = this.locks.get(token);
+    if (!lock) return;
+    const path = lock.location();
+    lock.close();
+    this.locks.delete(token);
+    if (path) try { unlinkSync(path); } catch { /* 同上。 */ }
+  }
+
+  override [Symbol.dispose]() {
+    if (this.isOpen) this.close();
+  }
+
+  override close() {
+    const errors: unknown[] = [];
+    try { super.close(); } catch (error) { errors.push(error); }
+    for (const token of this.locks.keys()) {
+      try { this.release(token); } catch (error) { errors.push(error); }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, "关闭数据库或执行段锁失败");
+  }
+}
 
 /** 检查历史时绝不初始化不存在的源库，也不改变源库的日志模式。 */
 export function openHistoryDb(path: string): Db {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
+    db.exec("PRAGMA busy_timeout = 5000");
     assertSchemaShape(db, path);
     return db;
   } catch (err) {
@@ -288,6 +387,15 @@ const TABLES: TableSpec[] = [
   },
 ];
 
+// 这些索引不承载数据约束，旧实验库可以直接只读打开。写连接只在结构校验通过后补建。
+const queryIndexes = {
+  idx_transcript_run_kind: "transcript_entries(run_id, kind, sequence)",
+  idx_resource_refs_hash: "resource_refs(content_hash)",
+  idx_runs_spec: "runs(run_spec_id)",
+  idx_specs_parent: "run_specs(json_extract(spec_json, '$.origin.parentRunId'), run_spec_id)",
+  idx_transcript_owner: "transcript_entries(run_id, sequence) WHERE kind IN ('MESSAGE','RUN_META') AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.meta.budgetOwner') END = 'object'",
+};
+
 /**
  * 打开库，建表，并断言盘上的形状就是当前 Schema。
  *
@@ -295,15 +403,30 @@ const TABLES: TableSpec[] = [
  * 「表结构在哪定义」有两个答案的那天，就是它们开始分叉的那天。
  */
 export function openDb(opts: OpenDbOptions): Db {
-  const db = new DatabaseSync(opts.path);
+  const db = new WorkspaceDb(opts.path);
 
   try {
     /**
      * WAL 让读不阻塞写。`:memory:` 库不支持 WAL，SQLite 会静默保持 memory 模式 ——
      * 所以这里不断言返回值，只对文件库有意义。
      */
-    if (opts.path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
-    db.exec(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? 5000}`);
+    const timeout = opts.busyTimeoutMs ?? 5000;
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 2_147_483_647) throw new Error("无效的 SQLite 等待时限");
+    db.exec(`PRAGMA busy_timeout = ${timeout}`);
+    if (opts.path !== ":memory:") {
+      // 两个进程首次同时切 WAL 时，锁升级可能不进入 SQLite 的 busy handler。
+      const deadline = performance.now() + timeout;
+      for (;;) {
+        try {
+          db.exec("PRAGMA journal_mode = WAL");
+          break;
+        } catch (error) {
+          const remaining = deadline - performance.now();
+          if (sqliteCode(error) !== 5 || remaining <= 0) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, remaining));
+        }
+      }
+    }
     /** 外键约束默认关闭，显式打开 —— run_specs → agent_spec_snapshots 靠它兜底。 */
     db.exec("PRAGMA foreign_keys = ON");
 
@@ -323,11 +446,23 @@ export function openDb(opts: OpenDbOptions): Db {
      *   · 非空库 —— 一个字节都不改就先验，不符则关连接后抛。
      * ══════════════════════════════════════════════════════════════════
      */
-    if (isEmptyDb(db)) {
-      for (const t of TABLES) db.exec(t.ddl);
-      for (const t of TABLES) for (const idx of t.indexes ?? []) db.exec(idx);
+    inTransaction(db, () => {
+      if (isEmptyDb(db)) {
+        for (const t of TABLES) db.exec(t.ddl);
+        for (const t of TABLES) for (const idx of t.indexes ?? []) db.exec(idx);
+      }
+      assertSchemaShape(db, opts.path);
+      for (const [name, definition] of Object.entries(queryIndexes)) {
+        db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${definition}`);
+      }
+    });
+    // data_version 只反映其他连接的提交。同连接修改 BLOB 时也要废弃已校验文本，
+    // 但普通事件与预算写入不能让长日志分页每次都重读全文。临时对象不改变磁盘 Schema。
+    db.exec("CREATE TEMP TABLE blob_revision (revision INTEGER NOT NULL); INSERT INTO blob_revision VALUES (0)");
+    for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+      db.exec(`CREATE TEMP TRIGGER blob_revision_${op} AFTER ${op} ON main.resource_blobs
+        BEGIN UPDATE blob_revision SET revision = revision + 1; END`);
     }
-    assertSchemaShape(db, opts.path);
   } catch (err) {
     // 【定】抛之前关连接。不关的话文件句柄与 WAL 会挂到进程结束，
     // 而调用方拿到的是一个异常，手里没有可关的东西。
@@ -387,7 +522,7 @@ function assertSchemaShape(db: Db, path: string): void {
   if (tableDiff) problems.push(tableDiff);
 
   const expectedIndexes = TABLES.flatMap((t) => t.indexNames ?? []);
-  const indexDiff = diff("索引", expectedIndexes, actualIndexes);
+  const indexDiff = diff("索引", expectedIndexes, actualIndexes.filter((name) => !Object.hasOwn(queryIndexes, name)));
   if (indexDiff) problems.push(indexDiff);
 
   for (const t of TABLES) {
@@ -417,13 +552,13 @@ function assertSchemaShape(db: Db, path: string): void {
  * node:sqlite 没有 better-sqlite3 那种 `.transaction()` 包装，所以这里自己写一个。
  */
 export function inTransaction<T>(db: Db, fn: () => T): T {
-  db.exec("BEGIN");
+  db.exec("BEGIN IMMEDIATE");
   try {
     const out = fn();
     db.exec("COMMIT");
     return out;
   } catch (err) {
-    db.exec("ROLLBACK");
+    try { if (db.isTransaction) db.exec("ROLLBACK"); } catch { /* 保留业务或提交的原始异常。 */ }
     throw err;
   }
 }

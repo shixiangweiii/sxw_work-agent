@@ -1,5 +1,4 @@
 /** 首次执行和恢复重放共用工具契约、审批、落盘与事件编号。 */
-import { materializeToolResult } from "../action/tool-results.js";
 import { summarizeBatch, type BatchPart } from "./progress-guard.js";
 import type { ModelContent } from "../types/context.js";
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
@@ -104,15 +103,10 @@ export async function* executeRunBatch(
     recordSettlement: async (call, outcome, halt) => {
       const result = outcome.results[0];
       if (result?.type !== "tool_result" || result.toolCallId !== call.toolCallId) throw new Error("逐项结算错配");
-      // 临时回执也必须脱敏且有界。只存恢复所需的结算字段，绝不持久化原始执行上下文。
-      const packed = await materializeToolResult(result.content, result.resourceRefs, {
-        resources: ports.resources, redaction: ports.redaction,
-        inlineResultLimitTokens: agentSpec.contextPolicy.inlineToolResultLimitTokens,
-      }, 0);
+      // executeBatch 已按同批余量打包，恢复时沿用该条回执及其资源引用。
       const { verifications, recoveryItems, artifactChecks, completionSignals } = outcome;
       const settlement: ActionSettlement = {
-        result: { ...result, content: packed.text,
-          ...(packed.reference ? { resourceRefs: [...(result.resourceRefs ?? []), packed.reference] } : {}) },
+        result,
         verifications, recoveryItems, artifactChecks, completionSignals, halt,
         part: summarizeBatch(outcome, registry),
       };

@@ -21,7 +21,8 @@
  * 正常结束时往 stdout 打一行 `@@RESULT@@{...}`，供父进程解析。
  */
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import type {
   PreparedAction,
   RunEvent,
@@ -123,6 +124,8 @@ async function main(): Promise<void> {
   const [killType, killNthRaw] = (killAt ?? "").split("#");
   const killNth = Number(killNthRaw ?? 1);
   let killSeen = 0;
+  let attempts = 0;
+  const change = arg("change-on-second-attempt");
 
   mkdirSync(workspace, { recursive: true });
 
@@ -195,6 +198,9 @@ async function main(): Promise<void> {
       process.stdout.write(`@@BRANCH@@${p.branch} fp=${p.hasPreFingerprint}\n`);
     }
 
+    if (change && e.type === "AttemptStarted" && ++attempts === 2) {
+      writeFileSync(join(workspace, basename(change)), "并发修改");
+    }
     if (killType && e.type === killType) {
       killSeen += 1;
       if (killSeen >= killNth) {

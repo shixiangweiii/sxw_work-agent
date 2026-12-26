@@ -16,6 +16,7 @@ interface Cursor {
 export class FactsWriter {
   // 借用循环持有的数组身份，不额外保留已结束 Run。事务提交失败时游标不前进。
   private readonly cursors = new WeakMap<unknown[], Cursor>();
+  private readonly latest = new Map<string, number>();
 
   encode(entry: Omit<TranscriptEntry, "sequence">, sequence: number) {
     if (entry.kind !== "RUN_META" || entry.meta?.metaKind !== RUN_FACTS_META_KIND) return;
@@ -24,7 +25,7 @@ export class FactsWriter {
     const sizes = arrays.map((a) => a?.length ?? 0);
     const prev = this.cursors.get(facts.verifications);
     const meta = { ...entry.meta };
-    if (prev && prev.runId === entry.runId &&
+    if (prev && prev.runId === entry.runId && prev.sequence === this.latest.get(entry.runId) &&
         arrays.every((a, i) => a === prev.arrays[i] && sizes[i]! >= prev.sizes[i]!)) {
       meta.baseSequence = prev.sequence;
       meta.facts = {
@@ -34,7 +35,13 @@ export class FactsWriter {
     }
     return {
       meta,
-      committed: () => this.cursors.set(facts.verifications, { runId: entry.runId, sequence, arrays, sizes }),
+      committed: () => {
+        const cursor = { runId: entry.runId, sequence, arrays, sizes };
+        this.cursors.set(facts.verifications, cursor);
+        // 淘汰仅导致下一次多写一份全量事实。旧数组即使被重用也不能接回过期的前缀。
+        this.latest.set(entry.runId, sequence);
+        if (this.latest.size > 128) this.latest.delete(this.latest.keys().next().value!);
+      },
     };
   }
 }

@@ -494,18 +494,27 @@ async function main(): Promise<void> {
     offPre?.fingerprint,
   );
   verdict(
-    post?.applied === true,
-    "崩溃后比对：outputs 变了 → 那次执行确实把文件带回来了（§18.2 分支二的全部意义）",
+    post?.applied === null,
+    "无写回回执时，仅凭本地文件变化不能证明云命令完成。反例为将无回执的变化判作 applied=true",
   );
 
-  // 改回 changed.length > 0 就认整批成功时，此处会翻红。
+  // 即使全部输出均有变化，也要持有同一调用的完整写回回执。
   const multi = actionFor({ command: "x", outputs: "first.txt\nsecond.txt" });
   const pre = await ver.observePre(multi, ctxFor(root));
   writeFileSync(join(root, "first.txt"), "first");
   const incomplete = await ver.observePost(multi, ctxFor(root), pre?.fingerprint);
-  writeFileSync(join(root, "second.txt"), "second");
-  const complete = await ver.observePost(multi, ctxFor(root), pre?.fingerprint);
-  verdict(!!pre && incomplete === undefined && complete?.applied === true, "仅部分输出落地时必须暂停核实");
+  const poolMulti = makeFakePool();
+  poolMulti.files.set("/home/user/workspace/first.txt", Buffer.from("first"));
+  poolMulti.files.set("/home/user/workspace/second.txt", Buffer.from("second"));
+  const multiCtx = ctxFor(root);
+  multiCtx.recordReceipt = async (r) => { multiCtx.recoveryReceipt = r; };
+  await handlerFor(poolMulti).execute(multi, multiCtx);
+  const complete = await ver.observePost(multi, multiCtx, pre?.fingerprint);
+  writeFileSync(join(root, "second.txt"), "SECOND");
+  const changed = await ver.observePost(multi, multiCtx, pre?.fingerprint);
+  // 反例：不比较每项摘要，第二个输出等长改写后会被认作成功。
+  verdict(!!pre && incomplete?.applied === null && complete?.applied === true && changed?.applied === null,
+    "部分写回或任一输出等长改写须暂停，只有整批与回执一致才可认领");
 
   const vres = await ver.verify(actionFor({ command: "x" }), { ok: true, output: "", sideEffectState: "APPLIED" }, ctxFor(root));
   verdict(
@@ -517,10 +526,15 @@ async function main(): Promise<void> {
   section("F. 产物按真实字节登记，写错的 role 不提升为 DELIVERABLE");
   const pool = makeFakePool();
   pool.files.set("/home/user/workspace/report.json", new TextEncoder().encode('{"ok":true}'));
-  const f = await handlerFor(pool).execute(
-    actionFor({ command: "make", outputs: "report.json", artifact_path: "report.json" }),
-    ctxFor(root),
-  );
+  const declared = actionFor({ command: "make", outputs: "report.json", artifact_path: "report.json" });
+  const before = await ver.observePre(declared, ctxFor(root));
+  const savedCtx = ctxFor(root);
+  savedCtx.recordReceipt = async (r) => { savedCtx.recoveryReceipt = r; };
+  const f = await handlerFor(pool).execute(declared, savedCtx);
+  const recovered = await ver.observePost(declared, savedCtx, before?.fingerprint);
+  // 反例：observePost 不返回 artifact，正常执行仍成功但恢复时丢失检查对象。
+  verdict(recovered?.applied === true && recovered.artifact?.role === "DELIVERABLE" &&
+    Buffer.from(recovered.artifact.content).toString() === '{"ok":true}', "断网执行恢复按落盘字节补回交付物");
   fact("artifact", `${f.artifact?.role} kind=${f.artifact?.kind} bytes=${(f.artifact?.content as Uint8Array)?.byteLength}`);
   fact("落回 workspace", readFileSync(join(root, "report.json"), "utf8"));
   verdict(
@@ -541,12 +555,68 @@ async function main(): Promise<void> {
     actionFor({ command: "m", outputs: "nope.json", artifact_path: "nope.json" }),
     ctxFor(root),
   );
-  fact("role 拼错", f2.artifact?.role);
+  fact("role 拼错", f2.error?.code);
   fact("outputs 取不回来时", `artifact=${f3.artifact === undefined ? "不登记" : "登记了"} note=${JSON.parse(f3.output || "{}").note}`);
   verdict(
-    f2.artifact?.role === "DELIVERABLE" && f3.artifact === undefined && String(JSON.parse(f3.output || "{}").note).includes("没能取回"),
-    "写错的 role 按 DELIVERABLE 处理（run_shell 1.1.1 的同款）；取不回来的 outputs **不登记**，并如实说出来",
+    f2.error?.code === "TOOL_CLOUD_INVALID_ARTIFACT" && !f2.artifact && !pool2.calls.length && f3.artifact === undefined && String(JSON.parse(f3.output || "{}").note).includes("没能取回"),
+    "拼错的 role 应在借用前拒绝，取不回来的 outputs 不登记。反例为移除 prepare 的角色校验",
   );
+
+  // 反例：把 succeeded 写死成 true，失败调用就会覆盖已有交付文件。
+  const failures = [];
+  for (const exec of [{ exit_code: 2 }, { error: "TimeoutError" }]) {
+    const failed = makeFakePool({ exec });
+    failed.files.set("/home/user/workspace/report.json", new TextEncoder().encode("{}"));
+    const returned = await handlerFor(failed).execute(declared, ctxFor(root));
+    failures.push([returned.ok, !!returned.artifact, readFileSync(join(root, "report.json"), "utf8")]);
+  }
+  fact("非零退出及超时 / 成功、登记、磁盘", JSON.stringify(failures));
+  verdict(failures.every(([ok, registered, disk]) => !ok && !registered && disk === '{"ok":true}'),
+    "非零退出和超时都不会交付或覆盖上一次的成品");
+
+  const outputAliases = actionFor({
+    command: "make", outputs: "report.json\n./report.json\nsub/../report.json", artifact_path: "./report.json",
+  });
+  const viewAliases = describeCloudShellForApproval(outputAliases);
+  const aliasPre = await ver.observePre(outputAliases, ctxFor(root));
+  const failedPool = makeFakePool({ exec: { exit_code: 2 } });
+  for (const path of ["report.json", "./report.json", "sub/../report.json"]) {
+    failedPool.files.set("/home/user/workspace/" + path, Buffer.from("partial"));
+  }
+  const failedAliases = await handlerFor(failedPool).execute(outputAliases, ctxFor(root));
+  const aliasPost = await ver.observePost(outputAliases, ctxFor(root), aliasPre?.fingerprint);
+  const missing = JSON.parse(failedAliases.output || "{}").missing;
+  fact("同一交付物的不同写法 / 审批、未写回、恢复", [viewAliases?.downloads, missing, aliasPost?.applied]);
+  // 反例：parseInput 将 outputs 改回 parseLines，审批显示多份、失败写回将改动成品。
+  verdict(viewAliases?.downloads.join() === "report.json" && viewAliases.artifactPath === "report.json" &&
+    missing?.join() === "report.json" && !failedAliases.ok && aliasPost?.applied === false && !aliasPost.artifact &&
+    readFileSync(join(root, "report.json"), "utf8") === '{"ok":true}', "审批、失败写回与恢复使用同一个规范化交付路径");
+
+  symlinkSync(root, join(root, "outputs-alias"), "dir");
+  const diagnostic = makeFakePool({ exec: { error: "TimeoutError" } });
+  diagnostic.files.set("/home/user/workspace/outputs-alias/report.json", Buffer.from("partial"));
+  diagnostic.files.set("/home/user/workspace/reason.txt", Buffer.from("diagnostic"));
+  const aliasesTimeout = await handlerFor(diagnostic).execute(actionFor({
+    command: "make", outputs: "report.json\noutputs-alias/report.json\nreason.txt", artifact_path: "report.json",
+  }), ctxFor(root));
+  // 反例：去掉 saveOutput 的 declared === destination 检查，同目录别名会覆盖成品。
+  verdict(aliasesTimeout.error?.code === "TOOL_CLOUD_TIMEOUT" &&
+    JSON.parse(aliasesTimeout.output).outputs.join() === "reason.txt" &&
+    readFileSync(join(root, "report.json"), "utf8") === '{"ok":true}' &&
+    readFileSync(join(root, "reason.txt"), "utf8") === "diagnostic", "超时仍可取回独立的诊断文件，目录别名不能覆盖交付物");
+
+  // 反例：取消后 break，不再能列出剩余项目。
+  const interruptedPool = makeFakePool();
+  const controller = new AbortController();
+  const originalFetch = interruptedPool.fetchImpl;
+  interruptedPool.fetchImpl = async (url, opts) => {
+    if (String(url).includes("/files?")) controller.abort();
+    return originalFetch(url, opts);
+  };
+  const stopped = await handlerFor(interruptedPool).execute(
+    actionFor({ command: "x", outputs: "one.txt\ntwo.txt" }), { ...ctxFor(root), signal: controller.signal });
+  verdict(stopped.error?.code === "TOOL_CANCELLED" && stopped.sideEffectState === "PARTIALLY_APPLIED" &&
+    JSON.parse(stopped.output).missing?.join(",") === "one.txt,two.txt", "下载被取消，写回不完整并列出全部未下载文件");
 
   // 把 verifier 恢复成恒 SKIPPED 时，丢失的交付文件不再形成必需缺口。
   const lost = await ver.verify(actionFor({ command: "m", outputs: "nope.json", artifact_path: "nope.json" }),
@@ -624,6 +694,16 @@ async function main(): Promise<void> {
       "单摘任一道这条判据都不红 —— 判别力由注入实测里「两道同摘」那条承担。" +
       "这与 verify:budget I 段②、P2-3 的处置同形态",
   );
+
+  const offline = actionFor({ command: "x" });
+  const needsHuman = autoGrantVerdict({ ...offline, resolvedEffect: {
+    ...offline.resolvedEffect, humanApproval: { summary: "fixture", details: [] },
+  } }, root);
+  const externalWrite = autoGrantVerdict({ ...offline, resolvedEffect: {
+    ...offline.resolvedEffect, effectType: "WRITE", scope: { kind: "EXTERNAL_ACCOUNT", value: "fixture" },
+  } }, root);
+  // 反例：去掉 humanApproval 前置拒绝，就会落入断网自动放行分支。
+  verdict(!needsHuman.ok && !externalWrite.ok, "人工确认与非文件写入均不得由有限自动审批放行");
 
   // 配对：这一支**只**开给 cloud_shell，别的 EXECUTE 一律照旧
   const shellLike = autoGrantVerdict(

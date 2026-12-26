@@ -1,4 +1,4 @@
-import type { BudgetDecision, RunBudgetSnapshot } from "@workagent/harness-runtime";
+import { validateIncrements, type BudgetDecision, type RunBudgetSnapshot } from "@workagent/harness-runtime";
 import type { StdinChannel } from "./stdin-channel.js";
 
 type GetArg = (name: string) => string | undefined;
@@ -72,7 +72,7 @@ export async function requestBudget(
   if (!stdin.isInteractive) return;
   while (!signal.aborted) {
     const raw = await stdin.askLine(
-      "追加请输入 " + requested + (turnsOnly ? " 或 +10，summary 仅总结" : "") +
+      "追加请输入 " + requested + (turnsOnly ? " 或 +" + budget.policy.defaultExtraTurns + "，summary 仅总结" : "") +
       "，unlimited 转长任务，stop 结束，回车稍后处理 > ", signal,
     );
     if (!raw) return;
@@ -80,8 +80,8 @@ export async function requestBudget(
     if (turnsOnly && raw === "summary") return { checkpointId, decision: "SUMMARY" };
     if (raw === "unlimited") return { checkpointId, decision: "UNLIMITED" };
     try {
-      const increments = parseIncrements(/^\+\d+$/.test(raw) ? "turns=" + raw.slice(1) : raw);
-      return { checkpointId, decision: "EXTEND", increments };
+      const increments = parseIncrements(turnsOnly && /^\+\d+$/.test(raw) ? "turns=" + raw.slice(1) : raw);
+      return { checkpointId, decision: "EXTEND", increments: validateIncrements(budget.axes, increments) };
     } catch (e) {
       console.log((e as Error).message);
     }

@@ -1,7 +1,9 @@
 /** 真磁盘、回环 SDK 和跨进程 SQLite，检查实际请求体而非只检查注册表。 */
 import { spawnSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -61,13 +63,51 @@ function setup() {
   linkSync(privateFile, join(install("hardlink", "跳过"), "private-file"));
 }
 
+async function verifyCache() {
+  const root = join(ws.root, "stable-skills");
+  const dir = join(root, "cached");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), "---\nname: cached\ndescription: 复核版本\n---\n冻结正文");
+  writeFileSync(join(dir, "first.txt"), "first");
+  writeFileSync(join(dir, "second.txt"), "second");
+  // 留过一秒的粗粒度文件时钟窗口，之后应能复用未变摘要，目标字节仍须真实读取。
+  await delay(1_100);
+  const catalog = await prepareSkills(root);
+  const opened: string[] = [];
+  const original = fsPromises.open;
+  fsPromises.open = new Proxy(original, {
+    apply(target, receiver, args) {
+      opened.push(basename(String(args[0])));
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+  syncBuiltinESMExports();
+  try {
+    await catalog.assertCurrent();
+    const one = await catalog.read("cached", "first.txt");
+    const two = await catalog.read("cached", "first.txt");
+    fact("复核和连续两次读取实际打开的文件", opened);
+    // V-06 去掉 assertCurrent 传给 scan 的 byName，清单和资源会全部再开一次。
+    verdict(opened.join() === "first.txt,first.txt" && one.bytes.toString() === "first" && two.bytes.equals(one.bytes),
+      "V-06 未变清单和其他资源复用已核对版本，两次读取只打开各自目标");
+  } finally {
+    fsPromises.open = original;
+    syncBuiltinESMExports();
+  }
+  writeFileSync(join(dir, "second.txt"), "SECOND");
+  const drift = await catalog.read("cached", "first.txt").then(() => false, () => true);
+  const changed = await catalog.assertCurrent().then(() => false, () => true);
+  // V-06 删去旧摘要和当前文件身份比较，等长修改会被误当成缓存命中。
+  verdict(drift && changed, "V-06 未点名资源发生等长改写，读取和整目录预检均拒绝旧版本");
+}
+
 async function web() {
   section("B. Web → 回环 Anthropic SDK，逐帧核对渐进披露、显式点名和目录隔离");
   const provider = await startFakeProvider(activate, read("references/look.md"), activate);
   const service = await startService({
     workspaceRoot: join(ws.root, "web"), endpoint: "bailian",
     modelCatalog: loopbackModelCatalog(ws.root, "bailian", { bailian: provider.baseUrl, deepseek: provider.baseUrl }),
-    composeOverrides: { skillsCatalog: prepareSkills(dir) },
+    composeOverrides: { skillsCatalog: await prepareSkills(dir) },
   });
   try {
     async function http<T>(path: string, input?: unknown) {
@@ -154,10 +194,10 @@ async function web() {
   }
 }
 
-function coverage() {
+async function coverage() {
   section("E. 日志排查技能，离线检查样本覆盖、范围与计数下界");
-  const catalog = prepareSkills(join(REPO_ROOT, "examples/skills"));
-  const script = catalog.read("log-investigation", "scripts/coverage.mjs");
+  const catalog = await prepareSkills(join(REPO_ROOT, "examples/skills"));
+  const script = await catalog.read("log-investigation", "scripts/coverage.mjs");
   const path = join(ws.root, "coverage.mjs");
   writeFileSync(path, script.bytes);
   const from = 1_800_000_000;
@@ -208,7 +248,7 @@ async function permissions() {
     { toolCalls: [], text: "完成" },
   ]);
   const c = compose({
-    workspaceRoot: ws.root, skillsCatalog: prepareSkills(dir), trace,
+    workspaceRoot: ws.root, skillsCatalog: await prepareSkills(dir), trace,
     approvalDecider: reject, modelPortOverride: model,
   });
   try {
@@ -274,10 +314,10 @@ async function recovery() {
     { toolCalls: [activate, read("references/look.md")].map((call, i) => ({ ...call, toolCallId: "resume-" + i })) },
     { toolCalls: [], text: "完成" },
   ]);
-  const open = () => compose({
-    workspaceRoot: ws.root, skillsCatalog: prepareSkills(dir), trace, approvalDecider: reject, modelPortOverride: model,
+  const open = async () => compose({
+    workspaceRoot: ws.root, skillsCatalog: await prepareSkills(dir), trace, approvalDecider: reject, modelPortOverride: model,
   });
-  const c = open();
+  const c = await open();
   try {
     const entries = await c.ports.transcript.readAll(id);
     const boundaries = entries.filter((e) => e.kind === "COMPACT_BOUNDARY");
@@ -290,7 +330,7 @@ async function recovery() {
     "D1 激活所在协议组与同批资料已移出，压缩边界仍保留正文，工具配对完整");
     const original = readFileSync(ref);
     writeFileSync(ref, "漂移标记");
-    const drift = open();
+    const drift = await open();
     const rejected: boolean[] = [];
     try {
       for (const host of [c, drift]) {
@@ -324,7 +364,7 @@ await runVerify(async () => {
   banner("原生 Agent Skills", "模型看到了什么，读了哪些文件，恢复后依据哪个版本？");
   section("A. 标准字段与不安全包隔离");
   setup();
-  const catalog = prepareSkills(dir);
+  const catalog = await prepareSkills(dir);
   const [brief] = catalog.snapshots;
   fact("可用技能", catalog.snapshots.map((s) => s.name));
   fact("隔离说明", catalog.notices.map((n) => n.text));
@@ -336,13 +376,14 @@ await runVerify(async () => {
   "A1 解析折叠 YAML 与可选字段，隔离非法名称、重复键、空正文、超限、凭证路径、软硬链接");
   const small = new ToolRegistry(skillTools(catalog).snapshots).fixedOverheadTokens();
   const extra = install("test-" + "a".repeat(59), "补充");
-  const large = new ToolRegistry(skillTools(prepareSkills(dir)).snapshots).fixedOverheadTokens();
+  const large = new ToolRegistry(skillTools(await prepareSkills(dir)).snapshots).fixedOverheadTokens();
   rmSync(extra, { recursive: true });
   fact("加入 64 字符名称前后估算的工具开销", [small, large]);
   // A2 去掉 ToolRegistry 对枚举长度的补偿，两次都只计算工具数量。
   verdict(large - small >= 53, "A2 两份工具声明里的长名称枚举都计入本地估算");
+  await verifyCache();
   await web();
   await permissions();
   await recovery();
-  coverage();
+  await coverage();
 }, ws.cleanup);

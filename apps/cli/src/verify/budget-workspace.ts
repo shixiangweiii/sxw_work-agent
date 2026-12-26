@@ -2,6 +2,7 @@
  * 浏览器真的提交每一次选择，结果通过服务投影和重新打开的工作区交叉核对。
  * 不读取用户项目，不连接模型账号。模型、工具范围和临时目录沿用工作台验收。
  */
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { chromium, type Page } from "playwright";
@@ -231,6 +232,20 @@ async function exercise(page: Page, { service, root }: Fixture) {
   await button("批准").click();
   await card.waitFor();
   const beforeStop = await settled(stop.runId);
+  const file = join(service.host.info().workspaceRoot, beforeStop.artifacts[0]!.path!);
+  const original = readFileSync(file);
+  const changed = card.getByText("文件已更改，原验证不再适用");
+  writeFileSync(file, "暂停期间从浏览器外改写");
+  await page.evaluate('window.dispatchEvent(new Event("focus"))');
+  const reported = await changed.waitFor({ timeout: 3_000 }).then(() => true, () => false);
+  writeFileSync(file, original);
+  await page.evaluate('window.dispatchEvent(new Event("focus"))');
+  const restored = await changed.waitFor({ state: "hidden", timeout: 3_000 }).then(() => true, () => false);
+  fact("改写告警出现 / 原文件恢复后消失", [reported, restored]);
+  // R2-23 去掉 useRunDetails 的 idle 刷新，未改变 updatedAt 的检查点会一直显示原验证。
+  verdict(reported && restored &&
+    (await settled(stop.runId)).budget.checkpoint?.checkpointId === beforeStop.budget.checkpoint?.checkpointId,
+    "R2-23 焦点返回时重查当前检查点，能看到磁盘文件改写和恢复");
   await ui("inspect").click();
   await card.waitFor();
   const inspectorId = await page.locator("#runbar .rid").textContent();

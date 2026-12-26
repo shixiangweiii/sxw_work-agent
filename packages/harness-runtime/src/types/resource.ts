@@ -165,7 +165,11 @@ export const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
  */
 export function renderResourceReferences(refs: ResourceReference[] | undefined): string {
   if (!refs || refs.length === 0) return "";
-  return JSON.stringify({
+  return JSON.stringify(referencePayload(refs));
+}
+
+function referencePayload(refs: ResourceReference[]) {
+  return {
     resourceRefs: refs.map((r) => ({
       ref: r.ref,
       contentHash: r.contentHash,
@@ -173,12 +177,10 @@ export function renderResourceReferences(refs: ResourceReference[] | undefined):
       kind: r.kind,
       mediaType: r.mediaType,
       label: r.label,
-      ...(r.suggestedFilename === undefined
-        ? {}
-        : { suggestedFilename: r.suggestedFilename }),
+      ...(r.suggestedFilename === undefined ? {} : { suggestedFilename: r.suggestedFilename }),
       redactionDisposition: r.redactionDisposition,
     })),
-  });
+  };
 }
 
 /** 模型实际收到的 tool_result 文本；Context 与 Adapter 必须共同调用它。 */
@@ -188,9 +190,7 @@ export function renderToolResultForModel(
 ): string {
   const visible = refs?.filter((r) => !r.omitInlineMetadata);
   if (!visible?.length) return content;
-  const rendered = JSON.parse(renderResourceReferences(visible)) as {
-    resourceRefs: unknown[];
-  };
+  const rendered = referencePayload(visible);
   try {
     const parsed = JSON.parse(content) as unknown;
     if (

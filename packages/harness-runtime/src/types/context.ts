@@ -85,6 +85,8 @@ export interface ContextItem {
   trust: ContextTrust;
   protocolRole: ContextProtocolRole;
   content?: ModelContent;
+  /** 上段观察和正文会在换段时替换，不占新段的固定开销。 */
+  checkpointEvidence?: true;
   estimatedTokens: number;
 }
 

@@ -33,7 +33,7 @@ export function assertCredentialGoesWhereIntended(c: CredentialBoundaryCheck): v
 
   let host: string;
   try {
-    host = new URL(c.baseUrl).host;
+    host = new URL(c.baseUrl).hostname.replace(/\.$/, "");
   } catch {
     throw new Error(`端点 ${c.endpointId} 的 baseUrl 不是合法 URL：${c.baseUrl}`);
   }

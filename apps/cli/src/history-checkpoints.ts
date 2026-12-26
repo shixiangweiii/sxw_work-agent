@@ -7,8 +7,8 @@ import {
 } from "@workagent/harness-runtime";
 import { openHistoryDb, SqliteResourceStore, SqliteRunStore, SqliteTranscriptStore } from "@workagent/store-sqlite";
 import { compose, DEFAULT_TOOLS, type ComposeOptions } from "./compose.js";
-import { assertExperimentPath, assertExperimentWorkspace, captureFiles, createExperimentDirectory, restoreFiles } from "./checkpoint-files.js";
-import { loadEnv, prepareEndpoint, readEndpointConfig, selectEffort } from "./endpoints.js";
+import { assertExperimentPath, assertExperimentWorkspace, captureFiles, createExperimentDirectory, prepareBranchStore, restoreFiles, rollbackBranch } from "./checkpoint-files.js";
+import { resolveEndpoint, selectEffort } from "./endpoints.js";
 import { workspaceStorage } from "./paths.js";
 
 type ChildPoint = { runId: RunId; sequence: number; status: RunStatus };
@@ -151,26 +151,22 @@ export async function createFork(options: ExperimentOptions & {
   assertExperimentWorkspace(source);
   const point = await inspectPoint(source, runId, sequence);
   // 参数和端点先校验。若本机不再有该模型，不应创建一个半成品目录。
-  const endpoint = options.preparedEndpoint ?? (() => {
-    loadEnv();
-    return prepareEndpoint(readEndpointConfig(false, options.endpoint), options);
-  })();
+  const endpoint = resolveEndpoint(options);
   selectEffort(endpoint.profile, options.thinkingEffort);
   const dest = resolve(options.workspaceRoot);
   if (isPathInsideWorkspace(source, dest)) throw new Error("分支必须使用源工作区之外的新目录。");
   // 只导入已通过原回执持久化的文本引用，绝不从模型自由文本中猜测资源 ID。
-  const textRefs = new Map(point.inheritedText.map((ref) => [ref.ref, ref]));
   const refs = point.messages.flatMap((m) => m.content.flatMap((c) =>
     c.type === "tool_result" ? c.resourceRefs?.filter((ref) => ref.kind === "text") ?? [] : []));
-  for (const { ref, contentHash, sizeBytes } of refs) textRefs.set(ref, { ref, contentHash, sizeBytes });
   using original = openHistoryDb(workspaceStorage(source).dbPath);
   const evidence = new SqliteResourceStore(original);
-  evidence.assertTextReferences(textRefs.values());
-  if (point.files) restoreFiles(source, point.files, dest);
-  else createExperimentDirectory(source, dest);
-  const env = experiment({ ...options, preparedEndpoint: endpoint });
+  const textRefs = evidence.expandTextReferences([...point.inheritedText, ...refs]);
+  const created = point.files ? restoreFiles(source, point.files, dest) : createExperimentDirectory(source, dest);
   try {
-    new SqliteResourceStore(env.db).importTextReferences(evidence, [...textRefs.values()]);
+    prepareBranchStore(created);
+    const env = experiment({ ...options, preparedEndpoint: endpoint });
+    using db = env.db;
+    new SqliteResourceStore(db).importTextReferences(evidence, [...textRefs.values()]);
 
     const evidenceRefs: string[] = [];
     const lines = point.messages.map((message) => JSON.stringify(message));
@@ -181,6 +177,8 @@ export async function createFork(options: ExperimentOptions & {
       return result.text;
     };
     const archive = redact(lines.join("\n"));
+    let tail = Math.max(0, archive.length - 8_000);
+    if (/[\uDC00-\uDFFF]/u.test(archive[tail] ?? "")) tail++;
     let text = archive;
     while (text.length) {
       let end = Math.min(1_000_000, text.length);
@@ -208,7 +206,7 @@ export async function createFork(options: ExperimentOptions & {
     spec.input.historyOmitted = point.historyOmitted;
     spec.input.history = [...inherited, {
       runId, status: "RUNNING", user,
-      reply: archive.slice(-8_000), truncated: archive.length > 8_000,
+      reply: archive.slice(tail), truncated: archive.length > 8_000,
       progress: JSON.stringify({
         beforeTurn: point.turn, files: point.files ? "已还原独立文件副本" : "无历史文件副本，工作区从空目录开始",
         read_resource: evidenceRefs, children: point.children, childHandlesValid: false,
@@ -219,5 +217,8 @@ export async function createFork(options: ExperimentOptions & {
     const segment = await env.ports.runs.createRun({ runId: id, spec, status: "PAUSED", now: spec.createdAt });
     await segment.release(env.ports.clock.now());
     return { runId: id, workspace: dest, source: spec.input.fork, model: spec.agentSpec.model, status: "PAUSED" };
-  } finally { env.db.close(); }
+  } catch (error) {
+    rollbackBranch(created);
+    throw error;
+  }
 }

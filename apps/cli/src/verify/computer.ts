@@ -30,6 +30,7 @@ import { createServer, type Server } from "node:net";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { mock } from "node:test";
 import {
   CollectingTraceSink,
   DEFAULT_CONTEXT_POLICY,
@@ -41,6 +42,7 @@ import {
   type ContextFrame,
   type EndpointCapabilityProfile,
   type ModelInvocationObserver,
+  type PreparedAction,
   type ModelInvocationResult,
   type ModelRequest,
   type ModelStreamEvent,
@@ -51,7 +53,7 @@ import {
 } from "@workagent/harness-runtime";
 import { createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
 import { approveExcept } from "@workagent/testkit";
-import { HelperDriver, parseComputerFlags, type ComputerApprovalView } from "@workagent/tools-computer";
+import { ComputerToolHandler, HelperDriver, parseComputerFlags, type ComputerApprovalView } from "@workagent/tools-computer";
 import { PendingHub } from "../../../workagent-service/src/human-channels.js";
 import type { UiPending } from "../../../web-api.js";
 import { COMPUTER_USE_PROMPT } from "../system-prompts.js";
@@ -1764,6 +1766,27 @@ async function main(): Promise<void> {
     );
   }
   {
+    const handler = new ComputerToolHandler({
+      config: parseComputerFlags("control", "TextEdit", false), driver: new FakeGuiDriver(), vision: QWEN.vision!,
+    });
+    const controller = new AbortController();
+    const wait = handler.execute({ toolName: "computer", normalizedInput: { action: "wait", seconds: 1 } } as unknown as PreparedAction, {
+      signal: controller.signal, workspaceRoot: REPO_ROOT, timezone: "Asia/Shanghai",
+      executionPrivilege: "SANDBOXED", onProgress: () => {},
+    });
+    controller.abort();
+    // 反例：去掉 sleep 返回后的 signal 检查会回报已等满 1 秒。
+    const result = await wait;
+    verdict(!result.ok && result.error?.code === "TOOL_CANCELLED" && result.sideEffectState === "NO_EFFECT",
+      "computer.wait 被取消时不伪报已等满时长");
+
+    const notReady = new HelperDriver({ appPath: REPO_ROOT, launch: async () => {}, startTimeoutMs: 200 });
+    const started = notReady.permissions().then(() => "unexpected success", (e: Error) => e.message);
+    await notReady.close();
+    // 反例：去掉 while 循环的关闭检查，启动会等到超时才报错。
+    verdict((await started).includes("已关闭"), "启动期间关闭助手会终止轮询，不再等待启动超时");
+  }
+  {
     // 一个 node 写的假助手，挂在 HelperDriver 的启动注入点上：第一代连接回半条截图响应就断开，
     // 第二代连接正常应答。真 socket、真解析器、真重连 —— 不截真屏、不弹授权。
     const dir = mkdtempSync(join(tmpdir(), "workagent-fake-helper-"));
@@ -1817,6 +1840,41 @@ async function main(): Promise<void> {
       second = String((err as Error).message);
     }
     const ms = Date.now() - t0;
+    // 在第二代真实连接上只替换 write，精确检查同步抛错前登记的那一个计时器。
+    const socket = driver["socket"]!;
+    const pending = driver["pending"];
+    let writeTimer: NodeJS.Timeout | undefined;
+    const failingWrite = mock.method(socket, "write", () => {
+      writeTimer = [...pending.values()][0]?.timer;
+      throw new Error("模拟助手写端已关闭");
+    });
+    const clear = mock.method(globalThis, "clearTimeout");
+    try {
+      const failure = await driver.permissions().then(() => "unexpected success", (e: Error) => e.message);
+      // 反例：删掉 write 的 catch 内任一清理语句，Promise 虽然拒绝，仍有挂账或计时器残留。
+      verdict(failure.includes("写端已关闭") && pending.size === 0 && !!writeTimer &&
+        clear.mock.calls.some((c) => c.arguments[0] === writeTimer), "助手写入同步失败立即拒绝并清理请求与计时器");
+    } finally {
+      clear.mock.restore();
+      failingWrite.mock.restore();
+    }
+
+    // 让请求留在连接上，再连续送达错误。若改回 once，第二次 emit 将抛出未被监听的错误。
+    const stalledWrite = mock.method(socket, "write", () => true);
+    const interrupted = driver.permissions().then(() => "unexpected success", (e: Error) => e.message);
+    await Promise.resolve();
+    const waiting = pending.size;
+    let handled = false;
+    try {
+      handled = socket.emit("error", new Error("first")) && socket.emit("error", new Error("second"));
+    } catch {
+      // 记录未处理的第二次错误，让判据明确报红。
+    } finally {
+      stalledWrite.mock.restore();
+    }
+    const interruption = await interrupted;
+    verdict(waiting === 1 && handled && interruption.includes("连接断开") && pending.size === 0,
+      "助手连续两次连接错误都有监听器处理，在途请求随连接关闭立即拒绝");
     await driver.close();
     for (const sv of servers) sv.close();
     fact("第一代连接（传到一半断开）", first);

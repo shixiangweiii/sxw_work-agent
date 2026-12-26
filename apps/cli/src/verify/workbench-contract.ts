@@ -174,6 +174,45 @@ export async function verifyWorkbenchContract() {
       large.diskHash === createHash("sha256").update(binary).digest("hex"),
     "中文按字节截断且不切坏字符，大文件在事件循环可响应时完成全量哈希");
     for (let i = 0; svc.host.hasLiveRun() && i < 500; i++) await delay(10);
+
+    const checkpointId = detail.budget.checkpoint!.checkpointId;
+    const before = (await previous.history.transcriptEntries(runId)).length;
+    const cancelled: string[] = [];
+    for (const decision of ["EXTEND", "STOP"] as const) {
+      const attempt = previous.resumeRun(runId, {
+        budgetDecision: { decision, checkpointId, ...(decision === "EXTEND" ? { increments: { turns: 1 } } : {}) },
+      });
+      // 让 Host 的 getRunSpec 先返回，再在 Runtime 的 getRunSpec 期间取消，覆盖两条异步认领路径。
+      await Promise.resolve();
+      previous.cancel(runId);
+      await attempt.catch((e) => { if (e.message.includes("已取消恢复")) cancelled.push(decision); });
+      for (let i = 0; previous.hasLiveRun() && i < 100; i++) await delay(10);
+    }
+    const retained = (await previous.history.detail(runId))!;
+    fact("预检已取消 / 保留检查点", [cancelled.join("、"), retained.budget.checkpoint?.checkpointId]);
+    // R2-07 移除 stopPausedRun 或 runtime.resume 调用传入的 signal，会提前消费同一个检查点。
+    verdict(cancelled.join() === "EXTEND,STOP" && retained.status === "BUDGET_REQUIRED" &&
+      retained.budget.checkpoint?.checkpointId === checkpointId && !retained.budget.decisions.length &&
+      !retained.serviceError && (await previous.history.transcriptEntries(runId)).length === before,
+    "R2-07 追加和本地结束在 Runtime 预检中取消，均不写入决策或改动检查点");
+
+    let cleaned = 0;
+    previous.onStreamClose(() => { throw new Error("模拟连接关闭异常"); });
+    previous.onStreamClose(() => { cleaned++; });
+    const owns = previous.ownsRun.bind(previous);
+    previous.ownsRun = async (id) => {
+      const owned = await owns(id);
+      await svc.workspaces.switchTo(other.id);
+      return owned;
+    };
+    const late = await fetch(new URL(path + "/events", svc.url), {
+      headers: { Authorization: "Bearer " + svc.token }, signal: AbortSignal.timeout(5_000),
+    });
+    await late.body?.cancel();
+    fact("迟到订阅 / 其他关闭回调", [late.status, cleaned]);
+    // R2-08 删除 onStreamClose 的 closing 检查会误发 200，删除逐条 try/catch 会跳过第二条清理。
+    verdict(late.status === 503 && cleaned === 1 && svc.host !== previous && !previous.onStreamClose(() => {}),
+      "R2-08 关闭失败不妨碍其他连接清理，归属检查后才切换项目的迟到 SSE 无法注册");
   } finally {
     await svc.close();
     cleanup();

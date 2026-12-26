@@ -60,7 +60,7 @@
 }
 .rv-subagents button:hover { color: var(--accent); }
 .rv-subagents small { display: block; color: var(--muted); font-size: 12px; }
-.rv-markdown { font-size: 15px; line-height: 1.83; }
+.rv-markdown, .rv-stream { font-size: 15px; line-height: 1.83; }
 .rv-markdown :is(h1, h2, h3, h4, h5, h6) {
   font-size: 1.06em;
   line-height: 1.5;

@@ -679,10 +679,17 @@ async function main(): Promise<void> {
       recoveryIndexRefs: [priorIndex.ref],
       content: [{ type: "text", text: "旧 Compact 摘要".repeat(30) }],
     };
+    // 注入 J1：selfProtected 不再保护 recoveryIndexRefs，旧摘要就会独立生成空索引。
+    const summaryOnly = compactMessages([oldRuntimeSummary, ...pairedHistory.slice(-2)], {
+      protocol: composed.ports.protocol, targetTokens: 1, now: Date.now(),
+    });
+    verdict(summaryOnly.dropped.length === 0 && summaryOnly.freedTokens === 0,
+      "J1 没有可移出的业务历史时，不用新空索引替换旧摘要");
     const chained = await compileFrame(
       [
         mkMsg("user", 0, "真实用户目标"),
         oldRuntimeSummary,
+        ...pairedHistory.slice(1, 3),
         mkMsg("assistant", 2, "最近第二轮"),
         mkMsg("assistant", 3, "最近第一轮"),
       ],
@@ -706,7 +713,7 @@ async function main(): Promise<void> {
       ? await reopenedResources.getTextPage(chainedRef)
       : undefined;
     const chainedIndex = chainedPage
-      ? (JSON.parse(chainedPage.content) as { priorRecoveryIndexRefs?: string[] })
+      ? (JSON.parse(chainedPage.content) as { priorRecoveryIndexRefs?: string[]; toolResultCount: number })
       : undefined;
     const oldSummaryRemoved =
       chained.compactKept?.every((message) => message !== oldRuntimeSummary) === true;
@@ -719,8 +726,8 @@ async function main(): Promise<void> {
     fact("新索引指向旧索引", chainedIndex?.priorRecoveryIndexRefs?.join(", ") ?? "（无）");
     verdict(
       oldSummaryRemoved &&
-        trueUserKept &&
-        chainedIndex?.priorRecoveryIndexRefs?.includes(priorIndex.ref) === true,
+        trueUserKept && chainedIndex?.toolResultCount === 1 &&
+        chainedIndex.priorRecoveryIndexRefs?.includes(priorIndex.ref) === true,
       "Compact 摘要不再冒充真实用户输入永久累积；移出时旧索引进入新索引链，恢复能力不丢",
     );
     reopenedDb.close();

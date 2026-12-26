@@ -176,6 +176,10 @@ const send = (msg: unknown): void => {
 
 const ok = (id: Rpc["id"], result: unknown): void => send({ jsonrpc: "2.0", id, result });
 
+const calls = new Map<Rpc["id"], string>();
+const cancellations: Array<Rpc["id"]> = [];
+const ticking = new Map<Rpc["id"], NodeJS.Timeout>();
+
 function handle(req: Rpc): void {
   switch (req.method) {
     case "initialize": {
@@ -203,6 +207,14 @@ function handle(req: Rpc): void {
     case "notifications/initialized":
       return; // 通知没有响应
 
+    case "notifications/cancelled": {
+      const id = req.params?.["requestId"] as Rpc["id"];
+      cancellations.push(id);
+      clearInterval(ticking.get(id));
+      ticking.delete(id);
+      return;
+    }
+
     case "tools/list": {
       const cursor = req.params?.["cursor"] as string | undefined;
       const page = cursor === undefined ? 0 : Number(cursor);
@@ -216,6 +228,31 @@ function handle(req: Rpc): void {
       const name = req.params?.["name"] as string;
       const args = (req.params?.["arguments"] ?? {}) as Record<string, unknown>;
 
+      if (name === "echo_text" && args["message"] === "history") {
+        ok(req.id, { content: [{ type: "text", text: JSON.stringify({
+          calls: Object.fromEntries(calls), cancellations,
+        }) }] });
+        return;
+      }
+      const label = name === "echo_text" ? String(args["message"]) : name;
+      calls.set(req.id, label);
+      if (label === "silent" || label === "inflight") return;
+      if (label === "progress" || label === "extended") {
+        const { progressToken } = req.params?.["_meta"] as { progressToken: number };
+        const total = label === "progress" ? 4 : 18;
+        let progress = 0;
+        const timer = setInterval(() => {
+          if (++progress < total) {
+            send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress, total } });
+            return;
+          }
+          clearInterval(timer);
+          ticking.delete(req.id);
+          ok(req.id, { content: [{ type: "text", text: "completed" }] });
+        }, 100);
+        ticking.set(req.id, timer);
+        return;
+      }
       if (name === "always_errors") {
         ok(req.id, { content: [{ type: "text", text: "这个工具按设计总是失败" }], isError: true });
         return;
@@ -278,6 +315,7 @@ function handle(req: Rpc): void {
           content: [
             // SDK 的 ContentBlockSchema 只认 text/image/audio/resource/resource_link。
             // 协议在演进，这一块模拟"下一个还没被 SDK 认识的类型"。
+            null,
             { type: "widget_v2", payload: { rows: 3 }, label: "未来的块类型" },
             { type: "text", text: "未知块旁边的正常文本" },
           ],

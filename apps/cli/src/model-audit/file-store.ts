@@ -13,7 +13,8 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  writeSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
 import type {
@@ -55,7 +56,9 @@ export class FileModelInvocationAuditStore implements ModelInvocationAuditStoreP
       });
       return writer;
     } catch (error) {
-      writer.closeIncomplete();
+      // 仅清理本次 wx 独占创建且连 request 都没写成的文件，保留首错。
+      try { writer.closeIncomplete(); } catch { /* 原始错误优先 */ }
+      try { unlinkSync(path); } catch { /* 原始错误优先 */ }
       throw error;
     }
   }
@@ -64,6 +67,10 @@ export class FileModelInvocationAuditStore implements ModelInvocationAuditStoreP
 class FileModelInvocationAuditWriter implements ModelInvocationAuditWriter {
   private closed = false;
   private providerEventIndex = 0;
+  private pending = "";
+  private pendingBytes = 0;
+  private flushTimer?: NodeJS.Timeout;
+  private flushError?: Error;
 
   constructor(private readonly fd: number) {}
 
@@ -107,14 +114,40 @@ class FileModelInvocationAuditWriter implements ModelInvocationAuditWriter {
   closeIncomplete(): void {
     if (this.closed) return;
     this.closed = true;
-    closeSync(this.fd);
+    try { this.flush(); } finally { closeSync(this.fd); }
   }
 
   write(record: ModelInvocationAuditRecord): void {
     if (this.closed) throw new Error("模型调用审计文件已经关闭");
+    if (this.flushError) throw this.flushError;
     const json = JSON.stringify(record);
     if (json === undefined) throw new Error("模型调用审计记录不能序列化为 JSON");
-    writeSync(this.fd, `${json}\n`, undefined, "utf8");
+    // 只有增量可合批。块边界、错误和结算前同步刷出，保持磁盘前缀的顺序。
+    if (record.kind === "provider_event" &&
+        (record.event as { type?: unknown } | null)?.type === "content_block_delta") {
+      this.pending += json + "\n";
+      this.pendingBytes += Buffer.byteLength(json) + 1;
+      if (this.pendingBytes >= 16 * 1024) this.flush();
+      else this.flushTimer ??= setTimeout(() => {
+        try { this.flush(); } catch (err) {
+          // 不在计时器上抛错。下一次写入或结束时交回 Runtime 的审计失败通道。
+          this.flushError = err instanceof Error ? err : new Error(String(err));
+        }
+      }, 50).unref();
+      return;
+    }
+    this.flush();
+    writeFileSync(this.fd, json + "\n");
+  }
+
+  private flush(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    if (!this.pending) return;
+    const batch = this.pending;
+    this.pending = "";
+    this.pendingBytes = 0;
+    writeFileSync(this.fd, batch);
   }
 }
 

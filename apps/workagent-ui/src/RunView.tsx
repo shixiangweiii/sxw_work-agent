@@ -5,8 +5,8 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiServiceInfo, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
-import { PendingAction, RecoveryAction, RecoveryHistory, toolTitle, type RunAction } from "./RunActions.js";
+import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
+import { PendingAction, RecoveryAction, RecoveryHistory, toolTitle, type ResumeService, type RunAction } from "./RunActions.js";
 import { LiveExecution } from "./LiveExecution.js";
 import { Artifacts } from "./RunArtifacts.js";
 import { axisNames } from "./BudgetControls.js";
@@ -15,14 +15,14 @@ import "./run-view.css";
 
 interface RunProps {
   detail: UiRunDetail;
-  service: UiServiceInfo;
+  service: ResumeService;
   pending: UiPending[];
   stream: string;
   act: RunAction;
   inspect: (runId: string) => void;
   openDetails: (runId: string) => void;
   history?: boolean;
-  expand: () => void;
+  expand: (runId: string) => void;
   expanding: boolean;
   developerMode?: boolean;
 }
@@ -154,7 +154,7 @@ function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expa
   const messages: ReactNode[] = [
     <div key="task" className="rv-user">{detail.task}</div>,
     !!detail.earlierTurns && <button key="earlier" data-testid="run-more-steps" className="secondary rv-expand"
-      disabled={expanding} onClick={expand}>{expanding ? "正在读取…" : "加载更早步骤 · 还有 " + detail.earlierTurns + " 轮"}</button>,
+      disabled={expanding} onClick={() => expand(detail.runId)}>{expanding ? "正在读取…" : "加载更早步骤 · 还有 " + detail.earlierTurns + " 轮"}</button>,
     <div key="atlas" className="rv-brand"><img src="/atlas.svg" alt="" width="18" height="18" />Atlas</div>,
     !!active?.length && <div key="skills" className="rv-muted">
       已激活技能 · {active.map(({ name, digest, source }) =>
@@ -231,11 +231,11 @@ function Subagents({ detail, inspect }: Pick<RunProps, "detail" | "inspect">) {
 }
 
 interface BudgetElement extends HTMLElement {
-  configure(detail: UiRunDetail, send?: (body: UiBudgetDecision) => Promise<void>, service?: UiServiceInfo): void;
+  configure(detail: UiRunDetail, send?: (body: UiBudgetDecision) => Promise<void>, service?: ResumeService): void;
 }
 
 // 两个入口使用同一份原生检查点表单。每次重绘更新提交闭包，避免沿用过时的审批档位。
-function BudgetPanel({ detail, act, service }: { detail: UiRunDetail; act?: RunAction; service?: UiServiceInfo }) {
+function BudgetPanel({ detail, act, service }: { detail: UiRunDetail; act?: RunAction; service?: ResumeService }) {
   const panel = useRef<BudgetElement>(null);
   useLayoutEffect(() => {
     panel.current?.configure(detail, act && ((body) => act(runPath(detail.runId) + "/budget", body)), service);
@@ -243,7 +243,7 @@ function BudgetPanel({ detail, act, service }: { detail: UiRunDetail; act?: RunA
   return createElement(act ? "atlas-budget-checkpoint" : "atlas-budget-history", { ref: panel });
 }
 
-export function RunView({ detail, service, pending, stream, act, inspect, openDetails, history = false, developerMode, expand, expanding }: RunProps) {
+export const RunView = memo(function RunView({ detail, service, pending, stream, act, inspect, openDetails, history = false, developerMode, expand, expanding }: RunProps) {
   const { runId, spec, outcome } = detail;
   const usage = detail.snapshot.budgetUsage;
   const waiting = history ? [] : pending.filter((entry) => entry.runId === runId);
@@ -253,7 +253,7 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
   const caution = outcome && !["SUCCESS", "CANCELLED"].includes(outcome.kind);
   return <article className="rv-run" data-run-id={runId}>
     <Messages detail={detail} expand={expand} expanding={expanding} />
-    {live && stream && <div className="rv-answer rv-stream"><Answer text={stream} /></div>}
+    {live && stream && <div className="rv-answer rv-stream" style={{ whiteSpace: "pre-wrap" }}>{stream}</div>}
     {live && <LiveExecution detail={detail} act={act} waiting={waiting.length > 0} streaming={!!stream} />}
     {detail.traceWarning && <p className="rv-warning" role="status">{detail.traceWarning}</p>}
     {detail.serviceError && <p className="rv-danger rv-error" role="alert">{detail.serviceError}</p>}
@@ -295,7 +295,7 @@ export function RunView({ detail, service, pending, stream, act, inspect, openDe
       <span>Token 计费输入 {usage.billedInputTokens.toLocaleString()} / 输出 {usage.outputTokens.toLocaleString()}</span>
     </div>}
   </article>;
-}
+});
 
 function Budget({ item, detail }: { item: UiBudgetAxis; detail: UiRunDetail }) {
   const original = detail.budget.originalAxes.find((a) => a.axis === item.axis);

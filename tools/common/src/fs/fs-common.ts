@@ -12,14 +12,16 @@
  * 方向是 cases → tools，不违反边界 6b（那条禁的是 tools → cases）。
  */
 
-import { constants, realpathSync } from "node:fs";
-import { open, readFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { constants } from "node:fs";
+import { open, readFile, stat, type FileHandle } from "node:fs/promises";
+import { isAbsolute, resolve, sep } from "node:path";
 import {
+  isPathInsideWorkspace,
   makeError,
   type RuntimeErrorRecord,
   type ToolExecutionContext,
 } from "@workagent/harness-runtime";
+import { resolveReadTarget } from "./read-guard.js";
 
 /** 由装配方按任务收窄，模型入参无法改变此选项。 */
 export interface FileToolContext extends ToolExecutionContext {
@@ -53,6 +55,74 @@ export async function openSingleLinkFile(path: string) {
   }
 }
 
+/** 调用方先按各自的字节上限检查 stat.size，再对同一描述符定长读取。
+ * 只多读一个字节检测增长，避免并发追加导致不受限的内存分配。 */
+export async function readStableBytes(handle: FileHandle, size: number, signal: AbortSignal): Promise<Buffer | undefined> {
+  signal.throwIfAborted();
+  const bytes = Buffer.alloc(size + 1);
+  let length = 0;
+  while (length < bytes.length) {
+    signal.throwIfAborted();
+    // 用显式偏移读取，保持描述符的当前位置在开头，供编辑时原地写回。
+    const { bytesRead } = await handle.read(bytes, length, Math.min(256 * 1024, bytes.length - length), length);
+    if (!bytesRead) break;
+    length += bytesRead;
+  }
+  signal.throwIfAborted();
+  return length === size ? bytes.subarray(0, length) : undefined;
+}
+
+/** read_file、edit_file 及编辑前后的观察都需完整读取文本，统一限制字节数。 */
+const MAX_FILE_BYTES = 32 * 1024 * 1024;
+
+export function textSizeRefusal(path: string, size: number): RuntimeErrorRecord | undefined {
+  if (size <= MAX_FILE_BYTES) return undefined;
+  return makeError({
+    code: "TOOL_FILE_TOO_LARGE", source: "TOOL_HANDLER", category: "CAPACITY",
+    retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT",
+    safeMessage: `文件 ${path} 有 ${size} 字节，超过文本文件上限 ${MAX_FILE_BYTES}。请先提取所需片段或拆分文件。`,
+  });
+}
+
+/** 返回的描述符由调用者关闭。编辑在同一描述符上完成，不再按路径重新打开或截断。 */
+export async function openTextSource(
+  path: string, ctx: FileToolContext, mode: "read" | "edit",
+): Promise<{ handle: FileHandle; bytes: Buffer } | { error: RuntimeErrorRecord }> {
+  ctx.signal.throwIfAborted();
+  const target = resolveToolPath(ctx.workspaceRoot, path);
+  const actual = await resolveReadTarget(target);
+  if (typeof actual !== "string") return { error: actual };
+  const before = await stat(actual);
+  if (before.isDirectory()) {
+    return { error: classifyFsError(Object.assign(new Error("目标是目录"), { code: "EISDIR" }), `读取 "${path}"`) };
+  }
+  if (!before.isFile()) {
+    return { error: makeError({
+      code: "TOOL_FILE_NOT_REGULAR", source: "TOOL_INPUT", category: "VALIDATION",
+      retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT",
+      safeMessage: "只能处理普通文件，不能读取设备、管道或套接字。",
+    }) };
+  }
+  const large = textSizeRefusal(path, before.size);
+  if (large) return { error: large };
+
+  // 受限工作流拒绝末级链接。打开和读取后核对身份及版本，定长读取不会跟随并发追加。
+  const access = mode === "edit" ? constants.O_RDWR : constants.O_RDONLY;
+  const handle = await open(ctx.singleLinkFiles ? target : actual, access | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || (ctx.singleLinkFiles && opened.nlink !== 1) ||
+        opened.dev !== before.dev || opened.ino !== before.ino) throw new Error("读取期间目标已改变");
+    const bytes = await readStableBytes(handle, before.size, ctx.signal);
+    if (!bytes || (await handle.stat()).ctimeMs !== before.ctimeMs) throw new Error("读取期间文件已改变，请重新读取");
+    ctx.signal.throwIfAborted();
+    return { handle, bytes };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
 /** 验证与执行前后指纹都必须遵守与读取工具相同的限制。 */
 export async function readFileForVerification(path: string, ctx: FileToolContext): Promise<Buffer> {
   if (!ctx.singleLinkFiles) return readFile(path);
@@ -81,48 +151,9 @@ export async function readFileForVerification(path: string, ctx: FileToolContext
  */
 export function isInsideWorkspace(root: string, target: string): boolean {
   const r = resolve(root);
-  if (!lexicallyInside(r, target)) return false;
-
-  /**
-   * 【定】root 自己也要 realpath。
-   *
-   * macOS 上 `/tmp` 就是指向 `/private/tmp` 的链接 —— 只对 target 解析、
-   * 不对 root 解析的话，所有临时目录里的合法写入都会被误判成越界。
-   * 「误判越界」比漏判更难发现：它表现为工具毫无理由地失败。
-   */
-  const realRoot = safeRealpath(r);
-  const realTarget = safeRealpath(target);
-  if (realRoot === undefined || realTarget === undefined) return false;
-  return lexicallyInside(realRoot, realTarget);
-}
-
-function lexicallyInside(root: string, target: string): boolean {
-  return target === root || target.startsWith(root + sep);
-}
-
-/**
- * 解析真实路径。目标不存在时向上找最近的已存在祖先，把剩下的一段拼回去。
- *
- * 为什么要这么绕：`write_file("新目录/新文件.txt")` 的目标不存在，
- * 直接 realpath 会抛 ENOENT。而链接可能就在「新目录」的上一级 ——
- * 只要能解析到最近的已存在祖先，那一段链接就已经被摊平了。
- */
-export function safeRealpath(p: string): string | undefined {
-  let cur = resolve(p);
-  const tail: string[] = [];
-  // 最多向上 64 层。真实路径不会这么深，这个上限只是防御性的循环保护。
-  for (let i = 0; i < 64; i++) {
-    try {
-      const real = realpathSync(cur);
-      return tail.length === 0 ? real : `${real}${sep}${tail.reverse().join(sep)}`;
-    } catch {
-      const parent = dirname(cur);
-      if (parent === cur) return undefined; // 到根了还不存在
-      tail.push(cur.slice(parent.length + 1));
-      cur = parent;
-    }
-  }
-  return undefined;
+  const abs = resolve(root, target);
+  if (abs !== r && !abs.startsWith(r.endsWith(sep) ? r : r + sep)) return false;
+  return isPathInsideWorkspace(r, abs);
 }
 
 /**
@@ -325,4 +356,4 @@ export function cancelledError(toolName: string, detail?: string): RuntimeErrorR
   });
 }
 
-export { basename };
+export { safeRealpath } from "@workagent/harness-runtime";

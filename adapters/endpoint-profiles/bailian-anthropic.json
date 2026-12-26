@@ -44,8 +44,7 @@
     "quotaBeforeContextLimit": false
   },
 
-  "_comment_fieldEvidence": "按字段保留探针出处，区分本地估算和远程计数。",
-  "fieldEvidence": {
+  "_comment_fieldEvidence": {
     "protocol.validatesToolResultPairing": "p1/p3-bailian-anthropic-shape：缺 3 个 tool_result → 200 接受",
     "protocol.honorsDisableParallelToolCalls": "p10-bailian-anthropic-shape：开关被静默接受，4/4/4 完全无效",
     "context.reasoningBlockRule": "p2/p9-bailian-anthropic-shape：推理块可删、可改、可去签名，服务端无状态",
@@ -65,7 +64,7 @@
   },
   "observedAt": 1755907200000,
   "probeSuiteVersion": "s0-r3",
-  "_comment_evidence": "sourceEvidenceRefs 覆盖整份声明，fieldEvidence 再把关键字段映射到具体探针。tokens.countTokensExcludesReasoning 的源码证据是最后一项（2026-08-25），不是 p4。",
+  "_comment_evidence": "sourceEvidenceRefs 覆盖整份声明，_comment_fieldEvidence 再把关键字段映射到具体探针。tokens.countTokensExcludesReasoning 的源码证据是最后一项（2026-08-25），不是 p4。",
   "sourceEvidenceRefs": [
     "spikes/s0-provider-protocol/raw/p1-*.jsonl",
     "spikes/s0-provider-protocol/raw/p2-*.jsonl",

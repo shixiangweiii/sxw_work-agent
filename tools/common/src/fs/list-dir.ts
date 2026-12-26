@@ -71,11 +71,7 @@ export const listDirDefinition: ToolDefinition = {
     mode: "NONE",
     requiredForSuccess: false,
   },
-  /**
-   * 只读 → 崩溃后重跑即可，观察本身没有意义。
-   * 【定】阶段 3 起这个字段不再是可选的（§2.2）—— 声明 TARGET_EXISTS
-   * 只是说「原则上可以这么观察」，实际走哪条分支由 idempotency 先判掉。
-   */
+  // 只读且幂等，恢复时允许重新列举，无需执行前指纹。
   recoveryObservation: { requiresPreFingerprint: false },
 };
 

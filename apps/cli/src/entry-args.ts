@@ -33,7 +33,7 @@ export function assertKnownArgs(argv: readonly string[], entry: EntryFlags): voi
   const switches = entry.switches ?? [];
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i]!;
-    if (!raw.startsWith("--")) continue;
+    if (!raw.startsWith("--")) throw new Error("不接受位置参数，任务内容请使用 --task 指定。");
     const name = raw.slice(2);
     const reason = entry.rejected?.get(name);
     if (reason) throw new Error(reason);

@@ -25,13 +25,14 @@ import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { RuntimeErrorRecord } from "../types/error.js";
 import type { RunEvent } from "../types/event.js";
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
-import type { ExecutionPrivilege, ModelUsage, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
+import type { ArtifactCheckFact, ExecutionPrivilege, ModelUsage, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
 import type {
   EffectResolutionDescriptor,
   ExecutionAttempt,
   PreparedAction,
   ResolvedEffect,
   ToolDefinition,
+  ToolReceipt,
   VerificationResult,
 } from "../types/tool.js";
 import type { JsonValue, RunId, RunSpecId, Timestamp } from "../types/ids.js";
@@ -144,6 +145,8 @@ export type TranscriptAppend = Omit<TranscriptEntry, "sequence"> & {
   decisionPoint?: { hasChildren: boolean };
   /** 纯本地结束父任务时，直接子任务的取消也须在提交父决策的同一事务内完成。 */
   cancelPendingChildren?: boolean;
+  /** 认领前复核出的失效登记，必须与本次 pairedFacts 一起提交或回滚。 */
+  withdrawArtifacts?: readonly Pick<ArtifactCheckFact, "artifactId" | "detail">[];
   pairedFacts?: ResumableRunFacts;
   /** 流中断时的未执行回执，与包含工具调用的消息一起提交。 */
   pairedToolResult?: ContextMessage;
@@ -178,6 +181,8 @@ export interface TranscriptStorePort {
   /** 从最后一个 COMPACT_BOUNDARY 的原子 summary + kept snapshot 接续重建。 */
   rebuildMessages(runId: RunId): Promise<ContextMessage[]>;
   readAll(runId: RunId): Promise<TranscriptEntry[]>;
+  /** 仅读取最近一次完整写入的标量与结算，不能用于重建增量证据或接管执行段。 */
+  readRunSummary(runId: RunId): Promise<Pick<ResumableRunFacts, "budgetUsage" | "finalOutcome"> | undefined>;
   /** 仅供展示。略去已被更新快照取代的旧 compact 正文，恢复与审计始终读全量。 */
   readForInspection?(runId: RunId): Promise<TranscriptEntry[]>;
   /**
@@ -189,12 +194,12 @@ export interface TranscriptStorePort {
    * 带着两条计数器进 SQLite 之后没法收拾，所以这条必须早于持久化做掉。
    *
    * 后果是 transcript.sequence 会出现空洞（被事件占掉的号）。**这是正确的**：
-   * 空洞恰好表达「这两条消息之间发生过 N 个事件」，两条轨道因此可以全序比较。
+   * 两条轨道可以全序比较。流式增量预留的尾号在崩溃后会跳过，不能由差值推断事件数。
    *
    * atLeast：把计数器下限抬到这个值再分配。resume 时用它把计数器推回上次的
    * 高水位 —— 事件不落 transcript，单靠 transcript 恢复计数器会重发已经用掉的号。
    */
-  nextSequence(runId: RunId, atLeast?: number): Promise<number>;
+  nextSequence(runId: RunId, atLeast?: number, streaming?: boolean): Promise<number>;
 }
 
 /**
@@ -294,10 +299,11 @@ export interface ToolExecutionContext {
   /** 在 JSON 编码前对有边界的原始文本脱敏，编码后仍会复核。 */
   redactText?: (raw: string) => string;
   activeSkills?: readonly SkillActivation[];
-  /** 已取得外部回执时先落盘，再进行后续回读。调用方复用冻结身份核验。 */
   /** 仅在这次动作的参数已获真人确认后签发，不从模型入参反序列化。 */
   humanApproval?: { actionId: string; inputDigest: string };
-  recordReceipt?: (receipt: { externalId: string; identity: string }) => Promise<void>;
+  /** 执行结束后、向外发布完成事件前持久化回执。恢复核验只使用同一调用的回执。 */
+  recordReceipt?: (receipt: ToolReceipt) => Promise<void>;
+  recoveryReceipt?: ToolReceipt;
   signal: AbortSignal;
   workspaceRoot: string;
   onProgress(note: string, kind?: ProgressKind): void;
@@ -547,6 +553,8 @@ export interface VerificationPort {
 
 /** 仅在确认目标达成后，工具可重建与正常执行相同的产物和完成信号。 */
 export interface ObservedEffect {
+  /** 本次调用可因明确声明交付目标而增加核验义务，不能降低工具原有要求。 */
+  requiredForSuccess?: boolean;
   /** null 表示已观察到冲突，既不能认领为成功，也不能断言原操作未发生。 */
   applied: boolean | null;
   detail: string;

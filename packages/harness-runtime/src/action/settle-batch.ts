@@ -151,6 +151,7 @@ export async function* executeBatch(
   const batchId = asId<ActionBatchId>(deps.ids.next("batch"));
   let reservedSkillTokens = 0;
   let previousCostBound = 0;
+  let beforeResult = 0;
   const available = () => deps.contextHeadroomTokens === undefined ? undefined
     : Math.max(0, deps.contextHeadroomTokens - reservedSkillTokens);
 
@@ -195,6 +196,7 @@ export async function* executeBatch(
     }
     if (calls.length > 1) {
       const { single } = resultLimits(deps, available(), calls.length);
+      beforeResult = previousCostBound;
       previousCostBound += Math.min(modelVisibleTokens(content, resourceRefs), Math.max(single, MIN_RECEIPT_TOKENS));
     }
   };
@@ -234,6 +236,37 @@ export async function* executeBatch(
     executionMode: "SEQUENTIAL",
   };
 
+  // 逐项落盘与最终配对共用同一份资源。后续技能可能再占用窗口，因此批末仍按实际余量裁剪。
+  const externalized = new Map<string, Awaited<ReturnType<typeof materializeToolResult>>>();
+  const indexes = new Map<string, Awaited<ReturnType<typeof packResourceReferences>>>();
+  const packResult = async (call: ToolCallRequest, result: Extract<ModelContent, { type: "tool_result" }>,
+    single: number, freeBatch: number, used: number) => {
+    const limits = { ...deps, inlineResultLimitTokens: single, inlineResultsPerBatchLimitTokens: freeBatch };
+    const limit = Math.max(0, Math.min(single, freeBatch - used));
+    // 未逐项落盘的只读前项也可能在批末缩小。余量已足时优先交回完整正文，避免复用过时的外置决定。
+    const cached = externalized.get(call.toolCallId);
+    const reusable = cached && cached.approxTokens > limit ? cached : undefined;
+    const materialized = reusable ??
+      await materializeToolResult(result.content, result.resourceRefs, limits, used);
+    // 失败也固定本次结果，避免批末凭空补出一份不在逐项索引中的正文。
+    if (materialized.externalized || materialized.failureReason) externalized.set(call.toolCallId, materialized);
+    const refs = [...(result.resourceRefs ?? [])];
+    if (materialized.reference) refs.push(materialized.reference);
+    const packed = (reusable && indexes.get(call.toolCallId)) ??
+      await packResourceReferences(materialized.text, refs, limits, used);
+    if (packed.indexReference || packed.failureReason) indexes.set(call.toolCallId, packed);
+    const visible = fitResultToHeadroom(materialized, packed, limit);
+    const receipt = {
+      ...result,
+      content: visible.text,
+      ...(!result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint === "PLAN"
+        ? { planCheckpoint: result.content }
+        : {}),
+      resourceRefs: visible.resourceRefs.length ? visible.resourceRefs : undefined,
+    };
+    return { materialized, packed, limit, visible, receipt };
+  };
+
   let saved = -1;
   let offsets = { artifacts: 0, completion: 0, recovery: 0 };
   const saveStep = async (index: number) => {
@@ -254,9 +287,14 @@ export async function* executeBatch(
     const unmet: VerificationResult[] = [];
     recordUnmetRequired([call], deps, ledger, verifiedCallIds, actionIdByCall, unmet, causeByCall);
     const id = actionIdByCall.get(call.toolCallId);
+    const { single, batch: batchLimit } = resultLimits(deps, available(), calls.length);
+    const reserved = (calls.length - index - 1) * MIN_RECEIPT_TOKENS;
+    const { receipt } = await packResult(call, result, single, Math.max(0, batchLimit - reserved), beforeResult);
+    // 逐项结算已给出确切可见成本，后续分页和下一次打包不再按外置前的上界扣减。
+    previousCostBound = beforeResult + modelVisibleTokens(receipt.content, receipt.resourceRefs);
     await deps.recordSettlement(call, {
       batch: { ...batch, actions: action ? [{ ...action, batchIndex: 0 }] : [] },
-      results: [result], verifications: [...verifications.filter((v) => v.actionId === id), ...unmet],
+      results: [receipt], verifications: [...verifications.filter((v) => v.actionId === id), ...unmet],
       attempts: attempts.filter((a) => a.actionId === id),
       rejectedInputs: rejectedInputs.filter((item) => item.batchIndex === index),
       recoveryItems: recoveryItems.slice(prev.recovery),
@@ -839,35 +877,10 @@ export async function* executeBatch(
     // 当前结果即使太大也要给后续每条配对留出一个最小引用位。
     const reserved = (calls.length - index - 1) * MIN_RECEIPT_TOKENS;
     const freeBatch = Math.max(0, batchLimit - reserved);
-    const materialization = {
-      ...deps, inlineResultLimitTokens: single, inlineResultsPerBatchLimitTokens: freeBatch,
-    };
-    const materialized = await materializeToolResult(
-      result.content,
-      result.resourceRefs,
-      materialization,
-      inlineTokensInBatch,
-    );
+    const { materialized, packed, limit, visible, receipt } =
+      await packResult(call, result, single, freeBatch, inlineTokensInBatch);
     const actionId = actionIdByCall.get(call.toolCallId)!;
-    const refs = materialized.externalized
-      ? [...(result.resourceRefs ?? []), materialized.reference!]
-      : [...(result.resourceRefs ?? [])];
-    const packed = await packResourceReferences(
-      materialized.text,
-      refs,
-      materialization,
-      inlineTokensInBatch,
-    );
-    const limit = Math.max(0, Math.min(single, freeBatch - inlineTokensInBatch));
-    const visible = fitResultToHeadroom(materialized, packed, limit);
-    ledger.set(call.toolCallId, {
-      ...result,
-      content: visible.text,
-      ...(!result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint === "PLAN"
-        ? { planCheckpoint: result.content }
-        : {}),
-      ...(visible.resourceRefs.length > 0 ? { resourceRefs: visible.resourceRefs } : {}),
-    });
+    ledger.set(call.toolCallId, receipt);
     const visibleTokens = modelVisibleTokens(visible.text, visible.resourceRefs);
     const originalTokens = materialized.approxTokens;
     const reason = originalTokens <= limit ? "INLINE"

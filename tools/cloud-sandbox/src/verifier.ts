@@ -1,17 +1,19 @@
 /** 【机制工具】云命令的恢复观察。只能对断网调用的本地输出作结论。 */
-import { stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat } from "node:fs/promises";
 import type {
   JsonValue,
   ObservationResult,
+  ObservedEffect,
   PreparedAction,
   ToolExecutionContext,
   ToolExecutionOutcome,
   VerificationPort,
   VerificationResult,
 } from "@workagent/harness-runtime";
-import { isInsideWorkspace, resolveToolPath } from "@workagent/tools-common";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./definitions.js";
-import { parseInput } from "./input.js";
+import { isInsideWorkspace, openSingleLinkFile, readStableBytes, resolveToolPath } from "@workagent/tools-common";
+import { DEFAULT_TIMEOUT_MS, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS } from "./definitions.js";
+import { outputArtifact, parseInput, validArtifactRole } from "./input.js";
 
 /** 一个 outputs 文件的执行前指纹。与 run_shell 同口径：问的是「命令碰没碰它」。 */
 interface OutputFingerprint {
@@ -23,7 +25,7 @@ interface OutputFingerprint {
 
 async function snapshot(abs: string, rel: string): Promise<OutputFingerprint | undefined> {
   try {
-    const st = await stat(abs);
+    const st = await lstat(abs);
     if (!st.isFile()) return undefined;
     return { path: rel, exists: true, mtimeMs: st.mtimeMs, size: st.size };
   } catch (err) {
@@ -77,7 +79,8 @@ export class CloudSandboxVerifier implements VerificationPort {
      * 但「什么都没发生」与「跑了但什么都没带回来」在事后同样不可区分，
      * 而 Runtime 要的是后者那种确定性。如实说观察不了。
      */
-    if (input.outputs.length === 0) return undefined;
+    if (input.outputs.length === 0 || !validArtifactRole(input) ||
+        (input.artifactPath && !input.outputs.includes(input.artifactPath))) return undefined;
 
     const fingerprints: OutputFingerprint[] = [];
     for (const rel of input.outputs) {
@@ -96,29 +99,57 @@ export class CloudSandboxVerifier implements VerificationPort {
     action: PreparedAction,
     ctx: ToolExecutionContext,
     pre: unknown,
-  ): Promise<{ applied: boolean; detail: string } | undefined> {
+  ): Promise<ObservedEffect | undefined> {
     if (!this.handles(action.toolName)) return undefined;
     if (!Array.isArray(pre) || pre.length === 0) return undefined;
+    const input = parseInput((action.normalizedInput ?? {}) as Record<string, unknown>, {
+      defaultTimeoutMs: DEFAULT_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS,
+    });
     const before = pre as OutputFingerprint[];
-    const changed: string[] = [];
-    for (const b of before) {
-      const path = resolveToolPath(ctx.workspaceRoot, b.path);
-      if (!isInsideWorkspace(ctx.workspaceRoot, path)) return undefined;
-      const now = await snapshot(path, b.path);
-      if (!now || (b.exists && !now.exists)) return undefined;
-      // 【定】读不了 ≠ 没变。任何一个判不出来就整体给不出结论 → 降级到分支三。
-      if (b.exists !== now.exists || b.mtimeMs !== now.mtimeMs || b.size !== now.size) {
-        changed.push(b.path);
+    if (input.network.kind !== "none" || before.length !== input.outputs.length ||
+        before.some((b, i) => b.path !== input.outputs[i])) return undefined;
+    const requiredForSuccess = !!input.artifactPath;
+    const uncertain: ObservedEffect = {
+      applied: null, requiredForSuccess,
+      detail: "无法按原调用回执确认全部输出，需核对本地文件，未重放云命令。",
+    };
+    const receipt = ctx.recoveryReceipt;
+    const hashes = receipt && "outputHashes" in receipt ? receipt.outputHashes : undefined;
+    if (!hashes) {
+      // 时间或大小的变化可能来自离线修改，不能据此签发交付物。
+      for (const b of before) {
+        const path = resolveToolPath(ctx.workspaceRoot, b.path);
+        if (!isInsideWorkspace(ctx.workspaceRoot, path)) return uncertain;
+        const now = await snapshot(path, b.path);
+        if (!now || b.exists !== now.exists || b.mtimeMs !== now.mtimeMs || b.size !== now.size) return uncertain;
+      }
+      return { applied: false, requiredForSuccess, detail: "没有完整写回回执，声明的输出未观察到变化。" };
+    }
+    if (hashes.length !== input.outputs.length) return uncertain;
+    let artifact;
+    for (const [index, rel] of input.outputs.entries()) {
+      const path = resolveToolPath(ctx.workspaceRoot, rel);
+      if (!isInsideWorkspace(ctx.workspaceRoot, path)) return uncertain;
+      try {
+        const file = await openSingleLinkFile(path);
+        try {
+          const info = await file.stat();
+          if (info.size > MAX_DOWNLOAD_BYTES) return uncertain;
+          const data = await readStableBytes(file, info.size, ctx.signal);
+          if (!data || info.ctimeMs !== (await file.stat()).ctimeMs ||
+              createHash("sha256").update(data).digest("hex") !== hashes[index]) return uncertain;
+          if (rel === input.artifactPath) artifact = outputArtifact(input, rel, data);
+        } finally {
+          await file.close();
+        }
+      } catch {
+        return uncertain;
       }
     }
-    // 部分写回需要人核对，不能把所有输出都补成成功或失败。
-    if (changed.length && changed.length !== before.length) return undefined;
+    if (input.artifactPath && !artifact) return uncertain;
     return {
-      applied: changed.length > 0,
-      detail:
-        changed.length > 0
-          ? `这些 outputs 在崩溃前已经落回 workspace：${changed.join("、")}`
-          : `所有声明的 outputs 都没有变化 —— 那次执行没有把任何文件带回来`,
+      ...(artifact ? { artifact } : {}),
+      applied: true, requiredForSuccess, detail: "所有输出均与本次断网命令的写回摘要一致，未重放命令。",
     };
   }
 }

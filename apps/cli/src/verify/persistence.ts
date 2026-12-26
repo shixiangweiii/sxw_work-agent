@@ -17,7 +17,7 @@
  * 也能从终态区分「累计 active」与「当前时间 − startedAt」两种实现。
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,7 +31,7 @@ import {
   type RunId,
   type TranscriptEntry,
 } from "@workagent/harness-runtime";
-import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
+import { SqliteRunStore, SqliteTranscriptStore, openDb, withFileMutex } from "@workagent/store-sqlite";
 import { runSegment } from "@workagent/testkit";
 import { banner, fact, runVerify, section, verdict } from "./harness.js";
 
@@ -69,6 +69,69 @@ const SCRIPT = [
 
 const WALL_LIMIT_MS = 10 * 60_000;
 
+function verifyLockFailures(tmp: string) {
+  const path = join(tmp, "busy.db");
+  using left = openDb({ path });
+  using right = openDb({ path });
+  left.exec("BEGIN; SELECT * FROM runs");
+  right.exec("INSERT INTO sequence_counters VALUES ('right', 1)");
+  let conflict: unknown;
+  try { left.exec("INSERT INTO sequence_counters VALUES ('left', 1)"); }
+  catch (error) { conflict = error; }
+  finally { left.exec("ROLLBACK"); }
+  // 先取得真实 WAL 快照冲突，再在 journal_mode 切换处只重放一次该错误。
+  const proto = Object.getPrototypeOf(left) as typeof left;
+  const exec = proto.exec;
+  let attempts = 0;
+  try {
+    proto.exec = function (sql) {
+      if (sql === "PRAGMA journal_mode = WAL" && ++attempts === 1) throw conflict;
+      return exec.call(this, sql);
+    };
+    openDb({ path }).close();
+  } catch { /* 重试次数才是判据 */ }
+  finally { proto.exec = exec; }
+  const code = (conflict as { errcode?: number })?.errcode;
+  fact("实际快照冲突码 / 切 WAL 尝试次数", [code, attempts]);
+  // R2-06 移除 sqliteCode 中的低八位掩码，扩展忙码不会再触发重试。
+  verdict(code === 517 && attempts === 2, "R2-06 SQLite 扩展忙码按主码触发 WAL 重试");
+
+  const mutex = join(tmp, "registry.mutex");
+  writeFileSync(mutex, "损坏的锁");
+  let restored = false;
+  let waited = 0;
+  try {
+    withFileMutex(mutex, () => {
+      restored = true;
+      const started = performance.now();
+      try { withFileMutex(mutex, () => { restored = false; }); }
+      catch { waited = performance.now() - started; }
+    });
+  } catch { /* 损坏锁未能接手 */ }
+  const prior = readdirSync(tmp).find((n) => n.startsWith("registry.mutex.invalid-"));
+  fact("锁修复 / 第二持有者等待毫秒", [restored, Math.round(waited)]);
+  // R2-20 去掉 acquireMutex 的 busy_timeout 设置，第二次竞争会立即失败。
+  verdict(restored && waited >= 300 && !!prior && readFileSync(join(tmp, prior), "utf8") === "损坏的锁",
+    "R2-20 仅隔离损坏的专用锁文件，短时忙锁等待后仍然保持互斥");
+
+  const shared = openDb({ path }) as ReturnType<typeof openDb> & {
+    hold(token: string): void; release(token: string): void;
+  };
+  const release = shared.release.bind(shared);
+  const released: string[] = [];
+  shared.hold("first");
+  shared.hold("second");
+  shared.release = (token) => {
+    release(token);
+    released.push(token);
+    if (token === "first") throw new Error("模拟首锁关闭失败");
+  };
+  let surfaced = false;
+  try { shared.close(); } catch (error) { surfaced = String(error).includes("模拟首锁关闭失败"); }
+  // R2-20 移除 close 对单个 release 的异常隔离，第二个锁将得不到释放。
+  verdict(surfaced && released.join() === "first,second", "R2-20 一把锁关闭失败仍释放其他执行段，并报告原错");
+}
+
 async function main(): Promise<void> {
   banner(
     "verify:persistence —— 跨进程恢复（阶段 2 批 1）",
@@ -80,6 +143,22 @@ async function main(): Promise<void> {
   const workspace = join(tmp, "ws");
   const tracePath = join(tmp, "run.jsonl");
   try {
+    verifyLockFailures(tmp);
+    using scratch = openDb({ path: ":memory:" });
+    const ids = new SqliteTranscriptStore(scratch);
+    const stream = asId<RunId>("stream-counter");
+    let last = 0;
+    const changes = () => Number(scratch.prepare("SELECT total_changes() AS n").get()!.n);
+    const initial = changes();
+    for (let i = 0; i < 1000; i++) last = await ids.nextSequence(stream, last, true);
+    const writes = changes() - initial;
+    const message = await ids.append({ runId: stream, kind: "RUN_META", createdAt: 0 });
+    const next = await ids.nextSequence(stream, message, true);
+    const resumedSequence = await new SqliteTranscriptStore(scratch).nextSequence(stream);
+    fact("千条增量 / 计数器写入 / 插入记录 / 继续 / 重启", [last, writes, message, next, resumedSequence]);
+    // F01 预留步长改回 1，写入数变为 1000。
+    verdict(last === 1000 && writes === 16 && message === 1001 && next === 1002 && resumedSequence > next,
+      "F01 每 64 条增量预留一次，正常交错不跳号，丢失进程内游标也不重号");
     // ─────────────────────────────────────────────────────────── A
     section("A. 两个进程接力跑完同一个 Run");
     console.log(
@@ -127,6 +206,8 @@ async function main(): Promise<void> {
     const forcedStartedAt = Date.now() - 12 * 3600_000;
     rewriteLatestRunStartedAt(dbPath, runId, forcedStartedAt);
 
+    // 模拟上段写入过程中中断，半条记录与下一段 header 必须各占一行。
+    appendFileSync(tracePath, '{"kind":"event","payload":"半行');
     const seg2 = runSegment({
       workerPath: WORKER,
       dbPath,
@@ -386,6 +467,7 @@ async function main(): Promise<void> {
         "     相干的 JSONL。而「Trace 是可审计的唯一 artifact」这个说法，\n" +
         "     在文件分裂之后自己就不成立了 —— 那正是本批用它否掉九张事实表的理由。\n",
     );
+    // G：删掉 prepareNextSegment 补换行的回调，第二个段头会与半行合并，无法独立读取。
     const gOk = segs.headers.length === 2 && segs.headers[0] === 0 && segs.headers[1] === 1;
     verdict(
       gOk,

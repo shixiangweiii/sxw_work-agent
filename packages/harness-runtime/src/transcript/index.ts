@@ -11,6 +11,7 @@
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
 import type { ResumableRunFacts } from "../types/run.js";
 import type { RunId } from "../types/ids.js";
+import type { ToolReceipt } from "../types/tool.js";
 
 /**
  * 从条目序列重建 messages。
@@ -106,11 +107,7 @@ export function readRunFacts(entries: TranscriptEntry[]): ResumableRunFacts | un
 export const ACTION_PRE_FINGERPRINT_KIND = "ACTION_PRE_FINGERPRINT";
 
 /** 执行后的外部回执与执行前指纹分开记录，存储格式都是 ACTION_FACT。 */
-export interface ActionReceipt {
-  toolCallId: string;
-  externalId: string;
-  identity: string;
-}
+export type ActionReceipt = ToolReceipt & { toolCallId: string };
 
 export function makeReceiptEntry(runId: RunId, receipt: ActionReceipt, at: number): Omit<TranscriptEntry, "sequence"> {
   return { runId, kind: "ACTION_FACT", meta: { metaKind: "EXTERNAL_RECEIPT", receipt }, createdAt: at };

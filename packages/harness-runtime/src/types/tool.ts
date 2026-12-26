@@ -102,7 +102,6 @@ export type EffectResolutionDescriptor =
 export interface RedactionDescriptor {
   /** 必填。不声明的 Tool 走默认最严格 profile，而不是默认放行。 */
   profile: "STRICTEST" | "STANDARD" | "NONE";
-  fieldsToRedact?: string[];
 }
 
 /**
@@ -388,6 +387,9 @@ export interface PreparedAction {
   inputDigest: string;
   resolvedEffect: ResolvedEffect;
 }
+
+/** 执行器取得的外部标识，或按声明顺序完成本地写回的内容摘要。不能由模型参数提供。 */
+export type ToolReceipt = { externalId: string; identity: string } | { outputHashes: string[] };
 
 export interface ExecutionAttempt {
   stillWaiting?: boolean;

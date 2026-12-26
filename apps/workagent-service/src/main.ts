@@ -50,9 +50,13 @@ const serviceFlags = {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   assertKnownArgs(argv, serviceFlags);
+  const portArg = argValue(argv, "port");
+  if (portArg !== undefined && (!/^\d+$/.test(portArg) || Number(portArg) > 65535)) {
+    throw new Error("--port 应为 0 至 65535 的整数，0 表示自动选择。");
+  }
   // 每个端点及切换回启动工作区时复用同一组摘要，不在懒装配时自动信任新包。
   const skillsDir = parseSkillsDir(argv);
-  const skillsCatalog = skillsDir ? prepareSkills(skillsDir) : undefined;
+  const skillsCatalog = skillsDir ? await prepareSkills(skillsDir) : undefined;
   const registryFile = process.env.WORKAGENT_PREFERENCES_FILE ?? resolve(REPO_ROOT, DEFAULT_STATE_DIR, "workspaces.json");
   const budgetOptions = parseBudgetOptions((key) => argValue(argv, key));
   const budgetOverrides = parseBudgetFlags(argv);
@@ -64,7 +68,6 @@ async function main(): Promise<void> {
     ...(requestedWorkspace ? { requestedPath: resolve(requestedWorkspace) } : {}),
   }).realPath;
   const endpoint = parseEndpointArg(argv);
-  const portArg = argValue(argv, "port");
   // ADR-0012：两条轴，与 CLI 同一份解析函数（抄一份就会分叉）。
   const approvalMode = parseApprovalMode(argValue(argv, "approval"));
   const executionPrivilege = parseSandboxArg(argValue(argv, "sandbox"));

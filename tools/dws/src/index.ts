@@ -152,8 +152,8 @@ export function createDws(binding: DwsBinding) {
     if (leaf !== CREATE && r.code !== 0 && object(error) && error.retryable === true) {
       const after = error.retry_after_seconds;
       const next = error.next_retry_at;
-      const wait = Math.max(200, after === undefined ? 0 : typeof after === "number" ? after * 1000 : NaN,
-        next === undefined ? 0 : typeof next === "string" ? Date.parse(next) - Date.now() : NaN);
+      const wait = Math.max(200, after == null ? 0 : typeof after === "number" ? after * 1000 : NaN,
+        next == null ? 0 : typeof next === "string" ? Date.parse(next) - Date.now() : NaN);
       if (wait <= 5000) {
         ctx.onProgress("DWS 只读查询短暂失败，按服务端要求退避后重试一次");
         await delay(Math.ceil(wait), undefined, { signal: ctx.signal });

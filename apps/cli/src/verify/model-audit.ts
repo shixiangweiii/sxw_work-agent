@@ -38,7 +38,7 @@ import {
 import { compose, type Composed } from "../compose.js";
 import { REPO_ROOT } from "../paths.js";
 import {
-  readModelInvocationAudit,
+  readModelInvocationAudit, FileModelInvocationAuditStore,
 } from "../model-audit/file-store.js";
 import { banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
@@ -301,11 +301,12 @@ async function main(): Promise<void> {
     const classifier = createAnthropicProtocol({
       profile,
     });
+    // 注入：providerResponded 后移到 aborted 检查之后，流内错误被误判为取消。
     const mappingResults = streamErrorMappings.map(([type, code, category, retryability], index) => {
       const body = index === 2
         ? { type, message: `${type}-canary` }
         : { type: "error", error: { type, message: `${type}-canary` } };
-      const error = Object.assign(new Error(`${type}-canary`), {
+      const error = Object.assign(new Error(index === 1 ? "provider aborted stream" : `${type}-canary`), {
         requestID: `req-${type}`,
         error: body,
       });
@@ -542,6 +543,32 @@ async function main(): Promise<void> {
       "合法完整、空/缺尾、缺文件与 JSON/语义坏行分别判为 COMPLETE/INCOMPLETE/NOT_CAPTURED/CORRUPT",
     );
 
+    const store = new FileModelInvocationAuditStore(readerDir);
+    const start: ModelInvocationAuditStart = {
+      runId: asId("run_write"), frameId: asId("frame_write"), invocationId: asId("inv_write"),
+      turn: 1, startedAt: Date.now(), endpointProfileVersion: "fixture", modelId: "fixture", requestBody: {},
+    };
+    let rejected = false;
+    try { store.open({ ...start, requestBody: { invalid: 1n } }); } catch { rejected = true; }
+    const path = join(readerDir, start.runId, start.invocationId + ".jsonl");
+    // 注入 H1：删除 open 失败后的 unlinkSync，空文件就会被读成 INCOMPLETE。
+    verdict(rejected && readModelInvocationAudit(path).state === "NOT_CAPTURED",
+      "H1 首条审计序列化失败后不遗留空文件");
+    const writer = store.open({ ...start, invocationId: asId("inv_buffer") });
+    const batchPath = join(readerDir, start.runId, "inv_buffer.jsonl");
+    const recordCount = () => readModelInvocationAudit(batchPath).records.length;
+    const delta = { type: "content_block_delta", delta: { type: "text_delta", text: "测试" } };
+    writer.providerEvent(delta, Date.now());
+    const beforeFlush = recordCount();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const afterTimer = recordCount();
+    writer.providerEvent(delta, Date.now());
+    writer.closeIncomplete();
+    fact("单条增量写入前、计时刷出和中断关闭后", [beforeFlush, afterTimer, recordCount()]);
+    // 注入 H2：closeIncomplete 不调用 flush，末个增量会丢失。
+    verdict(beforeFlush === 1 && afterTimer === 2 && recordCount() === 3,
+      "H2 高频增量可合批，定时刷出和提前关闭均保留有序前缀");
+
     const crashRoot = join(readerDir, "real-crash");
     const crashed = spawnSync("npx", ["tsx", CRASH_WORKER, crashRoot], {
       cwd: REPO_ROOT,
@@ -564,6 +591,26 @@ async function main(): Promise<void> {
         (crashedRead.records as Array<{ kind?: string }>).some((record) => record.kind === "provider_event"),
       "子进程写完 request/metadata/provider_event 后被真 SIGKILL；完整前缀可读且明确判为 INCOMPLETE",
     );
+    // 使用独立回环端点，第一轮只发一次工具调用。
+    const implicit = await startFakeProvider();
+    try {
+      implicit.omitBlockStops();
+      const noClose = { ...profile, context: { ...profile.context, hasExplicitBlockCloseEvent: false } };
+      const composed = compose({
+        workspaceRoot: workspace.root, trace: new CollectingTraceSink(), dbPath: ":memory:",
+        approvalDecider: async () => ({ approved: true }), profileOverride: noClose,
+        modelPortOverride: createAnthropicModelPort({ baseUrl: implicit.baseUrl, apiKey, profile: noClose }),
+      });
+      try {
+        const ran = await drain(composed, composed.makeRunSpec("检查解释末块"));
+        fact("无显式闭合声明下的模型轮次", implicit.messageBodies.length);
+        // 注入 H3：无显式 block_stop 时只认后继序号，最后的 stat 会被误丢。
+        verdict(ran.outcome === "SUCCESS" && implicit.messageBodies.length === 2 &&
+          !JSON.stringify(implicit.eventsByMessage).includes("content_block_stop") &&
+          JSON.stringify(implicit.messageBodies[1]).includes('"type":"tool_result"'),
+          "H3 无显式块结束声明时，完整消息的最后一个调用也会执行并配对");
+      } finally { composed.db.close(); }
+    } finally { await closeServer(implicit.server); }
   } finally {
     await closeServer(provider.server);
   }

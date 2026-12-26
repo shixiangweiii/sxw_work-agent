@@ -63,72 +63,41 @@ import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/as
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
 import { agentToolSnapshot, executeAgentTool, type SubagentChannel } from "./mech/subagents.js";
-import { isInsideWorkspace, readFileForVerification, resolveToolPath, textFileInputRefusal } from "./fs/fs-common.js";
+import { isInsideWorkspace, openTextSource, readFileForVerification, resolveToolPath, textFileInputRefusal, textSizeRefusal } from "./fs/fs-common.js";
 import { artifactKindOf } from "./artifact-checks/index.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
-export * from "./fs/fs-common.js";
-export * from "./fs/read-guard.js";
-export * from "./net/url-guard.js";
-export * from "./artifact-checks/index.js";
+export {
+  cancelledError, classifyFsError, isInsideWorkspace, openSingleLinkFile, readStableBytes,
+  resolveToolPath, safeRealpath, writeBoundaryRefusal, type FileToolContext,
+} from "./fs/fs-common.js";
+export { checkReadAllowed, isReadDeniedPath } from "./fs/read-guard.js";
+export { isPrivateAddress } from "./net/url-guard.js";
+export { artifactKindOf, CommonArtifactChecker } from "./artifact-checks/index.js";
 export { diskDeliveryCheck } from "./artifact-checks/recheck.js";
+export { fetchUrlSnapshot, executeFetchUrl, renderText, type FetchTransport } from "./net/fetch-url.js";
+export { readResourceSnapshot, executeReadResource } from "./mech/read-resource.js";
+export { materializeResourceSnapshot, executeMaterializeResource } from "./mech/materialize-resource.js";
+export { runShellDefinition, runShellSnapshot, executeRunShell } from "./exec/run-shell.js";
+export { manageProcessDefinition, manageProcessSnapshot } from "./exec/manage-process.js";
+export { analyzeCommand } from "./exec/command-analysis.js";
+export { ShellEffectResolver, SHELL_RESOLVER_KEY } from "./exec/shell-effect-resolver.js";
 export {
-  fetchUrlDefinition,
-  fetchUrlSnapshot,
-  executeFetchUrl,
-  renderText,
-  type FetchTransport,
-} from "./net/fetch-url.js";
-export {
-  readResourceDefinition,
-  readResourceSnapshot,
-  executeReadResource,
-} from "./mech/read-resource.js";
-export {
-  materializeResourceDefinition,
-  materializeResourceSnapshot,
-  executeMaterializeResource,
-} from "./mech/materialize-resource.js";
-export { runShellDefinition, runShellSnapshot, executeRunShell, normalizeShellTimeout } from "./exec/run-shell.js";
-export { manageProcessDefinition, manageProcessSnapshot, executeManageProcess } from "./exec/manage-process.js";
-export { analyzeCommand, type CommandAnalysis } from "./exec/command-analysis.js";
-export {
-  ShellEffectResolver,
-  SHELL_RESOLVER_KEY,
-  SHELL_RESOLVER_REF,
-} from "./exec/shell-effect-resolver.js";
-export {
-  SANDBOX_EXEC,
-  buildSandboxProfile,
-  isSandboxAvailable,
-  readGuardEntryCount,
-  toSandboxDenyRules,
+  SANDBOX_EXEC, buildSandboxProfile, isSandboxAvailable, readGuardEntryCount, toSandboxDenyRules,
 } from "./exec/sandbox.js";
-export {
-  requestHandoffDefinition,
-  requestHandoffSnapshot,
-  type HandoffChannel,
-} from "./mech/request-handoff.js";
-export {
-  askUserDefinition,
-  askUserSnapshot,
-  type QuestionChannel,
-} from "./mech/ask-user.js";
-export { declareUnmetDefinition, declareUnmetSnapshot } from "./mech/declare-unmet.js";
-export { updatePlanDefinition, updatePlanSnapshot } from "./mech/update-plan.js";
-export { agentToolDefinition, agentToolSnapshot, type SubagentChannel } from "./mech/subagents.js";
+export type { HandoffChannel } from "./mech/request-handoff.js";
+export type { QuestionChannel } from "./mech/ask-user.js";
+export { declareUnmetSnapshot } from "./mech/declare-unmet.js";
+export { updatePlanSnapshot } from "./mech/update-plan.js";
+export { agentToolSnapshot, type SubagentChannel } from "./mech/subagents.js";
 export { attachmentSnapshot, AttachmentHandler, snapshotAttachment } from "./mech/attachment.js";
-export { htmlToMarkdown, type HtmlToMarkdownResult } from "./net/html-to-markdown.js";
-export { listDirDefinition, listDirSnapshot } from "./fs/list-dir.js";
-export { readFileDefinition, readFileSnapshot } from "./fs/read-file.js";
-export { statDefinition, statSnapshot } from "./fs/stat.js";
+export { listDirSnapshot } from "./fs/list-dir.js";
+export { readFileSnapshot } from "./fs/read-file.js";
+export { statSnapshot } from "./fs/stat.js";
 export { writeFileDefinition, writeFileSnapshot } from "./fs/write-file.js";
-export { editFileDefinition, editFileSnapshot } from "./fs/edit-file.js";
-export { searchDefinition, searchSnapshot } from "./fs/search.js";
-export { nowDefinition, nowSnapshot } from "./time/now.js";
 
 /**
- * 场景工具（阶段 3.5 起 **9 个**，新增 `run_shell`）。
+ * 通用场景工具。支持沙箱时额外启用 `run_shell`。
  *
  * 【定】新增任何一个都要过决 2 的两类标准之一，并重读
  * `fixedOverheadTokens` 基线 —— 工具数是随时可读的过拟合警报。
@@ -529,7 +498,9 @@ export class CommonVerifier implements VerificationPort {
     } else if (action.toolName === "edit_file" && before.content) {
       const updated = planEdit(before.content, input.old_string!, input.new_string!)?.updated;
       // 非唯一匹配没有可认领的目标。旧文件变成任意其他内容都应暂停核实。
-      if (updated !== undefined) expectedSha256 = sha256(Buffer.from(updated, "utf8"));
+      if (updated !== undefined && !textSizeRefusal(input.path!, Buffer.byteLength(updated))) {
+        expectedSha256 = sha256(Buffer.from(updated, "utf8"));
+      }
     } else if (action.toolName === "materialize_resource" &&
         (input.artifact_role === "DELIVERABLE" || input.artifact_role === "INTERMEDIATE")) {
       expectedSha256 = (await this.opts.resources?.getMetadata(input.ref!))?.contentHash;
@@ -667,8 +638,16 @@ async function snapshotFile(
       !isInsideWorkspace(ctx.workspaceRoot, target)) return undefined;
   try {
     // 离线时目标可能被换成管道或设备。不要在恢复回读时等待其他写入者。
-    if (!(await stat(target)).isFile()) return undefined;
-    const content = await readFileForVerification(target, ctx);
+    let content: Buffer;
+    if (action.toolName === "edit_file") {
+      const opened = await openTextSource(path, ctx, "read");
+      if ("error" in opened) return undefined;
+      content = opened.bytes;
+      await opened.handle.close();
+    } else {
+      if (!(await stat(target)).isFile()) return undefined;
+      content = await readFileForVerification(target, ctx);
+    }
     return { fingerprint: { exists: true, bytes: content.byteLength, sha256: sha256(content) }, content };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -690,11 +669,9 @@ async function verifyMaterialized(
   if (!outcome.artifact) return { ok: false, detail: "物化工具未声明 Artifact" };
   try {
     const disk = await readFile(resolveToolPath(ctx.workspaceRoot, path));
-    const expected =
-      typeof outcome.artifact.content === "string"
-        ? Buffer.from(outcome.artifact.content, "utf8")
-        : Buffer.from(outcome.artifact.content);
-    const ok = sha256(disk) === sha256(expected);
+    // 内容登记和结构检查各有哈希校验，动作复核只需比较磁盘与声明字节。
+    const expected = outcome.artifact.content;
+    const ok = disk.equals(typeof expected === "string" ? Buffer.from(expected, "utf8") : expected);
     return {
       ok,
       detail: ok ? "磁盘字节与物化 Resource 一致" : "磁盘字节与物化 Resource 不一致",

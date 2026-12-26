@@ -338,7 +338,9 @@ export async function persistProducedResources(
         throw new Error("Resource 元数据脱敏失败");
       }
       const metadata = {
-        mediaType: redMediaType.text.slice(0, 256),
+        // 索引是 Runtime 对其他资源的引用清单，外部工具提供的普通文本不能声明为该类型。
+        mediaType: redMediaType.text.split(";")[0] === "application/vnd.workagent.resource-index+jsonl"
+          ? "text/plain" : redMediaType.text.slice(0, 256),
         label: redLabel.text.slice(0, 500),
         ...(redFilename === undefined
           ? {}

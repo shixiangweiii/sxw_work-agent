@@ -68,7 +68,8 @@ export class StdinChannel {
   private readonly rl: Interface | undefined;
   private readonly out: NodeJS.WritableStream;
   /** 正在等一行输入的人。先到先得，最多一个。**分派只看它**，见文件头。 */
-  private waiter: ((line: string) => void) | undefined;
+  private waiter: ((line: string | undefined) => void) | undefined;
+  private closed = false;
 
   constructor(private readonly deps: StdinChannelDeps) {
     const input = deps.input ?? process.stdin;
@@ -81,6 +82,10 @@ export class StdinChannel {
       return;
     }
     this.rl = createInterface({ input, output: this.out });
+    this.rl.once("close", () => {
+      this.closed = true;
+      this.waiter?.(undefined);
+    });
     this.rl.on("line", (raw) => {
       const line = raw.trim();
       const w = this.waiter;
@@ -95,42 +100,34 @@ export class StdinChannel {
   }
 
   get isInteractive(): boolean {
-    return this.rl !== undefined;
+    return this.rl !== undefined && !this.closed;
   }
 
   /**
    * 等用户敲一行。
    *
-   * 返回 undefined 有两种情况，调用方都必须处理，**不得当成空串继续**：
-   *   · 无 TTY —— 这里根本没有人；
-   *   · signal 被 abort（Ctrl+C）—— 用户不想等了。
+   * 无人、EOF、已有等待者或被取消时返回 undefined，不能当作用户按下回车。
    *
    * 【定】接上 signal 是 U-2 的一半：在此之前 Ctrl+C 打不断审批等待，
    * 用户得再敲一次回车才轮得到取消生效。
    */
   async askLine(prompt: string, signal?: AbortSignal): Promise<string | undefined> {
-    if (!this.rl) return undefined;
+    if (!this.isInteractive || this.waiter) return undefined;
     if (signal?.aborted) return undefined;
 
-    this.out.write(prompt);
     return new Promise<string | undefined>((resolve) => {
       let settled = false;
       const done = (v: string | undefined): void => {
         if (settled) return;
         settled = true;
+        if (this.waiter === done) this.waiter = undefined;
         signal?.removeEventListener("abort", onAbort);
         resolve(v);
       };
-      const onAbort = (): void => {
-        // 【定】放弃等待时必须把 waiter 清掉，否则下一行会被这个
-        // 已经没人要的等待者吃掉，而插话就此静默消失。
-        if (this.waiter === handler) this.waiter = undefined;
-        done(undefined);
-      };
-      const handler = (line: string): void => done(line);
-
-      this.waiter = handler;
+      const onAbort = (): void => done(undefined);
+      this.waiter = done;
       signal?.addEventListener("abort", onAbort, { once: true });
+      this.out.write(prompt);
     });
   }
 

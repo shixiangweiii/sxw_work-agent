@@ -112,6 +112,7 @@ const READONLY_PROGRAMS = new Set([
  */
 const WRITE_OUTLET_FLAGS = new Map<string, ReadonlySet<string>>([
   ["diff", new Set(["--output"])],
+  ["file", new Set(["-C", "--compile"])],
 ]);
 
 export interface CommandAnalysis {
@@ -178,8 +179,13 @@ export function analyzeCommand(command: string): CommandAnalysis {
    */
   const writeFlags = WRITE_OUTLET_FLAGS.get(head);
   for (const tok of argv.slice(1)) {
-    const flag = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
-    if (writeFlags?.has(flag)) {
+    // 引号只影响 shell 分词，程序仍会收到去掉引号的选项。file 的短选项可以组合。
+    const arg = tok.replace(/["']/g, "");
+    const flag = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    // getopt_long 可能接受唯一前缀。只要是写选项的非空长前缀就交给审批。
+    const longPrefix = flag.startsWith("--") && flag.length > 2 &&
+      writeFlags && [...writeFlags].some((option) => option.startsWith(flag));
+    if (longPrefix || writeFlags?.has(flag) || (head === "file" && /^-[^-]*C/.test(flag))) {
       return { readOnly: false, programs, why: `参数 "${tok}" 是写出口 / 执行出口` };
     }
   }

@@ -41,6 +41,9 @@ async function main() {
   const workspaceRoot = resolve(values.workspace);
   const runId = asId<RunId>(values.run ?? "");
   const sequence = Number(values.at);
+  if ((command === "fork" || command === "show") && (!Number.isSafeInteger(sequence) || sequence < 1)) {
+    throw new Error("--at 必须是 list 列出的正整数序号。");
+  }
   const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
   if (command === "list") return print(await listPoints(workspaceRoot, runId));
   if (command === "show") return print(await inspectPoint(workspaceRoot, runId, sequence));

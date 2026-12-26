@@ -7,8 +7,9 @@ import { asId, readRunFacts, freezeWorkspace, type AgentSpecId, type RunEvent, t
 import { openDb, SqliteRunStore } from "@workagent/store-sqlite";
 import { startService, type RunningService } from "../../../workagent-service/src/server.js";
 import type { UiRunDetail, UiStateResponse, UiWorkspace } from "../../../web-api.js";
-import { DEFAULT_TOOLS, MEETING_AGENT } from "../compose.js";
+import { compose, DEFAULT_TOOLS, MEETING_AGENT } from "../compose.js";
 import { workspaceStorage } from "../paths.js";
+import { FileTraceSink, type TraceHeader } from "../trace/file-sink.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
 import { closeServer, startFakeProvider } from "./fixtures/fake-provider.js";
@@ -201,6 +202,32 @@ async function verifyCompiledHistory(id: string) {
   }
 }
 
+/** 保持 Web 进程不变，另开 CLI 装配和 SQLite 连接，续写同一条 Trace。 */
+async function appendCliSegment(rid: string) {
+  const history = service.host.history;
+  const header = history.traceLines(rid)[0] as TraceHeader;
+  const trace = new FileTraceSink(() => history.traceFileFor(rid),
+    () => ({ ...header, entry: "cli", startedAt: new Date().toISOString() }));
+  const cli = compose({
+    workspaceRoot, dbPath: workspaceStorage(workspaceRoot).dbPath, trace,
+    preparedEndpoint: loopbackModelCatalog(temp.root, "bailian", {
+      bailian: "http://127.0.0.1:1", deepseek: "http://127.0.0.1:1",
+    }).get("bailian"),
+    tools: DEFAULT_TOOLS.filter((tool) => tool.definition.name === "write_file"),
+    approvalDecider: async () => ({ approved: false }), modelPortOverride: new ScriptedModelPort([]),
+  });
+  try {
+    const id = asId<RunId>(rid);
+    const gen = cli.runtime.resume(id);
+    let result = await gen.next();
+    cli.runtime.cancel(id, "返回 Web 继续");
+    while (!result.done) result = await gen.next();
+    trace.finish({ ...result.value, finishedAt: new Date().toISOString() });
+  } finally {
+    cli.db.close();
+  }
+}
+
 async function verifyTabConflicts(id: string) {
   await service.close();
   service = await boot();
@@ -250,17 +277,50 @@ async function verifyTabConflicts(id: string) {
     !ignored.liveInThisProcess && fixture.turnsConsumed === 1,
   "E3 过期恢复保持原取消状态，不触发后续调用");
 
+  const resuming = service.host.resumeRun(rid);
+  service.host.cancel(rid);
+  const rejected = await resuming.then(() => false, (e) => e.message.includes("已取消恢复"));
+  const stopped = await waitForRun(rid, true);
+  // W01 将 cancel 中的 foreground.aborter.abort() 去掉，首个 await 期间的取消便无效。
+  verdict(rejected && !stopped.liveInThisProcess && stopped.status === "CANCELLED" &&
+    stopped.cursor === cancelled.cursor && fixture.turnsConsumed === 1 && !stopped.serviceError,
+    "W01 恢复预检期间取消，无额外事件、执行错误或模型请求");
   await mode("AUTO", "CONFIRM");
   await patch(id, { archived: true });
   const archived = await http(path + "/resume", {});
   const visibility = (await state()).conversations.find((c) => c.id === id);
   await patch(id, { archived: false });
+  const unarchived = await waitForRun(rid);
+  // R2-07 在 resumeRun 的 catch 中给旧记录设置 error，会污染已取消归档的详情。
+  verdict(archived.status === 409 && !unarchived.serviceError && !unarchived.liveInThisProcess &&
+    unarchived.cursor === stopped.cursor, "R2-07 归档拦截只拒绝本次请求，原记录不带服务错误");
+  await appendCliSegment(rid);
+  const middle = service.host.history.eventsFor(rid, stopped.cursor);
   const accepted = await http(path + "/resume", old);
   const resumed = await waitForRun(rid, true);
+  const replayed: number[] = [];
+  service.host.subscribe(rid, stopped.cursor, (event) => replayed.push(event.sequence))();
+  fact("CLI 续段 / Web 再恢复时回放", [middle.length, replayed.length]);
+  // R2-02 将 beginSegment 的 events 初值换成 this.runs.get(runId)?.events ?? []，中间段从快路径消失。
+  verdict(resumed.liveInThisProcess && middle.some((e) => e.type === "ResumeStarted") &&
+    replayed.length > middle.length && middle.every((e, i) => replayed[i] === e.sequence) &&
+    new Set(replayed).size === replayed.length, "R2-02 Web → CLI → Web 仍在执行时，旧游标回放包含完整中间段且无重号");
   const replay = await http(answerPath, decide);
   const second = resumed.pending[0];
+  let failedListener = 0;
+  let traced = false;
+  const unsubscribe = service.host.subscribe(rid, resumed.cursor, (event) => {
+    failedListener++;
+    traced = service.host.history.traceLines(rid).some((line) =>
+      (line as { sequence?: number }).sequence === event.sequence);
+    throw new Error("模拟订阅断开");
+  });
   await approve(second?.pendingId);
   const final = await waitForRun(rid);
+  unsubscribe();
+  // W02 将 Trace 写入挪到扇出后，监听回调看不到已提交事件。
+  verdict(failedListener === 1 && traced && final.status === "COMPLETED",
+    "W02 先写轨迹再通知订阅者，失败的监听器立即移除且不影响结算");
   fact("已归档恢复 / 取消归档后恢复 / 重放旧卡", [archived.status, accepted.status, replay.status]);
   // 注入 E4：删掉 RunHost.resumeRun 的 requireOpen。这里刻意用一条追问，执行 id 不等于对话 id。
   verdict(archived.status === 409 && visibility?.archived === true && visibility.status === "CANCELLED" &&
@@ -449,6 +509,11 @@ await runVerify(async () => {
   const projectRoot = join(temp.root, "资料文件夹");
   await http("/preferences", { theme: "dark", projectRoot }, "PUT");
   const invalidRoot = await http("/preferences", { theme: "light", projectRoot: "./private" }, "PUT");
+  const edits = service.host.conversations;
+  await Promise.all([edits.patch(id, { title: "待归档简报" }), edits.patch(id, { archived: true })]);
+  const merged = (await state()).conversations.find((c) => c.id === id);
+  // W05 去掉 patch 对最新 edits 的合并，归档会覆盖同一轮的改名。
+  verdict(merged?.title === "待归档简报" && merged.archived, "W05 并发改名和归档均生效");
   const changed = await patch(id, { title: "春季简报", archived: true });
   await service.close();
   await seedOlderCases(first.runId);

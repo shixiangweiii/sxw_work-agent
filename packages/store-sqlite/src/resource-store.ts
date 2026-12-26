@@ -5,7 +5,7 @@
  * 仍得到新的 `res_*`。文本分页是模型可见通道，完整字节读取只供本地物化。
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   MaterializableResource,
   ResourcePutInput,
@@ -16,7 +16,7 @@ import type {
 } from "@workagent/harness-runtime";
 import { MAX_RESOURCE_BYTES, imageDimensions, isModelImageMediaType } from "@workagent/harness-runtime";
 import type { Db } from "./db.js";
-import { inTransaction } from "./db.js";
+import { inTransaction, WorkspaceDb } from "./db.js";
 
 interface ResourceRow {
   ref: string;
@@ -34,6 +34,8 @@ type TextEvidence = Pick<ResourceReference, "ref" | "contentHash" | "sizeBytes">
 
 export class SqliteResourceStore implements ResourceStorePort {
   private static readonly MAX_PAGE_CHARS = 12_000;
+  // 只缓存上一次分页的已验文本和稀疏行号。每次仍从库确认 ref 归属和元数据。
+  private pageCache?: { hash: string; version: string; text: string; offsets: number[]; totalLines: number };
   private readonly childPrefix?: string;
 
   constructor(private readonly db: Db, childSpecId?: RunSpecId) {
@@ -93,7 +95,7 @@ export class SqliteResourceStore implements ResourceStorePort {
     }
 
     const contentHash = createHash("sha256").update(bytes).digest("hex");
-    const ref = `${this.childPrefix ?? "res_"}${contentHash.slice(0, 12)}_${Math.random().toString(36).slice(2, 8)}`;
+    const ref = `${this.childPrefix ?? "res_"}${randomUUID().replaceAll("-", "")}`;
     const createdAt = Date.now();
 
     inTransaction(this.db, () => {
@@ -146,8 +148,33 @@ export class SqliteResourceStore implements ResourceStorePort {
   }
 
   /** 还原文件前逐条预检，不在内存中保留整份历史。正式复制时仍须重新核对。 */
-  assertTextReferences(refs: Iterable<TextEvidence>) {
-    for (const ref of refs) this.checkedText(ref);
+  expandTextReferences(refs: Iterable<TextEvidence>) {
+    const all = new Map<string, TextEvidence>();
+    const include = (item: TextEvidence) => {
+      if (typeof item.ref !== "string" || typeof item.contentHash !== "string" ||
+          !Number.isSafeInteger(item.sizeBytes)) throw new Error("历史文本引用格式无效。");
+      const prior = all.get(item.ref);
+      if (prior && (prior.contentHash !== item.contentHash || prior.sizeBytes !== item.sizeBytes)) {
+        throw new Error("历史文本引用存在冲突。");
+      }
+      all.set(item.ref, { ref: item.ref, contentHash: item.contentHash, sizeBytes: item.sizeBytes });
+    };
+    for (const ref of refs) include(ref);
+    // 只解析运行时生成的有类型、版本和条数的 JSONL 索引。普通正文即便像引用也不可扩展。
+    for (const expected of all.values()) {
+      const row = this.checkedText(expected);
+      if (row.media_type.split(";")[0] !== "application/vnd.workagent.resource-index+jsonl") continue;
+      const lines = new TextDecoder("utf8", { fatal: true }).decode(row.content).split("\n");
+      const header = JSON.parse(lines[0]!);
+      if (header?.type !== "RESOURCE_REFERENCE_INDEX" || header.version !== 2 ||
+          header.resourceCount !== lines.length - 1) throw new Error("历史资源索引不完整。");
+      for (let index = 1; index < lines.length; index++) {
+        const item = JSON.parse(lines[index]!);
+        if (item?.kind === "text") include(item);
+        else if (item?.kind !== "image" && item?.kind !== "binary") throw new Error("历史索引条目无效。");
+      }
+    }
+    return all;
   }
 
   /** 新实验库只接收父回执明确列出的已脱敏文本。保留原 ref，绝不复制整个源库。 */
@@ -176,13 +203,25 @@ export class SqliteResourceStore implements ResourceStorePort {
     ref: string,
     opts?: { startLine?: number; limit?: number; lineOffset?: number; maxChars?: number },
   ): Promise<ResourceTextPage | undefined> {
-    const row = this.select(ref, true);
-    if (!row) return undefined;
-    if (row.kind !== "text") return undefined;
-
-    const content = Buffer.from(row.content!).toString("utf8");
-    const lines = content.split("\n");
-    const totalLines = lines.length;
+    const query = this.db instanceof WorkspaceDb
+      ? "SELECT data_version || '/' || revision AS version FROM pragma_data_version, temp.blob_revision"
+      : "SELECT data_version AS version FROM pragma_data_version";
+    const version = String(this.db.prepare(query).get()!.version);
+    const row = this.select(ref, false);
+    if (!row || row.kind !== "text") return undefined;
+    let cache = this.pageCache;
+    if (!cache || cache.hash !== row.content_hash || cache.version !== version) {
+      const bytes = this.select(ref, true);
+      if (!bytes?.content || bytes.content_hash !== row.content_hash) return undefined;
+      const text = Buffer.from(bytes.content.buffer, bytes.content.byteOffset, bytes.content.byteLength).toString("utf8");
+      const offsets = [0];
+      let totalLines = 1;
+      for (let pos = text.indexOf("\n"); pos >= 0; pos = text.indexOf("\n", pos + 1)) {
+        if (totalLines++ % 256 === 0) offsets.push(pos + 1);
+      }
+      cache = this.pageCache = { hash: row.content_hash, version, text, offsets, totalLines };
+    }
+    const { totalLines, offsets, text } = cache;
     const from = Math.max(0, Math.trunc((opts?.startLine ?? 1) - 1));
     const limit = Math.max(1, Math.trunc(opts?.limit ?? 2_000));
     const offset = Math.max(0, Math.trunc(opts?.lineOffset ?? 0));
@@ -205,8 +244,12 @@ export class SqliteResourceStore implements ResourceStorePort {
     let used = 0;
     let cursor = from;
     let cursorOffset = offset;
+    let start = offsets[Math.floor(from / 256)]!;
+    for (let i = 0; i < from % 256; i++) start = text.indexOf("\n", start) + 1;
     while (cursor < totalLines && out.length < limit) {
-      const line = lines[cursor]!;
+      const newline = cursor + 1 === totalLines ? -1 : text.indexOf("\n", start);
+      const line = text.slice(start, newline < 0 ? text.length : newline);
+      start = newline + 1;
       const piece = cursor === from ? line.slice(cursorOffset) : line;
       const cost = piece.length + (out.length > 0 ? 1 : 0);
       if (used + cost <= maxChars) {
@@ -218,13 +261,14 @@ export class SqliteResourceStore implements ResourceStorePort {
       }
       if (out.length > 0) break;
       const room = maxChars - used;
-      out.push(piece.slice(0, room));
+      const cut = /[\uD800-\uDBFF]/u.test(piece[room - 1]!) ? room - 1 : room;
+      out.push(piece.slice(0, cut));
       return {
         ...base,
         endLine: cursor + 1,
         truncated: true,
         nextStartLine: cursor + 1,
-        nextLineOffset: cursorOffset + room,
+        nextLineOffset: cursorOffset + cut,
         content: out.join("\n"),
       };
     }
@@ -298,7 +342,7 @@ export class SqliteResourceStore implements ResourceStorePort {
       if (row.content === undefined) {
         throw new Error(`RESOURCE_CONTENT_MISSING: ${ref} 有元数据但没有内容字节`);
       }
-      const bytes = Buffer.from(row.content);
+      const bytes = row.content;
       const actualHash = createHash("sha256").update(bytes).digest("hex");
       if (bytes.byteLength !== row.size_bytes || actualHash !== row.content_hash) {
         throw new Error(

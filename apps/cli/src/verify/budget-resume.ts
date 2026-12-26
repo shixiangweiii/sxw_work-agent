@@ -1,13 +1,14 @@
 /** 使用独立目录、SQLite、真实协议适配器和脚本化模型。所有写操作都限定在临时项目内。 */
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   BudgetDecisionConflict, CollectingTraceSink, DEFAULT_BUDGETS, readRunFacts,
-  type BudgetDecision, type RunBudgetPolicy, type RunBudgets, type RunEvent, type RunId, type StartResult,
+  type BudgetDecision, type ResumeOptions, type RunBudgetPolicy, type RunBudgets, type RunEvent, type RunId, type StartResult,
 } from "@workagent/harness-runtime";
+import { DEFAULT_EXECUTION, executionPlan } from "../execution-budgets.js";
 import { compose, DEFAULT_TOOLS } from "../compose.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict, type ScriptedTurn } from "./harness.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
@@ -91,12 +92,12 @@ async function checkpoints() {
   // 让授权记录写入失败，核对状态变更也在相同事务内回滚。
   one.db.exec(`CREATE TRIGGER reject_grant BEFORE INSERT ON transcript_entries
     WHEN json_extract(NEW.payload_json, '$.meta.metaKind') = 'BUDGET_DECISION'
-    BEGIN SELECT RAISE(ABORT, 'reject-grant'); END`);
+    BEGIN SELECT RAISE(ROLLBACK, 'reject-grant'); END`);
   const failed = await one.resume(id, extend).catch((e: Error) => e.message);
   one.db.exec("DROP TRIGGER reject_grant");
   const rolled = await one.inspect(id);
   fact("故障注入后状态 / 修订号", [rolled.status, rolled.budget.revision]);
-  // 注入 A2：SqliteTranscriptStore.append 的 inTransaction(this.db, write) 改成 write()。
+  // A2 改回无条件 ROLLBACK 会覆盖触发器已经回滚后的原始错误。
   verdict(typeof failed === "string" && failed.includes("reject-grant") && rolled.status === "BUDGET_REQUIRED" &&
     rolled.budget.checkpoint?.checkpointId === checkpointId && rolled.budget.revision === 0 && one.model.turnsConsumed === 1,
   "A2 授权写入失败时检查点仍在，运行状态与批准记录一起回滚");
@@ -238,6 +239,79 @@ async function summaryOnly() {
   "C3 无法证明上个进程是否发出总结请求时，不重复消费一次性授权");
 }
 
+async function deliveryClaims() {
+  section("认领前复核文件，执行权、撤回登记和终态必须一起生效");
+  for (const mode of ["STOP", "ABORT", "SUMMARY"] as const) {
+    const name = "withdraw-" + mode;
+    const first = open(name, [write("draft"), write("pending")]);
+    let id: RunId;
+    let options: ResumeOptions = {};
+    if (mode === "ABORT") {
+      // 第一份文件已交付。第二次写完但尚未核验时断开，离线改动触发人工核实。
+      const gen = first.runtime.start(first.makeRunSpec("复核已交付的第一份文件"));
+      let attempts = 0;
+      let event = await gen.next();
+      while (!event.done && !(event.value.type === "AttemptCompleted" && ++attempts === 2)) event = await gen.next();
+      if (event.done) throw new Error("未到第二次写入");
+      id = event.value.runId;
+      writeFileSync(join(first.workspaceRoot, "pending.txt"), "离线改动");
+    } else {
+      const paused = await first.start();
+      id = paused.id;
+      const budgetDecision = { checkpointId: paused.checkpointId, decision: mode };
+      if (mode === "STOP") options = { budgetDecision };
+      else await first.runtime.resume(id, { budgetDecision }).next(); // 授权已提交，访问模型前中断。
+    }
+    first.close();
+    const c = open(name, [end]);
+    if (mode === "ABORT") {
+      const pending = await c.resume(id);
+      if (pending.terminal.reason !== "RECOVERY_REQUIRED") throw new Error("未到核实检查点");
+      options = { recoveryDecision: "ABORT", recoveryCheckpointId: pending.terminal.recoveryCheckpointId };
+    }
+    const artifact = (await c.ports.artifacts.listByRun(id)).find((a) => a.path === "draft.txt")!;
+    const registered = async () => (await c.ports.artifacts.get(artifact.artifactId))?.verified;
+    const history = () => c.ports.transcript.readAll(id);
+    const before = await history();
+    const file = join(c.workspaceRoot, "draft.txt");
+    writeFileSync(file, "changed");
+    const cancel = new AbortController();
+    const check = c.ports.deliveryCheck!;
+    c.ports.deliveryCheck = async (record) => {
+      const ok = await check(record);
+      cancel.abort();
+      return ok;
+    };
+    const stopped = await drive(c.runtime.resume(id, { ...options, signal: cancel.signal }));
+    c.ports.deliveryCheck = check;
+    const retained = await registered() && (await history()).length === before.length;
+    fact(mode + " 预检取消后保留原登记和历史", retained);
+    // G1 在 prepareDeliveryWithdrawals 发现漂移后立即 markVerified(false)，取消也会污染旧登记。
+    verdict(stopped.terminal.reason === "ABORTED_TOOLS" && !!retained, "G1 " + mode + " 认领前取消不撤回登记");
+    if (options.budgetDecision) {
+      writeFileSync(file, "draft");
+      const retry = await c.resume(id, { checkpointId: options.budgetDecision.checkpointId, decision: "EXTEND" });
+      // G2 将文件复核的通过条件改成恒假，会让恢复原件后的交付也失效。
+      verdict(retry.outcome?.kind === "SUCCESS" && retry.outcome.deliveredArtifactIds.includes(artifact.artifactId) &&
+        await registered() === true, "G2 文件恢复后原检查点仍能继续，结算和交付登记一致");
+      continue;
+    }
+    c.db.exec(`CREATE TEMP TRIGGER reject_facts BEFORE INSERT ON transcript_entries
+      WHEN json_extract(NEW.payload_json, '$.meta.metaKind') = 'RUN_FACTS'
+      BEGIN SELECT RAISE(ABORT, 'reject-facts'); END`);
+    const rejected = await drive(c.runtime.resume(id, options)).then(() => false, (e: Error) => e.message.includes("reject-facts"));
+    c.db.exec("DROP TRIGGER reject_facts");
+    const rolledBack = rejected && await registered() && (await history()).length === before.length;
+    const retry = await drive(c.runtime.resume(id, options));
+    const latest = readRunFacts(await history())?.artifactChecks?.findLast((f) => f.artifactId === artifact.artifactId);
+    fact(mode + " 事务回滚 / 重试后登记及核验", [rolledBack, await registered(), latest?.ok]);
+    // G3 删去 SQLite 同事务的 withdraw.run，重试后失效事实与登记不一致。
+    verdict(!!rolledBack && latest?.ok === false && await registered() === false &&
+      retry.outcome?.deliveredArtifactIds.length === 0 && c.model.turnsConsumed === 0,
+    "G3 " + mode + " 结算写入失败一并回滚，重试时同步撤下失效交付");
+  }
+}
+
 async function clocksAndLongRuns() {
   section("D. 在途时限、长任务与保护条件");
   for (const total of [false, true]) {
@@ -316,7 +390,7 @@ async function ownership() {
   same.close();
   const taken = await sibling.resume(current.id).catch(() => undefined);
   fact("同 PID 活连接被拒 / 关闭后重开", [busy, taken?.terminal.reason]);
-  // 注入 E1：ownerAlive 同 PID 分支改为无条件 true，旧连接关闭后无法恢复。
+  // 注入 E1：WorkspaceDb.close 不释放执行段锁，旧连接关闭后无法恢复。
   verdict(busy && taken?.terminal.reason === "COMPLETED" && sibling.model.turnsConsumed === 1,
     "E1 同进程两个连接也互斥，连接关闭后可以接手");
 
@@ -364,7 +438,7 @@ async function ownership() {
   }
   const recovered = await parent.resume(paused.id).catch(() => undefined);
   fact("另一进程仍在 / 强制退出后恢复", [denied, recovered?.terminal.reason]);
-  // 注入 E4：ownerAlive 在 process.kill(pid, 0) 成功后返回 false，仍在运行时就能抢占。
+  // 注入 E4：ownerAlive 在文件锁仍被持有时返回 false，运行中也能抢占。
   verdict(denied && recovered?.terminal.reason === "COMPLETED" && parent.model.turnsConsumed === 2 &&
     (await parent.inspect(paused.id)).budget.revision === 1,
   "E4 子进程取得执行权时拒绝普通恢复，真实退出后可以接手且没有重复加额");
@@ -444,9 +518,17 @@ if (worker) {
   process.send!("held");
 } else await runVerify(async () => {
   banner("预算检查点与长任务", "限额改变后，能否安全延续同一份已核验的工作？");
+  const plan = executionPlan(DEFAULT_EXECUTION, {}, { onExhausted: "STOP" });
+  const selected = plan.select({}, { onExhausted: "ASK_USER" });
+  let rejected = false;
+  try { plan.select({}, { onExhausted: "invalid" as "STOP" }); } catch { rejected = true; }
+  // V-06 去掉 choice.onExhausted 的运行时检查，非法值会进入冻结配置。
+  verdict(rejected && selected.budgetPolicy.onExhausted === "ASK_USER" && plan.select().budgetPolicy.onExhausted === "STOP",
+    "V-06 单次预算耗尽策略优先且不改变默认值，非法枚举在创建前拒绝");
   await checkpoints();
   await simultaneous();
   await summaryOnly();
+  await deliveryClaims();
   await clocksAndLongRuns();
   await ownership();
   await boundaryCrashes();

@@ -107,6 +107,7 @@ export function autoGrantVerdict(
   opts: AutoGrantOptions = {},
 ): AutoGrantVerdict {
   const e = a.resolvedEffect;
+  if (e.humanApproval) return { ok: false, why: "此操作要求逐次人工确认" };
 
   // 断网的云命令仍须由执行器独立核对平台回显及写回路径。
   if (e.effectType === "EXECUTE" && e.scope.kind === "REMOTE_SANDBOX") {
@@ -127,11 +128,11 @@ export function autoGrantVerdict(
   }
   // 【定】执行前用 realpath 重新校验一次，与工具内部那道是同一个判定。
   // 授权是在「决定的那一刻」给的，而路径可能在那之后被换掉。
-  if (e.scope.kind === "FILE" || e.scope.kind === "DIRECTORY") {
-    const target = resolve(workspaceRoot, e.scope.value);
-    if (!isInsideWorkspace(workspaceRoot, target)) {
-      return { ok: false, why: `作用域 ${e.scope.value} 不在 workspace 内（realpath 后判定）` };
-    }
+  if (e.effectType !== "WRITE" || (e.scope.kind !== "FILE" && e.scope.kind !== "DIRECTORY")) {
+    return { ok: false, why: "仅自动放行工作区内的文件或目录写入，以及已确认隔离的云命令" };
+  }
+  if (e.riskFacts.includes("OUTSIDE_WORKSPACE") || !isInsideWorkspace(workspaceRoot, resolve(workspaceRoot, e.scope.value))) {
+    return { ok: false, why: `作用域 ${e.scope.value} 不在 workspace 内（realpath 后判定）` };
   }
   return { ok: true };
 }

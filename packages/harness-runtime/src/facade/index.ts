@@ -33,6 +33,7 @@ import type {
   ApprovalDecider,
   PreparedAction,
   ToolSnapshot,
+  ToolReceipt,
   VerificationResult,
 } from "../types/tool.js";
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
@@ -42,7 +43,7 @@ import type { ModelContent } from "../types/context.js";
 import { lastVisibleNote } from "../context/checkpoint.js";
 import { ProgressGuard, readProgressCheckpoint, summarizeBatch, type BatchPart } from "../loop/progress-guard.js";
 import { runLoop } from "../loop/run-loop.js";
-import { recheckDeliverables } from "../verification/recheck-deliverables.js";
+import { invalidateArtifact, prepareDeliveryWithdrawals } from "../verification/recheck-deliverables.js";
 import { settleWallOutcome, unresolvedVerifications } from "../verification/settle-outcome.js";
 import { delegationFacts, delegationGaps, projectFamilyUsage } from "../budget/delegation.js";
 import { RunInterrupts } from "../loop/interrupt/index.js";
@@ -73,7 +74,9 @@ export interface HarnessRuntimeDeps {
    */
   currentEndpointProfile: EndpointCapabilityProfile;
   /** 装配层检查本地工具能否按冻结契约恢复，必须在事件或状态落盘前完成。 */
-  assertResumeTools: (agent: RunSpec["agentSpec"]) => void;
+  assertResumeTools: (agent: RunSpec["agentSpec"]) => void | Promise<void>;
+  /** 新建时的外部依赖复核。异步 I/O 结束之前不占用数据库执行段。 */
+  assertStartTools?: () => Promise<void>;
   /**
    * 当前进程装配出来的执行特权档位（ADR-0012）。
    *
@@ -127,6 +130,8 @@ function recoveryBranch(def: ToolSnapshot["definition"] | undefined, facts: {
 }
 
 export interface ResumeOptions {
+  /** 仅约束认领前的预检。提交之后使用运行中的 cancel / pause 协议。 */
+  signal?: AbortSignal;
   /** 预算同意只授权额度；与工具审批及未知副作用核实完全分离。 */
   budgetDecision?: BudgetDecision;
   /**
@@ -170,6 +175,7 @@ export class HarnessRuntime {
     );
     const frozen = freezeRunSpec(spec);
     const budget = readBudgetState(frozen);
+    if (this.deps.assertStartTools) await this.deps.assertStartTools();
     const segment = await this.deps.ports.runs.createRun({
       runId,
       spec: frozen,
@@ -221,15 +227,8 @@ export class HarnessRuntime {
             ? "RUNNING"
             : undefined;
     if (!next) return;
-    try {
-      await this.setStatus(runId, next);
-    } catch {
-      /* 等待事件仍写入 Trace，审批结果与后续预算提交继续按实际状态校验。 */
-    }
-  }
-
-  private async setStatus(runId: RunId, status: RunStatus): Promise<void> {
-    await this.deps.ports.runs.setStatus(runId, status, this.deps.ports.clock.now());
+    // 预算与终态事务从 RUNNING 做 CAS。状态投影失败时须立即停下，不能带着旧状态执行工具。
+    await this.deps.ports.runs.setStatus(runId, next, this.deps.ports.clock.now());
   }
 
   /** 所有恢复校验都在取得执行权、写事件及发起外部操作前完成。 */
@@ -276,11 +275,12 @@ export class HarnessRuntime {
           `重跑终态 Run 会重复已经结算过的副作用。`,
       );
     }
-    this.deps.assertResumeTools(spec.agentSpec);
+    await this.deps.assertResumeTools(spec.agentSpec);
     return { spec, current };
   }
 
   async *resume(runId: RunId, opts: ResumeOptions = {}): AsyncGenerator<RunEvent, StartResult> {
+    if (opts.signal?.aborted) return { terminal: { reason: "ABORTED_TOOLS" } };
     if (isLocalStop(opts)) return yield* stopPausedRun(this.deps, runId, opts);
     const { spec, current } = await this.checkResume(runId, opts);
     const key = String(runId);
@@ -298,6 +298,8 @@ export class HarnessRuntime {
 
     try {
       const entries = await ports.transcript.readAll(runId);
+      // 从这里到普通认领、预算追加或人工核实的事务入口之间没有 await。
+      if (opts.signal?.aborted || interrupts.aborted) return { terminal: { reason: "ABORTED_TOOLS" } };
       const usedToolCallIds = priorToolCallIds(entries);
       const messages = rebuildFromEntries(entries);
       // 压缩后的消息窗口不一定包含上一次可见正文。交接从追加日志读取，避免工具轮冲掉它。
@@ -396,16 +398,19 @@ export class HarnessRuntime {
         yield await emit("BudgetExecutionResumed", { checkpointId: decision.checkpointId, revision: decision.revision });
       } else if (budget.summaryOnly) {
         // SUMMARY 授权已被消费。无法证明旧请求未发出，直接提交终态与交接，不重复调用。
-        await recheckDeliverables(runId, ports, artifactChecks);
+        const withdrawals = await prepareDeliveryWithdrawals(runId, ports, artifactChecks);
+        for (const check of withdrawals) artifactChecks.push(check);
         const terminal: Terminal = { reason: "BUDGET_EXHAUSTED" };
         const outcome = settleWallOutcome("BUDGET_EXHAUSTED", {
           verifications, recoveryItems, artifactChecks, completionSignals,
           delegatedGaps: delegationGaps(priorFacts.delegation?.collected, (await ports.runs.children(runId)).map((row) => row.runId)),
           summary: ["一次性总结已中断，不重复提交。", lastNote].filter(Boolean).join("\n"),
         });
+        if (opts.signal?.aborted || interrupts.aborted) return { terminal: { reason: "ABORTED_TOOLS" } };
         segment = await ports.transcript.beginBudgetSegment({
           runId, kind: "RUN_META", createdAt: ports.clock.now(), meta: { metaKind: "SUMMARY_INTERRUPTED" },
           pairedFacts: { ...snapshotFacts(), finalOutcome: outcome },
+          withdrawArtifacts: withdrawals,
           budgetTransition: { from: current, to: "FAILED", expectedSequence: lastSeq },
           cancelPendingChildren: true,
         });
@@ -418,7 +423,7 @@ export class HarnessRuntime {
           runId, kind: "RUN_META", createdAt: ports.clock.now(), meta: { metaKind: "BUDGET_SEGMENT_RESUMED" },
           // 被取消的上一段仍可回看。新段认领时同时清除当前结算，首个模型决策点不能沿用 CANCELLED。
           ...(interrupted || priorFacts.finalOutcome ? { pairedFacts: { ...priorFacts, finalOutcome: undefined } } : {}),
-          budgetTransition: { from: current, to: current === "CANCELLED" ? "RUNNING" : current, expectedSequence: lastSeq },
+          budgetTransition: { from: current, to: "RUNNING", expectedSequence: lastSeq },
         });
         lastSequence = segment.sequence;
       }
@@ -474,7 +479,8 @@ export class HarnessRuntime {
       let remaining = unpaired.length;
       let halt = entries.findLast((e) => e.message?.origin === "TOOL")?.meta?.haltBatch === true &&
         parts.length > 0;
-      const appendAndPush = async (content: ModelContent[], turn: number, part?: BatchPart): Promise<void> => {
+      const appendAndPush = async (branch: ResumeBranch, content: ModelContent[], turn: number, part?: BatchPart): Promise<void> => {
+        branchCounts[branch] = (branchCounts[branch] ?? 0) + 1;
         const message: ContextMessage = { role: "user", origin: "TOOL", turn, content };
         parts.push(part ?? {
           samples: [], waiting: false, aborted: false,
@@ -497,20 +503,42 @@ export class HarnessRuntime {
       const preFingerprints = readActionPreFingerprints(entries);
       const receipts = readReceipts(entries);
       const latestByTarget = new Map<string, string>();
+      const supersededArtifacts = new Set<string>();
       const calls = entries[batchStart]?.message?.content.filter((c) => c.type === "tool_call") ?? [];
-      for (const { toolCallId } of calls) {
-        const target = preFingerprints.get(toolCallId)?.targetId;
-        if (target) latestByTarget.set(target, toolCallId);
+      const paired = new Map(partial.flatMap((entry) => entry.message?.content.flatMap((c) =>
+        c.type === "tool_result" ? [[c.toolCallId, c] as const] : []) ?? []));
+      for (const call of unpaired.length ? calls : []) {
+        const { toolCallId } = call;
+        const pre = preFingerprints.get(toolCallId);
+        if (!pre?.targetId) continue;
+        const result = paired.get(toolCallId) ?? settled.get(toolCallId)?.result;
+        if (result?.isError) continue;
+        // 只有后项确已覆盖才能跳过前项。未结算的后项光有指纹不够，须先确认已达目标态。
+        if (!result && latestByTarget.has(pre.targetId)) {
+          const def = registry.get(call.name)?.definition;
+          if (!def?.recoveryObservation.observeBeforeRetry || interrupts.aborted) continue;
+          const observed = await this.observe(runId, def, { toolCallId, toolName: call.name, input: call.input },
+            interrupts.signal, spec.agentSpec.timezone, executionPrivilegeOf(spec.agentSpec), pre.fingerprint);
+          if (!observed?.effect.applied) continue;
+        }
+        latestByTarget.set(pre.targetId, toolCallId);
       }
       // 逐项配对期间可能多次重启。只复核目标的最后一次写入，已被同批后项取代的前态不能复写。
       const verifyCommittedWrite = async (u: UnpairedToolUse, oldArtifacts: string[] = []) => {
         const def = registry.get(u.toolName)?.definition;
         if (!def?.recoveryObservation.observeBeforeRetry) return true;
         const pre = preFingerprints.get(u.toolCallId);
-        if (pre?.targetId && latestByTarget.get(pre.targetId) !== u.toolCallId) return true;
+        const savedChecks = settled.get(u.toolCallId)?.artifactChecks ?? [];
+        const lastWrite = pre?.targetId && latestByTarget.get(pre.targetId);
+        if (lastWrite && lastWrite !== u.toolCallId) {
+          // 已确认被同批后项取代。若在补齐后项前取消，旧版不能交付，也不能算成离线损坏。
+          for (const id of oldArtifacts) supersededArtifacts.add(id);
+          for (const check of savedChecks) supersededArtifacts.add(check.artifactId);
+          return true;
+        }
         const check = await this.observe(runId, def, u, interrupts.signal, spec.agentSpec.timezone,
           executionPrivilegeOf(spec.agentSpec), pre?.fingerprint);
-        if (check?.effect.applied) return true;
+        if (interrupts.aborted || check?.effect.applied) return true;
         const actionId = check?.verification.actionId ?? asId<ActionId>(ports.ids.next("act"));
         const what = `${u.toolName} 已有执行记录，但目前无法确认目标仍与该版本一致`;
         recoveryItems.push({ what, actionId, blocksRun: true, sideEffectState: "UNKNOWN", toolCallId: u.toolCallId });
@@ -519,15 +547,20 @@ export class HarnessRuntime {
           id: "ver_" + actionId, actionId, mode: def.verification.mode, required: def.verification.requiredForSuccess,
           status: "SKIPPED", detail: what, at: ports.clock.now(),
         });
-        for (const id of oldArtifacts) {
-          const prior = artifactChecks.findLast((item) => item.artifactId === id);
-          if (prior?.ok) artifactChecks.push({ ...prior, ok: false, detail: what, at: ports.clock.now() });
+        // 中间配对的核验在累计事实中，尚未配对的核验只在 ACTION_SETTLED 中。
+        const ids = new Set([...oldArtifacts, ...savedChecks.map((item) => item.artifactId)]);
+        for (const id of ids) {
+          const prior = artifactChecks.findLast((item) => item.artifactId === id) ??
+            savedChecks.findLast((item) => item.artifactId === id);
+          if (prior?.ok) await invalidateArtifact(ports, artifactChecks, prior, what, "recovery-observation");
         }
         return false;
       };
       if (unpaired.length) {
         for (const entry of partial) {
+          if (interrupts.aborted) break;
           for (const c of entry.message?.content ?? []) {
+            if (interrupts.aborted) break;
             if (c.type !== "tool_result" || c.isError || recoveryItems.some((i) => i.toolCallId === c.toolCallId)) continue;
             const call = calls.find((item) => item.toolCallId === c.toolCallId);
             if (!call) throw new Error("恢复中间回执缺少原调用。");
@@ -536,6 +569,7 @@ export class HarnessRuntime {
           }
         }
       }
+      priorArtifactCount = artifactChecks.length;
       const approvals = new Map<string, string>();
       for (const { kind, meta } of entries) {
         if (kind === "ACTION_FACT" && meta?.metaKind === "ACTION_APPROVAL") {
@@ -543,9 +577,11 @@ export class HarnessRuntime {
         }
       }
       for (const u of unpaired) {
+        if (interrupts.aborted) break;
         const def = registry.get(u.toolName)?.definition;
         const pre = preFingerprints.get(u.toolCallId);
-        const receipt = receipts.get(u.toolCallId);
+        const recorded = receipts.get(u.toolCallId);
+        const receipt = recorded && "externalId" in recorded ? recorded : undefined;
         const saved = settled.get(u.toolCallId);
         const phase = approvals.get(u.toolCallId);
         const beforeExecution = phase === "ApprovalRequested" || phase === "ApprovalDecided";
@@ -555,19 +591,21 @@ export class HarnessRuntime {
           blocked: blocked() || halt, canObserve: typeof ports.verification.observePost === "function",
           hasFingerprint: pre !== undefined, hasReceipt: receipt !== undefined,
         });
-        branchCounts[branch] = (branchCounts[branch] ?? 0) + 1;
         yield await emit("ResumeUnpairedToolUse", {
           toolCallId: u.toolCallId, toolName: u.toolName, branch, hasPreFingerprint: pre !== undefined,
         });
 
+        if (interrupts.aborted) break;
         if (saved) {
-          if (!saved.result.isError && !await verifyCommittedWrite(u)) {
-            await appendAndPush([recoveryResult(u, "RECOVERY_REQUIRED")], turn);
+          const verified = saved.result.isError || await verifyCommittedWrite(u);
+          if (interrupts.aborted) break;
+          if (!verified) {
+            await appendAndPush(branch, [recoveryResult(u, "RECOVERY_REQUIRED")], turn);
             continue;
           }
           addEvidence(evidence, saved);
           halt ||= saved.halt;
-          await appendAndPush([saved.result], turn, saved.part);
+          await appendAndPush(branch, [saved.result], turn, saved.part);
           continue;
         }
         if (branch === "SKIPPED_BLOCKED") {
@@ -580,7 +618,7 @@ export class HarnessRuntime {
               status: "SKIPPED", unmetCause: "BLOCKED", detail: reason, at: ports.clock.now(),
             });
           }
-          await appendAndPush([{
+          await appendAndPush(branch, [{
             type: "tool_result", toolCallId: u.toolCallId, isError: true,
             content: JSON.stringify({ status: branch, reason, sideEffectState: "UNKNOWN" }),
           }], turn);
@@ -593,6 +631,7 @@ export class HarnessRuntime {
             runId, def, u, interrupts.signal, spec.agentSpec.timezone,
             executionPrivilegeOf(spec.agentSpec), receipt,
           ) : undefined;
+          if (interrupts.aborted) break;
           let result: ModelContent;
           if (receipt && observed?.verification.status === "PASSED") {
             verifications.push({ ...observed.verification, required: def.verification.requiredForSuccess });
@@ -613,7 +652,7 @@ export class HarnessRuntime {
             });
             result = recoveryResult(u, "RECOVERY_REQUIRED");
           }
-          await appendAndPush([result], turn, observed?.part);
+          await appendAndPush(branch, [result], turn, observed?.part);
           continue;
         }
         // 未登记的子工具只进入拒绝分支。与正常批次一样，不读取外部状态，也不调工具执行器。
@@ -632,7 +671,7 @@ export class HarnessRuntime {
             },
           );
           halt ||= !!def?.haltsBatchOnFailure && batch.results.some((c) => c.type === "tool_result" && c.isError);
-          await appendAndPush(batch.results, turn, summarizeBatch(batch, registry));
+          await appendAndPush(branch, batch.results, turn, summarizeBatch(batch, registry));
           continue;
         }
 
@@ -646,7 +685,9 @@ export class HarnessRuntime {
             spec.agentSpec.timezone,
             executionPrivilegeOf(spec.agentSpec),
             pre?.fingerprint,
+            recorded,
           );
+          if (interrupts.aborted) break;
           if (observed && observed.verification.status !== "SKIPPED") {
             verifications.push(observed.verification);
             const applied = observed.verification.status === "PASSED";
@@ -670,7 +711,7 @@ export class HarnessRuntime {
                 ...completionSignal, actionId: observed.verification.actionId, toolName: u.toolName, at: ports.clock.now(),
               });
             }
-            await appendAndPush(
+            await appendAndPush(branch,
               [
                 {
                   type: "tool_result",
@@ -702,7 +743,7 @@ export class HarnessRuntime {
             sideEffectState: "UNKNOWN",
             toolCallId: u.toolCallId,
           });
-          await appendAndPush([recoveryResult(u, "RECOVERY_REQUIRED")], turn);
+          await appendAndPush(branch, [recoveryResult(u, "RECOVERY_REQUIRED")], turn);
           continue;
         }
 
@@ -710,7 +751,7 @@ export class HarnessRuntime {
         const what = `${u.toolName} → ${branch === "UNKNOWN_TOOL" ? "冻结工具表未声明该工具" :
           def?.recoveryObservation.observeBeforeRetry ? "缺少执行前指纹或恢复观察器，未重放写入" : "非幂等且不可观察"}`;
         const actionId = asId<ActionId>(ports.ids.next("act"));
-        if (def?.recoveryObservation.observeBeforeRetry) {
+        if (def?.verification.requiredForSuccess) {
           verifications.push({
             id: "ver_" + actionId, actionId, mode: def.verification.mode, required: def.verification.requiredForSuccess,
             status: "SKIPPED", detail: what, at: ports.clock.now(),
@@ -724,9 +765,36 @@ export class HarnessRuntime {
         });
         // 配对仍然要补齐：transcript 里留一个无 result 的 tool_use，
         // 下次再 resume 就是一个失真的世界（不变量 8 不因阻塞而豁免）。
-        await appendAndPush([recoveryResult(u, branch)], turn);
+        await appendAndPush(branch, [recoveryResult(u, branch)], turn);
       }
 
+      // 取消只结束本段。保留尚未配对的调用，下一次恢复仍可观察，不能凭取消写入未知副作用。
+      if (remaining && interrupts.aborted) {
+        interrupts.interjections.accepting = false;
+        await interrupts.delegation?.close(interrupts.paused ? "PAUSE" : "STOP");
+        // 取消只投影仍可用的最终版本，不能在等待补配对时重新暴露同名的更早版本。
+        const latestChecks = new Map(artifactChecks.map((check) => [check.logicalId, check]));
+        const available = artifactChecks.filter((check) =>
+          !supersededArtifacts.has(latestChecks.get(check.logicalId)!.artifactId));
+        const withdrawals = interrupts.paused ? [] : await prepareDeliveryWithdrawals(runId, ports, available);
+        artifactChecks.push(...withdrawals);
+        const facts = snapshotFacts();
+        if (!interrupts.delegation) facts.budgetUsage = { ...facts.budgetUsage, activeWallClockMs: replayClock.read() };
+        const terminal: Terminal = { reason: "ABORTED_TOOLS" };
+        const outcome = settleWallOutcome("CANCELLED", {
+          ...evidence, artifactChecks: [...available, ...withdrawals], summary: lastNote,
+          delegatedGaps: delegationGaps(facts.delegation?.collected, (await ports.runs.children(runId)).map((r) => r.runId)),
+        });
+        if (!interrupts.paused) facts.finalOutcome = outcome;
+        lastSequence = await ports.transcript.append({
+          ...makeRunFactsEntry(runId, facts, ports.clock.now()),
+          withdrawArtifacts: withdrawals,
+          budgetTransition: { from: "RUNNING", to: interrupts.paused ? "PAUSED" : "CANCELLED" },
+        });
+        if (interrupts.paused) return { terminal: { reason: "PAUSED" } };
+        yield await emit("LoopTerminated", { terminal, outcome });
+        return { terminal, outcome };
+      }
       if (blocked()) await interrupts.delegation?.close("PAUSE");
       const facts = snapshotFacts();
       if (blocked()) interrupts.interjections.accepting = false;
@@ -771,10 +839,6 @@ export class HarnessRuntime {
         lastSequence = await ports.transcript.append({ runId, kind: "MESSAGE", message: notice, createdAt: ports.clock.now() });
         messages.push(notice);
       }
-      if (current === "PAUSED" || current === "WAITING_FOR_APPROVAL" || current === "WAITING_FOR_INTERACTION") {
-        await this.setStatus(runId, "RUNNING");
-      }
-
       const gen = runLoop({
         runId,
         spec,
@@ -822,6 +886,7 @@ export class HarnessRuntime {
     executionPrivilege: ExecutionPrivilege,
     /** 执行前的指纹（决 6）。相对操作（如 append）没有它就判不出发生没发生。 */
     preFingerprint?: unknown,
+    recoveryReceipt?: ToolReceipt,
   ): Promise<{ verification: VerificationResult; effect: ObservedEffect; part: BatchPart } | undefined> {
     try {
       const validation = validateAndNormalize(u.input, def.inputSchema, def.name);
@@ -848,6 +913,7 @@ export class HarnessRuntime {
       // 恢复回读同样可能遇到进程卡住或网络超时，沿用冻结的工具时限。
       const stepMs = def.timeoutPolicy.timeoutMs;
       const ctx: ToolExecutionContext = {
+        recoveryReceipt,
         signal: stepMs > 0 ? AbortSignal.any([signal, AbortSignal.timeout(stepMs)]) : signal,
         workspaceRoot: this.deps.workspaceRoot,
         onProgress: () => {},
@@ -857,17 +923,18 @@ export class HarnessRuntime {
       // 崩溃后没有正常工具结果。观察不出结论时必须保持未知，不能拿空结果跑普通核验。
       const observed = await this.deps.ports.verification.observePost?.(action, ctx, (preFingerprint ?? null) as JsonValue);
       if (!observed || ctx.signal.aborted) return undefined;
+      const required = def.verification.requiredForSuccess || !!observed.requiredForSuccess;
       return {
         effect: observed,
         part: {
           waiting: false, aborted: false, failed: !observed.applied,
-          requiredPassed: def.verification.requiredForSuccess && !!observed.applied,
+          requiredPassed: required && !!observed.applied,
           samples: [{ name: def.name, batchIndex: 0, input: action.inputDigest, effect: resolvedEffect.digest,
             ok: !!observed.applied, observation: undefined, external: false, plan: false }],
         },
         verification: {
           id: `ver_${actionId}`, actionId, at: now, mode: "REOBSERVE",
-          required: def.verification.requiredForSuccess,
+          required,
           status: observed.applied === null ? "SKIPPED" : observed.applied ? "PASSED" : "FAILED", detail: observed.detail,
           obligationKey: observed.applied ? obligationKey(def, u.input) : undefined,
         },
@@ -929,8 +996,7 @@ export class HarnessRuntime {
       const children = await ports.runs.children(runId);
       if (children.length) {
         const usage = await Promise.all(children.map(async (row) => {
-          const transcript = ports.transcript;
-          const child = readRunFacts(await (transcript.readForInspection?.(row.runId) ?? transcript.readAll(row.runId)));
+          const child = await ports.transcript.readRunSummary(row.runId);
           if (!child) throw new Error("缺少子任务的初始用量");
           return child.budgetUsage;
         }));
@@ -944,7 +1010,6 @@ export class HarnessRuntime {
 
     return {
       runId,
-      runSpecId: spec.id,
       recoveryCheckpointId: status === "RECOVERY_REQUIRED" ? facts?.recoveryCheckpointId : undefined,
       recoveryDecisions: readRecoveryDecisions(entries),
       jobs: this.interruptsByRun.get(String(runId))?.jobs.list() ?? [],
@@ -956,7 +1021,6 @@ export class HarnessRuntime {
       budgetUsage,
       budget: budgetSnapshot(readBudgetState(spec, entries), { budgetUsage, consecutiveFailures }, budgetAt),
       messageCount: messages.length,
-      inspectedAt,
       // 阶段 2 测量装置的对外出口（P1-2）。见 RunSnapshot 上的注释。
       resumeBranchCounts: { ...(facts?.resumeBranchCounts ?? {}) },
       unmetCauseCounts: tallyUnmetCauses(facts?.verifications ?? []),
@@ -967,7 +1031,7 @@ export class HarnessRuntime {
     return this.deps.ports.runs.children(parentRunId);
   }
 
-  /** 供 CLI 的 `--list-runs`。 */
+  /** 列出父任务，供运行时调用方检查。 */
   async list(limit?: number): Promise<RunListItem[]> {
     return this.deps.ports.runs.list(limit);
   }

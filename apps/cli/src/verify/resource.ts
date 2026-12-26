@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
+  ModelContent,
   RedactionPort,
   ResourceStorePort,
   RunEvent,
@@ -96,6 +97,15 @@ async function main(): Promise<void> {
     });
     const page = await resources.getTextPage(t1.ref);
     const rawText = await resources.readForMaterialization(t1.ref);
+    const replace = db.prepare("UPDATE resource_blobs SET content = ? WHERE content_hash = ?");
+    replace.run(Buffer.from(text.replace("第二", "第三")), t1.contentHash);
+    const rejected = await resources.getTextPage(t1.ref, { startLine: 2 }).then(
+      () => false, (err) => String(err).includes("RESOURCE_INTEGRITY_MISMATCH"),
+    );
+    replace.run(Buffer.from(text), t1.contentHash);
+    // A0 去掉分页版本中的 revision，单连接等长修改会错误命中上页缓存。
+    verdict(rejected && (await resources.getTextPage(t1.ref))?.content === text,
+      "A0 资源分页会识别同连接等长修改，恢复正确字节后可重新读取");
     const arbitrary = new Uint8Array([0, 255, 1, 2, 128, 10, 13, 42]);
     const binary = await resources.put({
       kind: "binary",
@@ -323,6 +333,21 @@ async function main(): Promise<void> {
       "多个单项低于 8k 的结果在累计超过 12k 时外置，且只外置按顺序越线的结果",
     );
 
+    const savedBatch: ModelContent[] = [];
+    const pageLimits: number[] = [];
+    const medium = "b".repeat(15_000);
+    const varied = await runAggregateBatch(ws.root, resources, {
+      markers: ["a".repeat(30_000), medium, "c"], length: 1, savedBatch, pageLimits,
+    });
+    const decisions = resultBudgets(varied.events);
+    fact("混合批分页额度 / 外置原因", [pageLimits, decisions.map((d) => d.reason)]);
+    // V-05 移除 saveStep 的实际可见量校正。第二项将按 2000 tokens 分页且提前外置。
+    verdict(decisions[0]?.externalized === true && pageLimits[1] === Math.floor((12_000 - decisions[0].visibleTokens) / 2) &&
+      savedBatch[1]?.type === "tool_result" && savedBatch[1].content === medium &&
+      visibleTexts(varied.results)[1] === medium && decisions[1]?.reason === "INLINE" &&
+      decisions.every((d) => !d.externalized || d.reason !== "INLINE"),
+      "V-05 超大、适中和小结果同批时，逐项结算、分页提示与最终内联决定一致");
+
     section("E2. 接近上下文硬限时，计入预览与引用后的完整回执仍须收紧");
     const one = { contextHeadroomTokens: 795 - 250, markers: ["a"], length: 16_569 };
     const narrow = await runAggregateBatch(ws.root, resources, one);
@@ -411,7 +436,8 @@ async function main(): Promise<void> {
     "每个回执区分单批、上下文余量与外置失败，事件不附带原文、引用或异常内容");
 
     section("F. ResourceRefs 元数据本身超限时形成可恢复索引");
-    const many = await runManyResourcesBatch(ws.root, resources);
+    const saved: ModelContent[] = [];
+    const many = await runManyResourcesBatch(ws.root, resources, undefined, saved);
     const manyResult = many.results[0];
     const indexedEvent = many.events.find(
       (event) => event.type === "ToolResourceRefsExternalized",
@@ -437,6 +463,23 @@ async function main(): Promise<void> {
       ? await readAllResourcePages(indexRef, ws.root, resources)
       : undefined;
     const indexLines = indexRead?.lines ?? [];
+    const receipt = saved[0];
+    const index = receipt?.type === "tool_result" ? receipt.resourceRefs?.[0] : undefined;
+    // T08 取消索引缓存的复用，逐项结算和批末就会生成两个不同的 ref。
+    fact("逐项结算与最终索引是否相同", index?.ref === indexRef);
+    verdict(index?.ref === indexRef && receipt?.type === "tool_result" && receipt.resourceRefs?.length === 1,
+      "T08 大量附属引用在逐项结算中已打包，批末沿用同一索引");
+    if (index) {
+      const imported = resources.expandTextReferences([index]);
+      using fork = openDb({ path: ":memory:" });
+      const branch = new SqliteResourceStore(fork);
+      branch.importTextReferences(resources, [...imported.values()]);
+      const body = JSON.parse(indexLines.at(-1)!);
+      const binary = JSON.parse(indexLines[1]!);
+      // P05 忽略索引成员时，索引自身可读但其所指的工具正文丢失。
+      verdict(imported.size === 2 && !!(await branch.getTextPage(body.ref))?.content.includes("OK") &&
+        !await branch.getMetadata(binary.ref), "P05 分支包含索引底层文本，排除二进制附件");
+    }
     let indexHeader: { type?: string; resourceCount?: number } | undefined;
     const recoveredLabels: string[] = [];
     let unparsableLines = 0;
@@ -663,6 +706,7 @@ async function runManyResourcesBatch(
   workspaceRoot: string,
   resources: SqliteResourceStore,
   contextHeadroomTokens?: number,
+  saved?: ModelContent[],
 ): Promise<Awaited<ReturnType<typeof drainBatch>>> {
   const snapshot: ToolSnapshot = {
     toolId: asId("tool_many_resources_fixture"),
@@ -684,7 +728,7 @@ async function runManyResourcesBatch(
         },
       },
       redaction: { profile: "STANDARD" },
-      idempotency: { isIdempotent: true, isReadOnly: true },
+      idempotency: { isIdempotent: !saved, isReadOnly: true },
       timeoutPolicy: { timeoutMs: 10_000 },
       progressReporting: { mode: "NONE" },
       verification: { mode: "NONE", requiredForSuccess: false },
@@ -693,10 +737,12 @@ async function runManyResourcesBatch(
   };
   return drainBatch(
     executeBatch(
-      [{ toolCallId: "many_1", name: "many_resources_fixture", input: {} }],
+      [{ toolCallId: "many_1", name: "many_resources_fixture", input: {} },
+        ...(saved ? [{ toolCallId: "many_2", name: "many_resources_fixture", input: {} }] : [])],
       {
         runId: asId("run_many_resources"),
         contextHeadroomTokens,
+        recordSettlement: async (_, outcome) => { saved?.push(...outcome.results); },
         invocationId: "inv_many_resources",
         registry: new ToolRegistry([snapshot]),
         tools: {
@@ -874,7 +920,10 @@ function visibleTexts(results: Awaited<ReturnType<typeof drainBatch>>["results"]
 async function runAggregateBatch(
   workspaceRoot: string,
   resources: ResourceStorePort,
-  options: { contextHeadroomTokens?: number; markers?: string[]; length?: number } = {},
+  options: {
+    contextHeadroomTokens?: number; markers?: string[]; length?: number;
+    savedBatch?: ModelContent[]; pageLimits?: number[];
+  } = {},
 ): Promise<{ events: RunEvent[]; results: Awaited<ReturnType<typeof drainBatch>>["results"] }> {
   const snapshot: ToolSnapshot = {
     toolId: asId("tool_resource_batch_fixture"),
@@ -901,7 +950,7 @@ async function runAggregateBatch(
         },
       },
       redaction: { profile: "STANDARD" },
-      idempotency: { isIdempotent: true, isReadOnly: true },
+      idempotency: { isIdempotent: !options.savedBatch, isReadOnly: true },
       timeoutPolicy: { timeoutMs: 10_000 },
       progressReporting: { mode: "NONE" },
       verification: { mode: "NONE", requiredForSuccess: false },
@@ -919,14 +968,17 @@ async function runAggregateBatch(
       contextHeadroomTokens: options.contextHeadroomTokens,
       invocationId: "inv_resource_aggregate",
       registry: new ToolRegistry([snapshot]),
+      recordSettlement: async (_, outcome) => { options.savedBatch?.push(...outcome.results); },
       tools: {
-        execute: async (action) => ({
-          ok: true,
-          output: String(
-            (action.normalizedInput as Record<string, unknown>)["marker"] ?? "x",
-          ).repeat(options.length ?? 11_000),
-          sideEffectState: "NO_EFFECT" as const,
-        }),
+        execute: async (action, ctx) => {
+          options.pageLimits?.push(ctx.inlineResultLimitTokens ?? Infinity);
+          return {
+            ok: true,
+            output: String((action.normalizedInput as Record<string, unknown>)["marker"] ?? "x")
+              .repeat(options.length ?? 11_000),
+            sideEffectState: "NO_EFFECT" as const,
+          };
+        },
       },
       effects: new DeclarativeEffectResolver(),
       redaction: identityRedaction,

@@ -28,6 +28,9 @@ async function crash(name: string, calls: Call[], opts: {
   killDuringRecovery?: boolean;
   continueAfterConflict?: boolean;
   disableObservation?: boolean;
+  interruptObservation?: boolean;
+  cancelBeforeSecondPair?: boolean;
+  changeOnSecondAttempt?: string;
 } = {}) {
   const tmp = tempWorkspace();
   const workspace = join(tmp.root, "workspace");
@@ -51,7 +54,7 @@ async function crash(name: string, calls: Call[], opts: {
     const toolCalls = calls.map((call, i) => ({ ...call, toolCallId: "call_" + i }));
     const segment = { workerPath, dbPath, workspace, script: [{ text: "开始", toolCalls }, end] };
     const first = runSegment({
-      ...segment, mode: "start",
+      ...segment, mode: "start", changeOnSecondAttempt: opts.changeOnSecondAttempt,
       killAt: opts.killAt ?? "AttemptCompleted", disableObservation: opts.disableObservation,
     });
     if (!first.killed || !first.runId) throw new Error(name + " 未到达指定崩溃点 " + (first.error ?? first.stdout));
@@ -75,6 +78,36 @@ async function crash(name: string, calls: Call[], opts: {
       approvalDecider: async () => ({ approved: true }),
     });
     try {
+      if (opts.cancelBeforeSecondPair) {
+        const recovery = c.runtime.resume(runId);
+        let step = await recovery.next();
+        while (!step.done) {
+          if (step.value.type === "ResumeUnpairedToolUse" && step.value.payload.toolCallId === "call_1") {
+            c.runtime.cancel(runId, "第二项配对前取消");
+          }
+          step = await recovery.next();
+        }
+        if (step.value.outcome?.kind !== "CANCELLED" || step.value.outcome.deliveredArtifactIds.length) {
+          throw new Error("取消时不能交付已被同批后项覆盖的文件");
+        }
+      }
+      if (opts.interruptObservation) {
+        const observe = c.ports.verification.observePost;
+        c.ports.verification.observePost = async () => {
+          c.runtime.cancel(runId, "观察中取消");
+          return undefined;
+        };
+        const cancelled = c.runtime.resume(runId);
+        let step = await cancelled.next();
+        while (!step.done) step = await cancelled.next();
+        const waiting = findUnpairedToolUses(await c.ports.transcript.rebuildMessages(runId)).length;
+        c.ports.verification.observePost = observe;
+        const facts = readRunFacts(await c.ports.transcript.readAll(runId));
+        fact("观察被中断 / 剩余未配对", [step.value.terminal.reason, waiting]);
+        // P04 删除观察返回后的中断检查，会把未配对项永久写成 RECOVERY_REQUIRED。
+        verdict(step.value.outcome?.kind === "CANCELLED" && waiting === 1 && !facts?.recoveryItems.length,
+          "P04 中断后保留未观察的写入，下一段可重新观察");
+      }
       const gen = c.runtime.resume(runId);
       let step = await gen.next();
       while (!step.done) step = await gen.next();
@@ -207,7 +240,7 @@ async function main() {
   "F3 删除和无关改动须暂停，原换行和精确替换结果都匹配时才认领");
 
   section("B. 交付核验与同批顺序");
-  const prior = await crash("前态也等于目标", [write("同文", "DELIVERABLE")], { before: "同文" });
+  const prior = await crash("前态也等于目标", [write("同文", "DELIVERABLE")], { before: "同文", interruptObservation: true });
   const undeclared = await crash("未声明产物", [write("草稿")]);
   // 反例 F4：facade 观察分支去掉 completionSignals.push。
   verdict(prior.observed && prior.artifacts.length === 1 && prior.artifacts[0]?.verified === true &&
@@ -238,6 +271,20 @@ async function main() {
   verdict(twice.blocked && noDelivery(twice.continued),
     "F9 二次恢复仍须暂停核实已配对前项，继续后不交付过期版本");
 
+  const withdrawn = [stale, twice].map(({ artifacts, facts }) =>
+    artifacts.length === 1 && artifacts[0]?.verified === false &&
+    facts.artifactChecks?.findLast((check) => check.artifactId === artifacts[0]?.artifactId)?.ok === false);
+  fact("待配对 / 部分配对的登记与核验均已撤回", withdrawn);
+  // V-04 去掉 verifyCommittedWrite 对 invalidateArtifact 的调用，登记表仍显示已通过。
+  verdict(withdrawn.every(Boolean), "V-04 恢复时撤下的两类交付物在 SQLite 登记和最新核验中均失效");
+
+  const failedEdit = await crash("同目标编辑失败后修改第一版", [
+    write("旧", "DELIVERABLE"), edit, { name: "list_dir", input: { path: "." } },
+  ], { killAt: "AttemptStarted#3", changeOnSecondAttempt: path, offline: "离线修改" });
+  // P03 去掉 latestByTarget 的 isError 过滤，前项将被失败的编辑遮住。
+  verdict(failedEdit.atCrash?.toString() === "并发修改" && failedEdit.blocked && failedEdit.facts.recoveryItems.some((r) => r.toolCallId === "call_0"),
+    "P03 后项编辑失败不能遮住此前成功的写入");
+
   const batch = await crash("同批两次覆盖", [write("第一版", "INTERMEDIATE"), write("最终版", "DELIVERABLE")],
     { killAt: "AttemptCompleted#2" });
   // 反例 F6：丢弃已结算的前项，再按第一版预期内容观察，后项就会被冲突拦截。
@@ -246,13 +293,22 @@ async function main() {
     batch.outcome.deliveredArtifactIds.length === 1 && batch.facts.artifactChecks?.length === 2,
   "F6 前项复用已结算事实，后项按最终内容独立核实，不回退文件或重复登记");
 
+  const resumedBatch = await crash("同批两版交付，恢复第二项时取消再继续",
+    [write("初版", "DELIVERABLE"), write("终版", "DELIVERABLE")],
+    { killAt: "AttemptCompleted#2", cancelBeforeSecondPair: true });
+  // F19 将取消时的 available 改回全部 artifactChecks，会把已被取代的初版误判成损坏。
+  verdict(resumedBatch.outcome?.kind === "SUCCESS" && resumedBatch.outcome.deliveredArtifactIds.length === 1 &&
+    resumedBatch.after?.toString() === "终版" && resumedBatch.facts.artifactChecks?.every((check) => check.ok) === true,
+    "F19 中途取消不会把同批覆盖记作损坏，接续只交付终版");
+
   section("C. 收尾前再次核实交付版本");
   const changedAfterRegistration = await crash("交付登记后同批编辑", [write("First", "DELIVERABLE"),
     { name: "edit_file", input: { path, old_string: "First", new_string: "Other" } }], { killAt: "AttemptCompleted#2" });
   const checks = changedAfterRegistration.facts.artifactChecks ?? [];
+  // F10 去掉 recheckDeliverables 的 markVerified 会让登记状态仍为通过。
   // F10 去掉 diskDeliveryCheck 中的 SHA-256 比较，文件长度相同会被误判为相同内容。
   verdict(changedAfterRegistration.after?.toString() === "Other" && noDelivery(changedAfterRegistration.outcome) &&
-    checks[0]?.ok === true && checks.at(-1)?.ok === false && checks[0].artifactId === checks.at(-1)?.artifactId,
+    changedAfterRegistration.artifacts[0]?.verified === false && checks[0]?.ok === true && checks.at(-1)?.ok === false && checks[0].artifactId === checks.at(-1)?.artifactId,
   "F10 同长度改写保留原核验，收尾另记失效，不交付旧版 ID");
 
   const original = await replaceBeforeDelivery("原件");

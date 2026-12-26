@@ -4,9 +4,8 @@
  * 不做它会怎样？只冻结正文会让同一 Run 在恢复后悄悄使用替换过的脚本。
  */
 import { createHash } from "node:crypto";
-import {
-  closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync,
-} from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import {
@@ -73,31 +72,26 @@ function parseManifest(bytes: Buffer, dirName: string, port: RedactionPort) {
 }
 
 function allowed(path: string): boolean {
-  return !checkReadAllowed(path) && !checkReadAllowed(path.normalize("NFKC").toLowerCase());
+  return !checkReadAllowed(path);
 }
 
-function rootPath(root: string) {
+async function rootPath(root: string) {
   try {
     const path = resolve(root);
     // 保留 macOS /tmp → /private/tmp 等父路径别名，只信任用户选定的实际根。
-    const real = realpathSync.native(path);
-    if (root.trim() && allowed(path) && allowed(real) && lstatSync(path).isDirectory()) return real;
+    const real = await realpath(path);
+    if (root.trim() && allowed(path) && allowed(real) && (await lstat(path)).isDirectory()) return real;
   } catch { /* 不暴露主机路径 */ }
   throw new SkillError("技能根目录不可读、受保护或不是普通目录");
 }
 
-// readdirSync 会在判断超限前把整棵大目录读进内存。
-function entries(path: string, limit: number): string[] {
-  check(lstatSync(path).isDirectory() && realpathSync.native(path) === path, "技能目录不可含链接");
-  const dir = opendirSync(path);
+// 限量遍历，目录超出上限时立即关闭，避免一次读入全部名称。
+async function entries(path: string, limit: number): Promise<string[]> {
+  check((await lstat(path)).isDirectory() && await realpath(path) === path, "技能目录不可含链接");
   const names: string[] = [];
-  try {
-    for (let entry; (entry = dir.readSync());) {
-      check(names.length < limit, "目录条目超限");
-      names.push(entry.name);
-    }
-  } finally {
-    dir.closeSync();
+  for await (const entry of await opendir(path)) {
+    check(names.length < limit, "目录条目超限");
+    names.push(entry.name);
   }
   return names.sort();
 }
@@ -107,87 +101,113 @@ function scanBudget(): ScanBudget {
   return { entries: 4_096, bytes: 64 * 1024 * 1024 };
 }
 
-function readBounded(path: string, limit: number) {
-  const stat = lstatSync(path);
-  check(stat.isFile() && stat.nlink === 1 && realpathSync.native(path) === path, "仅允许单链接普通文件");
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+type CachedFile = { identity: string; hash: string; manifest?: ReturnType<typeof parseManifest> };
+type FileHashes = Map<string, CachedFile>;
+
+function identity(info: BigIntStats) {
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join("/");
+}
+
+async function readBounded(path: string, info: BigIntStats) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const before = fstatSync(fd);
-    check(before.isFile() && before.nlink === 1 && before.ino === stat.ino && before.dev === stat.dev &&
-      realpathSync.native(path) === path, "文件已被替换");
-    check(before.size <= limit, "技能文件或扫描总量超限");
-    const bytes = Buffer.alloc(before.size);
+    const before = await file.stat({ bigint: true });
+    check(before.isFile() && before.nlink === 1n && identity(before) === identity(info) &&
+      await realpath(path) === path, "文件已被替换");
+    const bytes = Buffer.alloc(Number(before.size));
     let offset = 0;
     while (offset < bytes.length) {
-      const count = readSync(fd, bytes, offset, bytes.length - offset, null);
-      check(count, "文件读取不完整");
-      offset += count;
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, null);
+      check(bytesRead, "文件读取不完整");
+      offset += bytesRead;
     }
-    const after = fstatSync(fd);
-    check(after.size === before.size && after.ctimeMs === before.ctimeMs, "读取时文件发生变化");
-    return bytes;
+    const after = await file.stat({ bigint: true });
+    check(after.nlink === 1n && identity(after) === identity(before) &&
+      identity(await lstat(path, { bigint: true })) === identity(after), "读取时文件发生变化");
+    return { bytes, identity: identity(after) };
   } finally {
-    closeSync(fd);
+    await file.close();
   }
 }
 
-function inspect(dir: string, port: RedactionPort, budget: ScanBudget, wanted?: string) {
+async function inspect(dir: string, port: RedactionPort, budget: ScanBudget, wanted?: string, prior?: FileHashes) {
   check(allowed(dir), "技能目录受保护");
   let remaining = 512;
-  function children(path: string) {
-    const result = entries(path, Math.min(remaining, budget.entries));
+  async function children(path: string) {
+    const result = await entries(path, Math.min(remaining, budget.entries));
     remaining -= result.length;
     budget.entries -= result.length;
     return result;
   }
-  const names = children(dir);
+  const names = await children(dir);
   if (!names.includes("SKILL.md")) return;
   let bytesLeft = 16 * 1024 * 1024;
   const hashes: [string, string][] = [];
+  const files: FileHashes = new Map();
   const resources: string[] = [];
   let requested: Buffer | undefined;
-  function load(path: string, limit: number) {
-    const bytes = readBounded(join(dir, path), Math.min(limit, bytesLeft, budget.bytes));
-    budget.bytes -= bytes.length;
-    bytesLeft -= bytes.length;
-    hashes.push([path, createHash("sha256").update(bytes).digest("hex")]);
-    return bytes;
+  async function load(path: string, info: BigIntStats, limit: number) {
+    const full = join(dir, path);
+    check(info.isFile() && info.nlink === 1n && await realpath(full) === full, "仅允许单链接普通文件");
+    const size = Number(info.size);
+    check(size <= Math.min(limit, bytesLeft, budget.bytes), "技能文件或扫描总量超限");
+    budget.bytes -= size;
+    bytesLeft -= size;
+    const old = prior?.get(path);
+    let record: CachedFile;
+    // 返回给模型的目标始终重读并验摘要。清单解析结果与其他资源的摘要只在身份未变时复用。
+    if (path !== wanted && old?.identity === identity(info)) {
+      record = old;
+      files.set(path, record);
+    } else {
+      const safeBefore = BigInt(Date.now() - 1_000) * 1_000_000n;
+      const opened = await readBounded(full, info);
+      record = { identity: opened.identity, hash: createHash("sha256").update(opened.bytes).digest("hex") };
+      if (path === "SKILL.md") record.manifest = parseManifest(opened.bytes, basename(dir), port);
+      else if (path === wanted) requested = opened.bytes;
+      // 同一粗粒度时钟刻度内的等长覆写可能看不出元数据变化，近期文件不进入缓存。
+      if (info.mtimeNs < safeBefore && info.ctimeNs < safeBefore) files.set(path, record);
+    }
+    hashes.push([path, record.hash]);
+    return record;
   }
-  const { meta, ignoredMetadata, instructions } = parseManifest(load("SKILL.md", 128 * 1024), basename(dir), port);
-  function walk(prefix: string, items: string[], depth: number) {
+  const manifest = await load("SKILL.md", await lstat(join(dir, "SKILL.md"), { bigint: true }), 128 * 1024);
+  const { meta, ignoredMetadata, instructions } = manifest.manifest!;
+  async function walk(prefix: string, items: string[], depth: number): Promise<void> {
     for (const child of items) {
       const path = prefix + child;
       if (path === "SKILL.md") continue;
       const full = join(dir, path);
       check(!/[\\:\p{Cc}\uFFFD]/u.test(child) && allowed(full) && redact(path, port) === path, "资源路径无效或受保护");
-      if (lstatSync(full).isDirectory()) {
+      const info = await lstat(full, { bigint: true });
+      if (info.isDirectory()) {
         check(depth < 8, "资源目录超过 8 层");
-        walk(path + "/", children(full), depth + 1);
+        await walk(path + "/", await children(full), depth + 1);
       } else {
-        const bytes = load(path, MAX_RESOURCE_BYTES);
+        await load(path, info, MAX_RESOURCE_BYTES);
         resources.push(path);
-        // wanted 只作精确相等判断，绝不用于拼接文件系统路径。
-        if (path === wanted) requested = bytes;
       }
     }
   }
-  walk("", names, 0);
+  await walk("", names, 0);
   const digest = createHash("sha256").update(JSON.stringify([dir, hashes])).digest("hex");
   const snapshot: SkillSnapshot = { ...meta, digest };
   const text = JSON.stringify({ name: meta.name, compatibility: meta.compatibility, instructions, resources });
   check(text.length <= 32_000, "技能正文和资源清单超过 32000 字符，请拆分");
-  return { snapshot, text, requested, ignoredMetadata };
+  return { snapshot, text, requested, ignoredMetadata, files };
 }
 
-function scan(root: string, port: RedactionPort) {
-  const byName = new Map<string, { dir: string; snapshot: SkillSnapshot }>();
+type Package = { dir: string; snapshot: SkillSnapshot; text: string; files: FileHashes };
+
+async function scan(root: string, port: RedactionPort, prior?: ReadonlyMap<string, Package>) {
+  const byName = new Map<string, Package>();
   const notices: { text: string; detail?: string }[] = [];
   const budget = scanBudget();
   let descriptionChars = 0;
   let ignored = 0;
   let names: string[];
   try {
-    names = entries(root, 512);
+    names = await entries(root, 512);
   } catch {
     throw new SkillError("技能根目录不可读或条目超过 512 个");
   }
@@ -196,15 +216,16 @@ function scan(root: string, port: RedactionPort) {
     const dir = join(root, name);
     let label = "（目录名异常）";
     try {
-      if (lstatSync(dir).isFile()) continue;
+      if ((await lstat(dir)).isFile()) continue;
       if (/^[\p{L}\p{N}_-]{1,64}$/u.test(name)) label = redact(name, port);
-      const pkg = inspect(dir, port, budget);
+      const old = prior?.get(name.normalize("NFKC"));
+      const pkg = await inspect(dir, port, budget, undefined, old?.dir === dir ? old.files : undefined);
       if (!pkg) continue;
       const { snapshot } = pkg;
       check(!byName.has(snapshot.name), "名称规范化后重复，保留排序靠前的包");
       check(byName.size < 64 && descriptionChars + snapshot.description.length <= 16_000, "技能目录上下文预算不足");
       descriptionChars += snapshot.description.length;
-      byName.set(snapshot.name, { dir, snapshot });
+      byName.set(snapshot.name, { dir, snapshot, text: pkg.text, files: pkg.files });
       if (pkg.ignoredMetadata) ignored++;
     } catch (error) {
       const reason = error instanceof SkillError ? error.message : "无法安全读取或解析";
@@ -215,9 +236,9 @@ function scan(root: string, port: RedactionPort) {
   return { byName, notices };
 }
 
-export function discoverSkills(root: string, redaction: RedactionPort) {
-  const base = rootPath(root);
-  const { byName, notices } = scan(base, redaction);
+export async function discoverSkills(root: string, redaction: RedactionPort) {
+  const base = await rootPath(root);
+  const { byName, notices } = await scan(base, redaction);
   const snapshots = [...byName.values()].map(({ snapshot }) => structuredClone(snapshot));
   const frozen = JSON.stringify(snapshots);
   // 用户指定的根和它的真实路径都可能出现（如 macOS 的 /tmp）。只索引已审核的包，
@@ -229,12 +250,15 @@ export function discoverSkills(root: string, redaction: RedactionPort) {
   }
 
   // 重新检查整个包，返回的字节来自刚才核对过的同一次读取，避免校验后再打开文件。
-  function current(name: string, path?: string) {
+  async function current(name: string, path?: string) {
     const entry = byName.get(name);
     check(entry, "技能未注册");
     try {
-      const pkg = inspect(entry.dir, redaction, scanBudget(), path);
-      if (pkg && pkg.snapshot.digest === entry.snapshot.digest && rootPath(root) === base) return pkg;
+      const pkg = await inspect(entry.dir, redaction, scanBudget(), path, entry.files);
+      if (pkg && pkg.snapshot.digest === entry.snapshot.digest && await rootPath(root) === base) {
+        entry.files = pkg.files;
+        return pkg;
+      }
     } catch { /* 主机路径和解析器异常都不能进入工具结果 */ }
     throw new SkillError("技能包已变化或不可读，请恢复原版本后重试");
   }
@@ -245,19 +269,28 @@ export function discoverSkills(root: string, redaction: RedactionPort) {
     nameForManifest(path: string): string | undefined {
       return manifests.get(path);
     },
-    activate(name: string): SkillActivation {
-      const { snapshot, text } = current(name);
+    async activate(name: string): Promise<SkillActivation> {
+      const { snapshot, text } = await current(name);
       return { name, digest: snapshot.digest, text };
     },
-    read(name: string, path: string): { bytes: Buffer; path: string } {
-      const { requested } = current(name, path);
+    async read(name: string, path: string) {
+      const { requested } = await current(name, path);
       check(requested, "只能读取技能清单中列出的精确相对路径");
       return { bytes: requested, path };
     },
-    assertCurrent(): void {
-      const now = scan(rootPath(root), redaction);
+    async assertCurrent() {
+      const now = await scan(await rootPath(root), redaction, byName);
       const installed = [...now.byName.values()].map(({ snapshot }) => snapshot);
-      check(JSON.stringify(installed) === frozen, "技能目录已变化，请恢复原版本或重新启动");
+      check(JSON.stringify(installed) === frozen && await rootPath(root) === base, "技能目录已变化，请恢复原版本或重新启动");
+      for (const [name, pkg] of now.byName) byName.get(name)!.files = pkg.files;
+    },
+    // makeRunSpec 只取用户启用时的冻结正文，真正启动前再异步核验磁盘版本。
+    selected(names: Iterable<string>): SkillActivation[] {
+      return Array.from(names, (name) => {
+        const pkg = byName.get(name);
+        check(pkg, "技能未注册");
+        return { name, digest: pkg.snapshot.digest, text: pkg.text };
+      });
     },
   };
 }

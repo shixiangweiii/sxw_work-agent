@@ -42,6 +42,9 @@ export function createAnthropicProtocol(deps: AnthropicProtocolDeps): ModelProto
 class AnthropicMessagesProtocol implements ModelProtocolPort {
   readonly profile: EndpointCapabilityProfile;
 
+  // 每次编译都会新建帧。只复用同一帧已计数的请求，放弃的候选随帧回收。
+  private readonly counted = new WeakMap<ContextFrame, ModelRequest>();
+
   constructor(private readonly deps: AnthropicProtocolDeps) {
     this.profile = deps.profile;
   }
@@ -49,6 +52,15 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
   // ───────────────────────────────────────────────────── buildRequest
 
   buildRequest(frame: ContextFrame): ModelRequest {
+    const request = this.counted.get(frame);
+    if (request) {
+      this.counted.delete(frame);
+      return request;
+    }
+    return this.encode(frame);
+  }
+
+  private encode(frame: ContextFrame): ModelRequest {
     // ADR-0013：只有端点声明了 vision 时，帧上的活跃图像才会被装进请求。
     // （attachLiveImages 在没有 vision 时一张都不装，这里再判一次是两道独立的门。）
     const images = this.profile.vision ? frame.liveImages : {};
@@ -107,7 +119,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
     // 端点声明说这个开关有效时才发。无效时发它没有坏处但也没有意义 ——
     // 实测四端点全部静默接受，三个不生效，没有一个会告诉你「我不支持」。
     // 串行由 Runtime 自持保证（D-01），这里只是可有可无的加成。
-    if (!frame.summaryOnly && this.profile.protocol.honorsDisableParallelToolCalls) {
+    if (body.tools && this.profile.protocol.honorsDisableParallelToolCalls) {
       body["tool_choice"] = { type: "auto", disable_parallel_tool_use: true };
     }
 
@@ -117,6 +129,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
   // ───────────────────────────────────────────────────── countTokens
 
   async countTokens(frame: ContextFrame, signal?: AbortSignal): Promise<TokenCount> {
+    signal?.throwIfAborted();
     const local = (fallbackReason: NonNullable<TokenCount["fallbackReason"]>): TokenCount => {
       const baseTokens = this.profile.tokens.perRequestBaseTokens;
       return {
@@ -128,16 +141,20 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
       return local("UNAVAILABLE");
     }
 
-    const body = this.buildRequest(frame).body as Record<string, unknown>;
+    const request = this.encode(frame);
+    this.counted.set(frame, request);
+    const body = request.body as Record<string, unknown>;
     // 只捕获计数调用的异常。构造请求失败必须向上报告，不能伪装成本地估算成功。
     const { stream: _s, max_tokens: _m, ...countable } = body;
     let tokens: number | undefined;
     try {
       tokens = await this.deps.countTokensFn(countable, signal);
     } catch {
+      signal?.throwIfAborted();
       // SDK 异常或原始响应可能含密钥与请求正文，诊断只保留固定枚举。
       return local("REMOTE_ERROR");
     }
+    signal?.throwIfAborted();
     // 实际帧一定包含指令。零值、负数或无效值都不能作为硬限判断依据。
     if (tokens === undefined || !Number.isSafeInteger(tokens) || tokens <= 0) {
       return local("INVALID_COUNT");
@@ -162,7 +179,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
    * 【定】不管端点校验强度如何，Runtime 一律自己校验。
    *
    * 端点声明只影响「违规会不会被外部发现」，不影响「Runtime 要不要自己保证」。
-   * 选定端点上 validatesToolResultPairing = false —— 缺 result 会被 200 放行，
+   * 部分端点 validatesToolResultPairing = false，缺 result 会被 200 放行，
    * 模型于是看到一个失真的世界，而且没有任何东西会告诉你。
    */
   validateFrame(frame: ContextFrame): FrameValidation {
@@ -170,14 +187,28 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
 
     const calls = new Map<string, string>();
     const results = new Set<string>();
+    // 工具回执必须在紧邻的 user 消息开头成批出现，不能跨过正文或下一次 assistant。
+    let pending = 0;
+    let lastRole: "assistant" | "user" | undefined;
     for (const item of frame.items) {
       const c = item.content;
       if (!c) continue;
-      if (c.type === "tool_call") calls.set(c.toolCallId, c.name);
+      const role = roleOf(item);
+      if (pending && c.type !== "tool_result" && (role === "user" || lastRole === "user")) {
+        violations.push("尚有未配对的工具调用，不能插入正文或进入下一轮");
+      }
+      lastRole = role;
+      if (c.type === "tool_call") {
+        if (calls.has(c.toolCallId)) violations.push("tool_call_id " + c.toolCallId + " 重复");
+        calls.set(c.toolCallId, c.name);
+        pending++;
+      }
       if (c.type === "tool_result") {
         if (results.has(c.toolCallId)) {
           violations.push(`tool_call_id ${c.toolCallId} 有多于一个 result（不变量 8）`);
         }
+        if (!calls.has(c.toolCallId)) violations.push("tool_result " + c.toolCallId + " 没有在先的 tool_call");
+        else if (!results.has(c.toolCallId)) pending--;
         results.add(c.toolCallId);
       }
     }
@@ -187,12 +218,6 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
         violations.push(`tool_call ${id}（${name}）没有 result（不变量 8）`);
       }
     }
-    for (const id of results) {
-      if (!calls.has(id)) {
-        violations.push(`tool_result ${id} 没有对应的 tool_call —— 锚点错配`);
-      }
-    }
-
     // 端点要求推理块必须存在时，检查每个含 tool_call 的 assistant 回合是否带了块。
     // 明确关闭思考的 Run 没有推理块可回传。工具配对仍照常检查，其他档位继续原样回传。
     const thinkingDisabled = this.profile.protocol.supportsThinkingEffort && frame.modelParameters?.thinkingEffort === "off";
@@ -246,8 +271,7 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
   // ─────────────────────────────────────────────────── classifyError
 
   /**
-   * 判别式来自端点声明。四个端点没有任何两个可以共用一张表 ——
-   * 选定端点连 type / code 字段都没有，只能 HTTP_STATUS + MESSAGE_MATCH。
+   * 优先使用 SDK 结构化事实，HTTP 文案匹配受端点声明约束。
    */
   classifyError(err: unknown): RuntimeErrorRecord {
     const facts = readAnthropicErrorFacts(err);
@@ -282,6 +306,9 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
     if (status === undefined) {
       const ctor = facts.constructorName;
 
+      // 已有服务端响应时优先按结构化错误分类，不能把流内的 aborted 文案误当作本地取消。
+      if (facts.providerResponded) return classifyStreamProviderError(facts, this.profile.endpointId);
+
       // 我们自己 abort 的。不是故障，更不是「SDK 拒绝」——取消由主循环的
       // interrupt 路径处置，这里只保证它不会被误判成永久失败。
       if (ctor === "APIUserAbortError" || /aborted/i.test(message)) {
@@ -295,13 +322,6 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
           endpointId: this.profile.endpointId,
         });
       }
-
-      /**
-       * HTTP 200 后的 SSE `event:error` 是 Provider 失败，不是连接失败：SDK 抛出的
-       * APIError 没有 status，但保留 requestID / error body。必须排在消息关键词
-       * 网络兜底之前，否则 Provider 文案里一句 "connection" 又会把来源改错。
-       */
-      if (facts.providerResponded) return classifyStreamProviderError(facts, this.profile.endpointId);
 
       const isTimeout = ctor === "APIConnectionTimeoutError" || /timed?\s?out|ETIMEDOUT/i.test(message);
       const isNetwork =
@@ -619,28 +639,16 @@ function groupAssistantTurns(items: ContextItem[]): ContextItem[][] {
   return turns;
 }
 
-/** 本地估算。仅在端点无 count_tokens 或调用失败时使用，误差未经实测。 */
+/** 编帧时已经逐块计算文本和活图，复用同一估算，硬限不因精度降低而放宽。 */
 function estimateTokens(frame: ContextFrame): number {
-  let chars = 0;
-  for (const item of frame.items) {
-    const c = item.content;
-    if (!c) continue;
-    if (c.type === "text" || c.type === "reasoning") chars += c.text.length;
-    else if (c.type === "tool_call") chars += c.name.length + JSON.stringify(c.input).length;
-    else if (c.type === "tool_result") {
-      chars += renderToolResultForModel(c.content, c.resourceRefs).length;
-    }
-  }
-  // 中英混排的粗略系数。标记为 ESTIMATED，调用方据此放宽阈值。
-  // 图像按端点声明的公式另算（ADR-0013）—— 把 base64 当字符数估会高估百倍。
-  return Math.ceil(chars / 2.5) + frame.fixedOverheadTokens + liveImageTokens(frame);
+  return frame.items.reduce((n, item) => n + item.estimatedTokens, frame.fixedOverheadTokens);
 }
 
 /**
  * 帧内推理块的 token 估算，只在端点声明 count_tokens 排除推理块时使用（D-3）。
  *
  * 系数 1.9 不是 2.5，是实测反推的：229 字符的中文推理文本，端点按 123 token 计费
- * （888 − 765），229 / 123 ≈ 1.86。上面 estimateTokens() 的 2.5 是中英混排的粗系数，
+ * （888 − 765），229 / 123 ≈ 1.86。编帧时使用的 2.5 是中英混排的粗系数，
  * 推理块在实跑里几乎全是中文，用 2.5 会低估约 25% —— 而这个数是要拿去顶
  * 阈值判定的，宁可偏保守。
  *

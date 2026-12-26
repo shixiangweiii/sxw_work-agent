@@ -45,6 +45,12 @@ async function exercise(page: Page, { service, root }: Fixture) {
   // 防止路径输入框回退到用户真实的默认目录。验收只能在本次临时目录中创建项目。
   await page.route("**/api/workspaces", (route) =>
     route.request().postDataJSON().path === project ? route.continue() : route.abort());
+  // 保留浏览器实际打开的 EventSource，重现空增量和连接关闭后的迟到通知。
+  await page.addInitScript(`
+    window.EventSource = class extends EventSource {
+      constructor(...args) { super(...args); window.lastInspectorStream = this; }
+    };
+  `);
   await page.goto(service.url, { waitUntil: "domcontentloaded" });
 
   async function send(text: string, enter = false): Promise<{ runId: string; conversationId: string }> {
@@ -202,6 +208,23 @@ async function exercise(page: Page, { service, root }: Fixture) {
   await ui("new-task").click();
   const stopped = await send("确认偏好并测试恢复");
   await button("用 Markdown").waitFor();
+  // 提问时没有其他模型增量。分两次刷新分别投递正文和空块，避免同一帧合并掩盖清空。
+  await page.waitForFunction("window.lastInspectorStream?.readyState === EventSource.OPEN");
+  const delta = async (sequence: number, text: string) => {
+    const data = JSON.stringify({ type: "ModelStreamDelta", payload: { text }, sequence });
+    await page.evaluate(`window.lastInspectorStream.dispatchEvent(new MessageEvent("message", {
+      data: ${JSON.stringify(data)}
+    }))`);
+  };
+  const cursor = service.host.history.eventsFor(stopped.runId).at(-1)!.sequence;
+  await delta(cursor + 0.25, "已收到的正文");
+  const stream = run(stopped.runId).locator(".rv-stream");
+  await stream.filter({ hasText: "已收到的正文" }).waitFor();
+  await delta(cursor + 0.5, "");
+  await page.evaluate("new Promise(resolve => setTimeout(resolve, 120))");
+  // R2-10 将 append 的空块分支改为 this.clear() 会丢失上一帧。
+  verdict(await stream.isVisible() && (await stream.innerText()).includes("已收到的正文"),
+    "R2-10 已绘制的流式正文在下一帧收到空增量后仍可见");
   await ui("stop").click();
   await button("恢复执行").waitFor();
   const cancelled = (await service.host.history.detail(stopped.runId))?.status;
@@ -233,12 +256,6 @@ async function exercise(page: Page, { service, root }: Fixture) {
 
   section("G. 白盒切换项目和执行时，草稿、旧审批与原连接相互隔离");
   await page.setViewportSize({ width: 1320, height: 850 });
-  // 保留浏览器实际打开的 EventSource，稍后向已关闭的实例投递一条迟到通知。
-  await page.addInitScript(`
-    window.EventSource = class extends EventSource {
-      constructor(...args) { super(...args); window.lastInspectorStream = this; }
-    };
-  `);
   await page.goto(new URL("/inspector.html", service.url).href);
   const original = service.workspaces.activeEntry()!;
   const other = service.workspaces.list().find((w) => w.id !== original.id)!;
@@ -297,6 +314,20 @@ async function exercise(page: Page, { service, root }: Fixture) {
     await page.locator("#pending .primary").click();
     await page.locator("#runbar .status.COMPLETED").waitFor();
   }
+  await draftBox.fill("确认偏好，检查自定义回答");
+  const [question] = await Promise.all([page.waitForResponse("**/api/runs"), page.locator("#startbtn").click()]);
+  const questionId = (await question.json()).runId;
+  const free = page.getByPlaceholder("或者自己写一个答案");
+  await free.fill("   ");
+  const before = posts.length;
+  await button("用我写的").click();
+  const focused = await page.evaluate('document.activeElement?.placeholder === "或者自己写一个答案"');
+  // R2-09 删除 free.focus() 这一行会误发空答案，问题卡随即被销账。
+  verdict(focused === true && posts.length === before && service.host.pending(questionId)[0]?.kind === "QUESTION",
+    "R2-09 白盒的空白自定义答案只聚焦输入框，不提交或跳过问题");
+  if (focused) await button("你自己定").click();
+  await button("我做完了").click();
+  await page.locator("#runbar .status.COMPLETED").waitFor();
   section("H. 临时授权在两个视图中可见且可撤销");
   await page.goto(service.url);
   const temporary = await send("临时批准测试");

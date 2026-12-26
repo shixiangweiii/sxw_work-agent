@@ -31,15 +31,13 @@
  */
 
 import { createHash } from "node:crypto";
-import { open, stat } from "node:fs/promises";
 import type {
   ToolDefinition,
   ToolExecutionOutcome,
   ToolSnapshot,
 } from "@workagent/harness-runtime";
-import { asId, makeError } from "@workagent/harness-runtime";
-import { classifyFsError, openSingleLinkFile, resolveToolPath, type FileToolContext } from "./fs-common.js";
-import { checkReadAllowed } from "./read-guard.js";
+import { asId } from "@workagent/harness-runtime";
+import { cancelledError, classifyFsError, openTextSource, type FileToolContext } from "./fs-common.js";
 
 /** 单次返回的行数上限。超出走分页，不截断。 */
 const DEFAULT_LIMIT = 2_000;
@@ -51,15 +49,6 @@ const MAX_LIMIT = 20_000;
  * 取 4000 字符：足够容纳任何人写的一行，又拦得住 minified 文件与单行 JSON。
  */
 const MAX_LINE_CHARS = 4_000;
-
-/**
- * 整个文件的读取上限（字节）。
- *
- * 【定】它**不是**「结果太大就截断」—— 那是契约 ② 禁止的。它是
- * 「大到不该整个读进内存」的硬保护：超过它就报错并告诉模型用分页，
- * 而不是悄悄给一份不完整的内容。
- */
-const MAX_FILE_BYTES = 32 * 1024 * 1024;
 
 export const readFileDefinition: ToolDefinition = {
   id: asId("tool_read_file"),
@@ -97,16 +86,6 @@ export const readFileDefinition: ToolDefinition = {
   redaction: { profile: "STANDARD" },
   idempotency: { isIdempotent: true, isReadOnly: true },
   timeoutPolicy: { timeoutMs: 30_000 },
-  /**
-   * 【定】NONE，不是 HEARTBEAT。
-   *
-   * 阶段 3 这里声明的是 `HEARTBEAT 30s`，而本文件**一次 `ctx.onProgress`
-   * 都没有** —— 方案 S9 写的「大文件读取周期性回报」没有实现，
-   * 声明先行。而读取本身是一次 `handle.readFile()`：整份读进内存，
-   * 中间没有任何可回报的节点，硬凑一个「开始/结束」不构成心跳。
-   *
-   * 要真做，得先把读改成流式分块。那时再改这个字段，**连同实现一起**。
-   */
   progressReporting: { mode: "NONE" },
   verification: { mode: "NONE", requiredForSuccess: false },
   recoveryObservation: { requiresPreFingerprint: false },
@@ -116,72 +95,15 @@ export async function executeReadFile(
   input: { path: string; start_line?: number; limit?: number },
   ctx: FileToolContext,
 ): Promise<ToolExecutionOutcome> {
-  const target = resolveToolPath(ctx.workspaceRoot, input.path);
-
-  /**
-   * 护栏 1：读黑名单（决 3 修订 2）。
-   *
-   * 【定】它必须在打开文件**之前**判。放到读完再判，内容已经在内存里了，
-   * 而这条护栏防的正是「内容进入上下文」。
-   */
-  const denied = checkReadAllowed(target);
-  if (denied) {
-    return {
-      ok: false,
-      output: "",
-      sideEffectState: "NO_EFFECT",
-      error: makeError({
-        code: "TOOL_READ_DENIED",
-        source: "POLICY",
-        category: "AUTHORIZATION",
-        // 【定】不是 AFTER_MODEL_CORRECTION —— 换个写法读同一个文件不该成功。
-        retryability: "NEVER",
-        sideEffectState: "NO_EFFECT",
-        safeMessage:
-          `拒绝读取 "${input.path}"：${denied.rule}。` +
-          `这类文件含凭证或 Runtime 内部状态，读到之后可能被外发（决 3 护栏 1）。`,
-      }),
-    };
-  }
-
   const startLine = Math.max(1, Math.trunc(input.start_line ?? 1));
   const limit = Math.min(MAX_LIMIT, Math.max(1, Math.trunc(input.limit ?? DEFAULT_LIMIT)));
 
   let handle;
   try {
-    if (ctx.singleLinkFiles) handle = await openSingleLinkFile(target);
-    const s = handle ? await handle.stat() : await stat(target);
-    if (s.isDirectory()) {
-      return {
-        ok: false,
-        output: "",
-        sideEffectState: "NO_EFFECT",
-        error: classifyFsError(
-          Object.assign(new Error("目标是目录"), { code: "EISDIR" }),
-          `读取 "${input.path}"`,
-        ),
-      };
-    }
-    if (s.size > MAX_FILE_BYTES) {
-      return {
-        ok: false,
-        output: "",
-        sideEffectState: "NO_EFFECT",
-        error: makeError({
-          code: "TOOL_FILE_TOO_LARGE",
-          source: "TOOL_HANDLER",
-          category: "CAPACITY",
-          retryability: "AFTER_MODEL_CORRECTION",
-          sideEffectState: "NO_EFFECT",
-          safeMessage:
-            `文件 ${input.path} 有 ${s.size} 字节，超过单次读取上限 ${MAX_FILE_BYTES}。` +
-            `这不是「结果太大被截断」，是拒绝整个读进内存 —— 请用 search 定位，或缩小 limit 分页读。`,
-        }),
-      };
-    }
-
-    handle ??= await open(target, "r");
-    const buf = await handle.readFile();
+    const opened = await openTextSource(input.path, ctx, "read");
+    if ("error" in opened) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: opened.error };
+    handle = opened.handle;
+    const buf = opened.bytes;
     /**
      * 【定】「按文本读到的东西可能不是文本」这件事必须如实上报。
      *
@@ -193,23 +115,27 @@ export async function executeReadFile(
     const text = buf.toString("utf8");
     const looksBinary = text.includes("\u0000");
 
-    const lines = text.split("\n");
-    // 末尾换行会切出一个空串，那不是一行内容。
-    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-    const totalLines = lines.length;
-
-    const from = Math.min(startLine - 1, totalLines);
-    const page = lines.slice(from, from + limit);
-
-    // 契约 ③：超长单行截断，并把行号如实列出来。
+    // 单个文件可能有数千万条短行。统计总行数时只保留本页，避免 split 分配整份行数组。
+    let totalLines = 0;
     const truncatedLines: number[] = [];
-    const rendered = page.map((line, i) => {
-      if (line.length <= MAX_LINE_CHARS) return line;
-      truncatedLines.push(from + i + 1);
-      return `${line.slice(0, MAX_LINE_CHARS)}…[本行超过 ${MAX_LINE_CHARS} 字符，已截断]`;
-    });
-
-    const endLine = from + page.length;
+    const rendered: string[] = [];
+    let offset = 0;
+    do {
+      const newline = text.indexOf("\n", offset);
+      const end = newline < 0 ? text.length : newline;
+      totalLines++;
+      if (totalLines >= startLine && rendered.length < limit) {
+        if (end - offset > MAX_LINE_CHARS) {
+          truncatedLines.push(totalLines);
+          rendered.push(`${text.slice(offset, offset + MAX_LINE_CHARS)}…[本行超过 ${MAX_LINE_CHARS} 字符，已截断]`);
+        } else {
+          rendered.push(text.slice(offset, end));
+        }
+      }
+      offset = end + 1;
+    } while (offset < text.length);
+    const from = Math.min(startLine - 1, totalLines);
+    const endLine = from + rendered.length;
     return {
       ok: true,
       output: JSON.stringify({
@@ -232,6 +158,9 @@ export async function executeReadFile(
       sideEffectState: "NO_EFFECT",
     };
   } catch (err) {
+    if (ctx.signal.aborted) {
+      return { ok: false, output: "", sideEffectState: "NOT_STARTED", error: cancelledError("read_file") };
+    }
     return {
       ok: false,
       output: "",

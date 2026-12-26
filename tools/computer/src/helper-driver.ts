@@ -45,6 +45,7 @@ export interface HelperDriverOptions {
 }
 
 interface Pending {
+  socket: Socket;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -52,17 +53,13 @@ interface Pending {
 
 export class HelperDriver implements ComputerDriver {
   private socket: Socket | undefined;
+  private closed = false;
   private starting: Promise<void> | undefined;
   private dir: string | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
 
   constructor(private readonly opts: HelperDriverOptions) {}
-
-  /** 助手日志的位置（doctor 打印用）。 */
-  get logFile(): string | undefined {
-    return this.opts.logPath ?? (this.dir ? join(this.dir, "helper.log") : undefined);
-  }
 
   async permissions(): Promise<DriverPermissions> {
     return this.call<DriverPermissions>("permissions");
@@ -79,7 +76,7 @@ export class HelperDriver implements ComputerDriver {
 
   async capture(req: CaptureRequest): Promise<CaptureResult> {
     const r = await this.call<Omit<CaptureResult, "png"> & { png: string }>("capture", req);
-    return { ...r, png: new Uint8Array(Buffer.from(r.png, "base64")) };
+    return { ...r, png: Buffer.from(r.png, "base64") };
   }
 
   async probe(req: ProbeRequest): Promise<ProbeResult> {
@@ -99,13 +96,17 @@ export class HelperDriver implements ComputerDriver {
   }
 
   async close(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) {
+    this.closed = true;
+    // 先让启动协程退出，再移除它正在使用的目录。quit 只发给已有连接，不触发重连。
+    await this.starting?.catch(() => {});
+    const socket = this.socket;
+    if (socket && !socket.destroyed) {
       try {
         await this.call("quit", {}, 2_000);
       } catch {
         // 助手已经不在了也无妨：本进程一退出它的看门狗也会让它退出。
       }
-      this.socket.destroy();
+      socket.destroy();
     }
     this.socket = undefined;
     if (this.dir) rmSync(this.dir, { recursive: true, force: true });
@@ -115,16 +116,27 @@ export class HelperDriver implements ComputerDriver {
   // ─────────────────────────────────────────────────────────── 内部
 
   private async call<T>(op: string, params: object = {}, timeoutMs?: number): Promise<T> {
-    await this.ensure();
+    if (op !== "quit") {
+      if (this.closed) throw new Error("GUI 助手已关闭");
+      await this.ensure();
+      if (this.closed) throw new Error("GUI 助手已关闭");
+    }
+    const socket = this.socket;
+    if (!socket?.writable) throw new Error("GUI 助手连接断开");
     const id = this.nextId++;
-    const socket = this.socket!;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`GUI 助手请求 ${op} 超时`));
       }, timeoutMs ?? this.opts.requestTimeoutMs ?? 30_000);
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
-      socket.write(JSON.stringify({ id, op, params }) + "\n");
+      this.pending.set(id, { socket, resolve: resolve as (v: unknown) => void, reject, timer });
+      try {
+        socket.write(JSON.stringify({ id, op, params }) + "\n");
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -149,9 +161,11 @@ export class HelperDriver implements ComputerDriver {
     await (this.opts.launch ?? this.launchApp)(sock, log);
     const deadline = Date.now() + (this.opts.startTimeoutMs ?? 15_000);
     while (!existsSync(sock)) {
+      if (this.closed) throw new Error("GUI 助手已关闭");
       if (Date.now() > deadline) throw new Error(`Atlas GUI Helper 没有在限定时间内就绪（日志：${log}）`);
       await new Promise((r) => setTimeout(r, 100));
     }
+    if (this.closed) throw new Error("GUI 助手已关闭");
     await new Promise<void>((resolve, reject) => {
       const s = createConnection(sock);
       s.setEncoding("utf8");
@@ -162,21 +176,24 @@ export class HelperDriver implements ComputerDriver {
        * 那个请求白等 30 秒超时。放在闭包里，两代连接的字节在结构上就不可能拼到一起，
        * 而不是靠「记得在某处清空」。
        */
-      const conn = { buffer: "" };
+      const conn = { chunks: [] as string[] };
       s.once("connect", () => {
         this.socket = s;
         resolve();
       });
-      s.once("error", (e) => reject(new Error(`连不上 Atlas GUI Helper：${e.message}`)));
+      s.on("error", (e) => {
+        s.destroy();
+        reject(new Error(`连不上 Atlas GUI Helper：${e.message}`));
+      });
       s.on("data", (chunk: string) => this.onData(conn, chunk));
       s.on("close", () => {
         // 已经换上新连接时，在途请求属于新连接 —— 旧连接迟到的 close 不得把它们一起判死。
-        if (this.socket !== undefined && this.socket !== s) return;
-        for (const [, p] of this.pending) {
+        for (const [id, p] of this.pending) {
+          if (p.socket !== s) continue;
+          this.pending.delete(id);
           clearTimeout(p.timer);
           p.reject(new Error("GUI 助手连接断开"));
         }
-        this.pending.clear();
         if (this.socket === s) this.socket = undefined;
       });
     });
@@ -191,18 +208,26 @@ export class HelperDriver implements ComputerDriver {
       );
     });
 
-  private onData(conn: { buffer: string }, chunk: string): void {
-    conn.buffer += chunk;
-    let nl: number;
-    while ((nl = conn.buffer.indexOf("\n")) >= 0) {
-      const line = conn.buffer.slice(0, nl);
-      conn.buffer = conn.buffer.slice(nl + 1);
+  private onData(conn: { chunks: string[] }, chunk: string): void {
+    // 只扫描本次到达的字节，收到换行再一次性合并，避免大截图每个分片都重扫整段。
+    let start = 0;
+    for (;;) {
+      const nl = chunk.indexOf("\n", start);
+      if (nl < 0) {
+        if (start < chunk.length) conn.chunks.push(chunk.slice(start));
+        return;
+      }
+      conn.chunks.push(chunk.slice(start, nl));
+      const line = conn.chunks.join("");
+      conn.chunks.length = 0;
+      start = nl + 1;
       let msg: { id?: number; ok?: boolean; result?: unknown; code?: string; message?: string };
       try {
         msg = JSON.parse(line);
       } catch {
         continue;
       }
+      if (!msg || typeof msg !== "object") continue;
       const p = msg.id === undefined ? undefined : this.pending.get(msg.id);
       if (!p) continue;
       this.pending.delete(msg.id!);

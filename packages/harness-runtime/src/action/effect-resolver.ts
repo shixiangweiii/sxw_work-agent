@@ -8,6 +8,7 @@
  * 它应该拿到一个已经规范化、已经确定落在哪个 Mount 内的语义对象。
  */
 
+import { isPathInsideWorkspace } from "../workspace/index.js";
 import { resolve } from "node:path";
 import type {
   DeclarativeScopeRule,
@@ -114,29 +115,14 @@ function riskFactsFor(
   workspaceRoot: string,
 ): string[] {
   const facts: string[] = [];
-  const root = resolve(workspaceRoot);
 
   if (rule.scopeKind === "FILE" || rule.scopeKind === "DIRECTORY") {
-    if (scopeValue !== root && !scopeValue.startsWith(root + "/")) {
+    if (!isPathInsideWorkspace(workspaceRoot, scopeValue)) {
       facts.push("OUTSIDE_WORKSPACE");
     }
   }
 
-  /**
-   * ── 护栏 3（阶段 3 决 3 修订 2）：URL scope 的风险判定 ──────────────────
-   *
-   * 【定】`EffectScope.kind` 从阶段 1 起就有 `"URL"`（types/tool.ts），
-   * 但这个函数**只对 FILE / DIRECTORY 判过风险** —— URL scope 拿不到
-   * 任何 riskFact。也就是说：一次把 workspace 内容当 query 参数发出去的
-   * GET，在 Policy 眼里和一次本地读文件长得一模一样，Trace 上也看不出差别。
-   *
-   * 评审把这条记成「scopeKind 枚举缺 URL」，那不准 —— **缺的不是枚举，
-   * 是这里的判定**。所以护栏很便宜：加这一段就够了。
-   *
-   * 决 3 之下审批全部放行，所以这几条 fact 当前**不阻断任何东西**。
-   * 它们的价值是让「这次调用把数据发去了哪里」在 Trace 上可审计 ——
-   * 单人本地开发期接受残余风险，但不接受「发生了也查不出来」。
-   */
+  // URL 风险用于审计，外发限制由工具执行器校验。
   if (rule.scopeKind === "URL") {
     facts.push("EXTERNAL_ENDPOINT");
     const q = queryOf(scopeValue);
@@ -161,10 +147,6 @@ function riskFactsFor(
 
 /**
  * 数据去了哪里（护栏 3 的另一半）。
- *
- * `DataMovementDescriptor` 从阶段 1 起就在类型里，**从未被任何 Resolver 填过**。
- * 一个永远为 undefined 的字段与一个不存在的字段是分不出来的 ——
- * 而这正是「未接线比不写更糟」的形状：读代码的人会以为数据流向是被记录的。
  *
  * 【定】destination 只记 **host**，不记完整 URL。
  * 完整 URL 的 query 里可能就装着被外发的内容 —— 把它原样写进 Trace，

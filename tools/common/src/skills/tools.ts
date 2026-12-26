@@ -94,7 +94,7 @@ function resourceResult(name: string, path: string, bytes: Buffer): ToolExecutio
   };
 }
 
-export function skillTools(catalog: ReturnType<typeof discoverSkills>): {
+export function skillTools(catalog: Awaited<ReturnType<typeof discoverSkills>>): {
   snapshots: ToolSnapshot[];
   handler: ToolHandlerPort & { handles(name: string): boolean };
 } {
@@ -125,7 +125,7 @@ export function skillTools(catalog: ReturnType<typeof discoverSkills>): {
               ctx.onProgress(`复用技能 ${version}`);
               return { ok: true, output: `${name} 已在上下文中，无需重复激活。`, sideEffectState: "NO_EFFECT" };
             }
-            const skillActivation = catalog.activate(name);
+            const skillActivation = await catalog.activate(name);
             const used = active.reduce((sum, s) => sum + s.text.length, 0);
             if (used + skillActivation.text.length > MAX_ACTIVE_SKILL_CHARS) {
               return failure("TOOL_SKILL_LIMIT", `本次激活会超出 ${MAX_ACTIVE_SKILL_CHARS} 字符的技能上下文上限。`);
@@ -137,7 +137,7 @@ export function skillTools(catalog: ReturnType<typeof discoverSkills>): {
             return failure("TOOL_SKILL_INPUT", "请提供技能资源清单中的相对路径。");
           }
           if (!present) return failure("TOOL_SKILL_INACTIVE", "请先调用 activate_skill 激活该技能。");
-          const { bytes, path } = catalog.read(name, input.path);
+          const { bytes, path } = await catalog.read(name, input.path);
           ctx.onProgress(`读取技能资源 ${version}/${path}，${bytes.length} 字节`);
           return resourceResult(name, path, bytes);
         } catch (error) {

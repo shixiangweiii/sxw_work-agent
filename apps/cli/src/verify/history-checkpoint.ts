@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readRunFacts, type ModelPort, type RunEvent, type StartResult } from "@workagent/harness-runtime";
+import { SqliteResourceStore } from "@workagent/store-sqlite";
 import { createFork, experiment, inspectPoint, listPoints } from "../history-checkpoints.js";
 import { banner, fact, runVerify, ScriptedModelPort, tempWorkspace, verdict } from "./harness.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
@@ -137,9 +138,37 @@ await runVerify(async () => {
     !cli.includes("后续版本") && (await inspectPoint(source, id, sequence + 1).then(() => false, () => true)),
   "H2 CLI 只读取指定位置的可见历史，不暴露推理、后续结论或允许任意序号");
   const seed = { source, runId: id, sequence };
+  const implicit = { workspaceRoot: join(ws.root, "implicit"), modelPortOverride: new ScriptedModelPort([finish]) };
+  const fork = await createFork({ ...seed, ...implicit });
+  const reopened = experiment(implicit);
+  try {
+    const resumed = await drive(reopened.runtime.resume(fork.runId)).catch(() => undefined);
+    fact("脚本模型默认端点 / 再次打开", [fork.model.endpointId, reopened.profile.endpointId]);
+    // H14 把 createFork 的预检端点固定为 deepseek，重新打开时会拒绝恢复。
+    verdict(fork.model.endpointId === reopened.profile.endpointId && resumed?.outcome?.kind === "SUCCESS",
+      "H14 未显式指定端点的脚本模型分支按原声明接续");
+  } finally { reopened.db.close(); }
   const modelA = new ScriptedModelPort([{ ...write("alternate", "分支建议"), reasoning: "分支推理" }, finish]);
   const optsA = { workspaceRoot: a, preparedEndpoint: deepseek, modelPortOverride: modelA };
   const optsB = { workspaceRoot: b, preparedEndpoint: bailian, modelPortOverride: new ScriptedModelPort([finish]), readOnly: true };
+  // 预先通过端点选择，在库已打开、组装最终返回值时抛错。
+  const failedAssembly = await createFork({ ...seed, ...optsA, preparedEndpoint: {
+    ...deepseek, get notices(): never { throw new Error("装配失败"); },
+  } }).catch((error) => error.message);
+  fact("装配异常 / 分支残留", [failedAssembly, existsSync(a)]);
+  // R2-19 不用 pending.use 接管新连接，WAL 文件将阻断回滚及原地重试。
+  verdict(failedAssembly === "装配失败" && !existsSync(a) && file(source) === "后续版本",
+    "R2-19 打开数据库后装配失败，释放自建连接并撤销分支");
+  const originalImport = SqliteResourceStore.prototype.importTextReferences;
+  try {
+    SqliteResourceStore.prototype.importTextReferences = () => { throw new Error("模拟分支复制失败"); };
+    const failed = await createFork({ ...seed, ...optsA }).catch((error) => error.message);
+    // H13 去掉 createFork 异常路径的 rollbackBranch，已有文件副本和分支库会遗留。
+    verdict(failed === "模拟分支复制失败" && !existsSync(a) && file(source) === "后续版本",
+      "H13 文件还原后导入失败只撤销本次创建的内容，目标目录可立即重试");
+  } finally {
+    SqliteResourceStore.prototype.importTextReferences = originalImport;
+  }
   const first = await createFork({ ...seed, ...optsA, instruction: "从这里对比方案", thinkingEffort: "low" });
   const second = await createFork({ ...seed, ...optsB });
   const snapshot = file(a);

@@ -49,12 +49,10 @@ import { ComputerEffectResolver, ScreenshotEffectResolver } from "./resolver.js"
 
 export * from "./config.js";
 export * from "./driver.js";
-export { COMPUTER_TOOL, SCREENSHOT_TOOL, COMPUTER_ACTIONS } from "./definitions.js";
-export { ComputerToolHandler, toPoints } from "./handler.js";
-export { parseKeyCombo } from "./keys.js";
+export { ComputerToolHandler } from "./handler.js";
 export type { ComputerApprovalView } from "./approval.js";
 export { HelperDriver, type HelperDriverOptions } from "./helper-driver.js";
-export { ensureHelperBuilt, helperAppPath, type HelperBuildResult } from "./helper-build.js";
+export { ensureHelperBuilt, type HelperBuildResult } from "./helper-build.js";
 
 /** 结构与 `McpNotice` / compose 的 `Notice` 相同（见那两处的说明）。 */
 export interface ComputerNotice {
@@ -111,8 +109,7 @@ export function createComputerUse(opts: CreateComputerUseOptions): ComputerRunti
    * ADR-0014 改了两条 Runtime 规则之后，**还剩下的**后果如实说：
    *   · 观察过期的拒绝（截图后屏幕变了）不再计入连续失败；但模型自己的错误仍计入，
    *     而成功的 GUI 动作没有独立核实、不会清零它 —— 在 GUI 任务里它是累计数；
-   *   · 只截图的批不再按入参判无进展；但「动作 ＋ 截图」的批照旧按入参判 ——
-   *     同一处连滚三次仍会被判原地打转。
+   *   · 纯截图批次豁免重复检测，动作和截图同批时同时比较操作与观察。
    * `verify:computer` N 段把「这里说的」与「实际发生的」钉在一起：
    * 哪天规则又改了而这段话没改，那条判据会红。
    */

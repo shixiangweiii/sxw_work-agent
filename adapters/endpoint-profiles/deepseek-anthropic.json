@@ -1,12 +1,12 @@
 {
-  "_comment_purpose": "§24.6【定】阶段 2 的对照端点。选它的理由和选百炼当主力端点的理由是同一条的反面：百炼零协议兜底（缺 tool_result、错 id 一律 200 放行），用它开发能逼出自持逻辑的全部漏洞；DeepSeek 会真的校验，所以把 Runtime 产出的请求打到它上面，是一次**免费的正确性检查**。发现系统性缺陷 = 阶段 1「批内配对不变量 100% 由 Runtime 自持」这个结论有反例。",
+  "_comment_purpose": "旧别名 deepseek-v4-flash 的独立声明，协议依据仍是旧版探针，未声明视觉能力。",
   "_comment_evidence": "早期协议探针来自 Spike 0。旧模型名现作为别名，按官网更新总窗口，采用本地检查点换段，未复测远端兼容性。",
 
   "id": "epcp_deepseek_anthropic_v4flash",
   "endpointId": "ep_deepseek_anthropic",
   "shape": "ANTHROPIC_MESSAGES",
   "modelId": "deepseek-v4-flash",
-  "_comment_expectedBaseUrlHost": "U-6：compose 据此断言 baseUrl 与声明指向同一个端点。这条对本 profile 尤其要紧 —— 它与主力端点的三组判定几乎处处相反，错配会静默跑出一堆莫名其妙的 400。",
+  "_comment_expectedBaseUrlHost": "发起真实调用前核对端点与模型声明。",
   "expectedBaseUrlHost": "api.deepseek.com",
 
   "_comment_protocol": "与百炼**处处相反**：缺 tool_result → 400，错 tool_call_id → 400，报错还指名道姓。这正是它作为对照端点的价值。disable_parallel_tool_use 同样被静默接受且完全无效（4/4/4），这一条两个平台一致。",

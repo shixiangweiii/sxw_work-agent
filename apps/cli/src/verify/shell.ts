@@ -173,6 +173,11 @@ async function main(): Promise<void> {
     { cmd: "uniq in.txt out.txt", expectReadOnly: false, kills: "把 uniq 加回白名单 —— 它的第二个位置参数就是输出文件，没有任何标志位可抓" },
     { cmd: "tree x", expectReadOnly: false, kills: "把 tree 加回白名单" },
     // ── ② 只有写出口参数守得住（程序仍在白名单里）──
+    { cmd: 'diff "--output=plan.txt" a b', expectReadOnly: false, kills: "不剥离选项引号" },
+    { cmd: "file --compile", expectReadOnly: false, kills: "从写出口选项删掉 --compile" },
+    { cmd: "file --compil", expectReadOnly: false, kills: "移除长选项前缀检查" },
+    { cmd: "file -bC", expectReadOnly: false, kills: "忽略 file 组合短选项" },
+    { cmd: "file -b note.txt", expectReadOnly: true, kills: "把 file 整体移出只读白名单" },
     { cmd: "diff --output=leak.txt a b", expectReadOnly: false, kills: "从 diff 的 WRITE_OUTLET_FLAGS 删掉 --output" },
     // ── ③ 两道都能守（记录评审实测到的原始反例，保留形态）──
     { cmd: "find . -delete", expectReadOnly: false, kills: "把 find 加回白名单" },
@@ -484,6 +489,7 @@ async function main(): Promise<void> {
       "c/.git/config",      // 段匹配，中间段
       "d/.env",             // 前缀，精确
       "d/.env.local",       // 前缀 + 后缀
+      "e/.ENV.test",        // 去掉 read-guard 大小写折叠会让两侧结论分叉
       "d/.environment.md",  // 前缀的**误伤反例** —— read-guard 明确要放行
       "e/id_rsa",           // basename 精确
       "e/normal.txt",       // 普通文件，两侧都该放行

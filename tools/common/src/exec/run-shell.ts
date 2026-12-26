@@ -930,7 +930,7 @@ function sanitizedEnv(tmpDir: string): NodeJS.ProcessEnv {
   return out;
 }
 
-export function normalizeShellTimeout(v?: number): number {
+function normalizeShellTimeout(v?: number): number {
   return effectiveTimeoutMs(runShellDefinition, v);
 }
 

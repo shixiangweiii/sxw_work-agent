@@ -53,8 +53,8 @@ export const ENDPOINT_SELECTIONS: Readonly<Record<EndpointChoice, EndpointSelect
     urlKey: "deepseek_base_url_Anthropic",
     keyKey: "deepseek_api_key",
     modelKey: "deepseek_model",
-    fallbackModel: "deepseek-v4-flash",
-    fallbackProfile: "deepseek-anthropic.json",
+    fallbackModel: "deepseek-flash",
+    fallbackProfile: "deepseek-anthropic-flash.json",
     profileByModel: {
       "deepseek-v4-flash": "deepseek-anthropic.json",
       /**
@@ -106,7 +106,7 @@ export function parseEndpointArg(argv: string[], fallback: EndpointChoice = "dee
 
 export function readEndpointConfig(
   requireCredentials = true,
-  choice: EndpointChoice = "bailian",
+  choice: EndpointChoice = "deepseek",
 ): EndpointConfig {
   const spec = ENDPOINT_SELECTIONS[choice];
 
@@ -201,15 +201,24 @@ function readConnectedProfile(cfg: EndpointConfig, override?: EndpointCapability
   return selected;
 }
 
-export function prepareEndpoint(
-  cfg: EndpointConfig,
-  opts: {
-    profileOverride?: EndpointCapabilityProfile;
-    modelPortOverride?: RuntimePorts["model"];
-    computer?: { config: ComputerUseConfig };
-    contextPolicy?: typeof DEFAULT_CONTEXT_POLICY;
-  },
-): PreparedEndpoint {
+interface EndpointOptions {
+  profileOverride?: EndpointCapabilityProfile;
+  modelPortOverride?: RuntimePorts["model"];
+  computer?: { config: ComputerUseConfig };
+  contextPolicy?: typeof DEFAULT_CONTEXT_POLICY;
+}
+
+/** 分支预检与实际装配必须选中同一端点。脚本模型默认允许省略推理块。 */
+export function resolveEndpoint(opts: EndpointOptions & {
+  endpoint?: EndpointChoice; preparedEndpoint?: PreparedEndpoint;
+}): PreparedEndpoint {
+  if (opts.preparedEndpoint) return opts.preparedEndpoint;
+  loadEnv();
+  const choice = opts.endpoint ?? (opts.modelPortOverride ? "bailian" : "deepseek");
+  return prepareEndpoint(readEndpointConfig(false, choice), opts);
+}
+
+export function prepareEndpoint(cfg: EndpointConfig, opts: EndpointOptions): PreparedEndpoint {
   const { profile, modelMismatch } = opts.modelPortOverride
     ? readSelectedProfile(cfg, opts.profileOverride)
     : readConnectedProfile(cfg, opts.profileOverride);

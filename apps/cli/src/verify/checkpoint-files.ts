@@ -1,5 +1,7 @@
 /** 文件快照只在临时目录操作，故意破坏清单、对象和路径结构后检查恢复结果。 */
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync,
@@ -67,6 +69,35 @@ async function main() {
     verdict(refuseTargets.every(Boolean) && !existsSync(inside) && !existsSync(join(dest, "nested")) &&
       !readdirSync(empty).length && readFileSync(join(dest, "a.sh"), "utf8") === "echo ok\n",
     "C2 已有空目录、已占用目标、源内分支及链接父目录均拒绝");
+
+    const coarse = make("coarse");
+    const file = join(coarse, "changed.txt");
+    writeFileSync(file, "abc");
+    const inode = statSync(file, { bigint: true }).ino;
+    // 只模拟该 inode 的秒级时间戳，读写、取摘要、发布清单仍走真实文件系统。
+    const stamp = BigInt(Date.now()) * 1_000_000n;
+    const hooks = {
+      apply(target: (...args: never[]) => unknown, receiver: unknown, args: unknown[]) {
+        const info = Reflect.apply(target, receiver, args) as fs.BigIntStats | undefined;
+        if (info?.ino === inode) Object.assign(info, { ctimeNs: stamp, mtimeNs: stamp });
+        return info;
+      },
+    };
+    const { lstatSync, fstatSync } = fs;
+    try {
+      fs.lstatSync = new Proxy<typeof lstatSync>(lstatSync, hooks);
+      fs.fstatSync = new Proxy<typeof fstatSync>(fstatSync, hooks);
+      syncBuiltinESMExports();
+      const before = captureFiles(coarse);
+      writeFileSync(file, "xyz");
+      const after = captureFiles(coarse);
+      // R2-18 删除 captureDigest 的近期文件判断，等长改写仍会引用原清单。
+      verdict(before !== after, "R2-18 同一时间刻度内的等长覆写仍生成新清单");
+    } finally {
+      fs.lstatSync = lstatSync;
+      fs.fstatSync = fstatSync;
+      syncBuiltinESMExports();
+    }
 
     section("B. 敏感内容与链接");
     const unsafe = make("unsafe");

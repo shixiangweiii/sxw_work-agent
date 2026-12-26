@@ -109,13 +109,13 @@ export function checkpointEvidence(
   const tail = entries.at(-1)!.turn;
   for (let i = entries.length - 1; i >= 0 && left > 100; i--) {
     const e = entries[i]!;
-    const { toolCallId, ...meta } = e;
+    const { toolCallId, turn, toolName, resultRef, isError, deniedByHuman } = e;
     const label = labels.get(toolCallId);
     const recent = e.turn >= tail - 1;
     const limit = recent ? 20_000 : 2_000;
     const preview = recent || left > 3_000
       ? excerpt(contents.get(toolCallId)!, Math.min(limit, Math.floor(left / 2))) : undefined;
-    const line = JSON.stringify({ ...meta, label, preview });
+    const line = JSON.stringify({ turn, toolName, resultRef, isError, deniedByHuman, label, preview });
     if (line.length > left && previews.length) break;
     previews.push(line);
     left -= line.length;

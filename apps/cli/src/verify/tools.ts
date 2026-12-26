@@ -24,19 +24,25 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  CollectingTraceSink,
+  CollectingTraceSink, DeclarativeEffectResolver, canonicalWorkspacePath, isPathInsideWorkspace,
   DEFAULT_CONTEXT_POLICY,
   ToolRegistry,
   effectiveRedaction,
   type ContextMessage,
+  type PreparedAction,
   type RunId,
+  type ToolExecutionContext,
 } from "@workagent/harness-runtime";
-import { commonMechanismTools, commonSceneTools, commonTools, renderText } from "@workagent/tools-common";
+import {
+  CommonToolHandler, CommonVerifier, commonMechanismTools, commonSceneTools, commonTools,
+  isPrivateAddress, renderText, writeFileDefinition,
+} from "@workagent/tools-common";
 import { microCaseTools } from "@workagent/micro-cases";
 import { runSegment } from "@workagent/testkit";
 import { DEFAULT_TOOLS, compose } from "../compose.js";
@@ -652,6 +658,7 @@ async function main(): Promise<void> {
 
   // ── D2. edit_file 的结构化诊断与验证
   await sectionEditDiagnostics();
+  await sectionTextLimits();
 
   // ── E. 组合器三方法路由
   await sectionCompositeRouting();
@@ -731,6 +738,44 @@ async function main(): Promise<void> {
           `${!auditBlocked ? "read_file(.workagent) 没挡住 " : ""}` +
           `${!searchBlocked ? "search 没全挡住 " : ""}${!normalStillReadable ? "正常文件被误伤" : ""}`,
     );
+    // 反例：resolveReadTarget 只查请求路径，别名就不再得到统一拒绝。
+    symlinkSync(".workagent", join(fws.root, "audit-alias"));
+    symlinkSync("normal.txt", join(fws.root, "normal-alias"));
+    const aliases = await runTools(fws.root, [
+      { toolCallId: "r1", name: "read_file", input: { path: "audit-alias/private-canary.jsonl" } },
+      { toolCallId: "r2", name: "edit_file", input: { path: ".env", old_string: "absent", new_string: "" } },
+      { toolCallId: "r3", name: "search", input: { path: "audit-alias", pattern: "CANARY" } },
+      { toolCallId: "r4", name: "read_file", input: { path: ".ENV" } },
+      { toolCallId: "r5", name: "search", input: { path: ".", pattern: "正常文件" } },
+      { toolCallId: "r6", name: "read_file", input: { path: "/dev/null" } },
+    ]);
+    const blocked = ["r1", "r2", "r3", "r4"].map((id) => aliases.get(id)?.content.includes("TOOL_READ_DENIED"));
+    const searchCount = parseResult(aliases.get("r5")?.content)["total"];
+    fact("受保护的读取、编辑与搜索 / 普通命中", [blocked, searchCount]);
+    verdict(blocked.every(Boolean) && searchCount === 1, "保护目录按实际路径核对，忽略大小写，编辑诊断遵守读限制，搜索不重复遍历链接");
+    // 反例：去掉 read_file 的 s.isFile() 分支，读空设备会被当成空文件。
+    verdict(!!aliases.get("r6")?.content.includes("TOOL_FILE_NOT_REGULAR"), "read_file 只读普通文件，空设备也须明确拒绝");
+
+    // 反例：safeRealpath 改回 slice(parent.length + 1)，根下首个缺失段会丢失首字符。
+    const missing = "/atlas-verify-new-dir/not-created";
+    verdict(canonicalWorkspacePath(missing) === missing && isPathInsideWorkspace("/", missing), "根路径与多层缺失目录的归属、拼接一致");
+    const outside = tempWorkspace();
+    try {
+      symlinkSync(outside.root, join(fws.root, "another"));
+      const resolveEffect = (path: string) =>
+        new DeclarativeEffectResolver().resolve(writeFileDefinition.effectResolution, { path }, fws.root);
+      // 反例：riskFactsFor 只看字符串前缀，两个路径会得到相同结论。
+      verdict(resolveEffect("another/out.txt").riskFacts.includes("OUTSIDE_WORKSPACE") &&
+        !resolveEffect("out.txt").riskFacts.includes("OUTSIDE_WORKSPACE"), "越界事实与写入执行器均核对真实目录");
+    } finally {
+      outside.cleanup();
+    }
+    // 反例：删掉 IPv6 回环地址规则，展开形式将误判。
+    verdict(["0:0:0:0:0:0:0:1", "ff02::1", "fec0::1", "64:ff9b::1"].every(isPrivateAddress) &&
+      !isPrivateAddress("fc::1"), "IPv6 按地址位检查本地和保留范围，短分组不误判");
+    // 反例：删除对应的任一 addSubnet 就会漏掉该前缀。IPv4-mapped 的公网地址仍须放行。
+    verdict(["::127.0.0.1", "::ffff:0:127.0.0.1", "64:ff9b:1::1"].every(isPrivateAddress) &&
+      !isPrivateAddress("::ffff:8.8.8.8"), "额外拒绝 IPv4 兼容、翻译和局部 NAT64 前缀");
   } finally {
     fws.cleanup();
   }
@@ -760,6 +805,72 @@ async function main(): Promise<void> {
 
   // ── H. 大结果外置
   await sectionBlobExternalization();
+}
+
+async function sectionTextLimits(): Promise<void> {
+  section("D3. 编辑的读前观察、取消、写回与搜索的整文件预判");
+  const ws = tempWorkspace();
+  const handler = new CommonToolHandler();
+  const verifier = new CommonVerifier();
+  const ctx: ToolExecutionContext = {
+    signal: new AbortController().signal, workspaceRoot: ws.root, timezone: "Asia/Shanghai",
+    executionPrivilege: "SANDBOXED", onProgress: () => {},
+  };
+  const action = (toolName: string, normalizedInput: Record<string, string>) =>
+    ({ toolName, normalizedInput }) as PreparedAction;
+  try {
+    const path = "note.txt";
+    const file = join(ws.root, path);
+    writeFileSync(file, "A中文");
+    const edit = action("edit_file", { path, old_string: "A", new_string: "" });
+    const controller = new AbortController();
+    const pending = handler.execute(edit, { ...ctx, signal: controller.signal });
+    controller.abort();
+    const cancelled = await pending;
+    // 反例：删除 executeEditFile 读取异常的取消分支，错误将变成 TOOL_FS_INTERNAL。
+    verdict(cancelled.error?.code === "TOOL_CANCELLED" && cancelled.sideEffectState === "NOT_STARTED" &&
+      readFileSync(file, "utf8") === "A中文", "编辑读取过程中取消能识别为未开始，源文件不变");
+
+    const bytes = 32 * 1024 * 1024 + 1;
+    truncateSync(file, bytes);
+    const pre = await verifier.observePre(edit, ctx);
+    const oversized = await handler.execute(edit, ctx);
+    const read = await handler.execute(action("read_file", { path }), ctx);
+    // 反例：跳过 openTextSource 的大小检查，会为这个稀疏文件计算预期指纹并写回。
+    verdict(!pre && oversized.error?.code === "TOOL_FILE_TOO_LARGE" && oversized.sideEffectState === "NO_EFFECT" &&
+      read.error?.code === "TOOL_FILE_TOO_LARGE" && statSync(file).size === bytes,
+      "读取、编辑和执行前观察都拒绝超过 32 MiB 的文件");
+
+    writeFileSync(file, "A中文");
+    const grow = action("edit_file", { path, old_string: "A", new_string: "x".repeat(bytes) });
+    const growPre = await verifier.observePre(grow, ctx);
+    const grown = await handler.execute(grow, ctx);
+    // 反例：移除 applyEdit 的结果大小拒绝，原文会被替换成之后无法回读核验的文件。
+    verdict(!growPre && grown.error?.code === "TOOL_FILE_TOO_LARGE" && readFileSync(file, "utf8") === "A中文",
+      "编辑完成后将超过回读上限时，写入前拒绝");
+    const shrink = await handler.execute(edit, ctx);
+    // 反例：去掉 truncate 后会残留旧文件尾部。
+    verdict(shrink.ok && readFileSync(file, "utf8") === "中文", "同一句柄缩短文本后不残留旧字节");
+
+    const miss = "无匹配的行\n".repeat(10000);
+    writeFileSync(file, miss);
+    writeFileSync(join(ws.root, "hit.txt"), "前文\nİ[A+B]\n后文");
+    const split = mock.method(String.prototype, "split");
+    try {
+      const result = await handler.execute(action("search", { pattern: "i\u0307[a+b]" }), ctx);
+      const body = JSON.parse(result.output);
+      const splitMiss = split.mock.calls.some((call) => call.this === miss);
+      fact("搜索文件数 / 未命中文件是否拆行 / 命中位置", [body.scannedFiles, splitMiss, body.matches[0]?.line]);
+      // 反例：删掉 if (!possible) continue，未命中的一万行文件也会被 split。
+      verdict(!splitMiss && body.scannedFiles === 2 && body.total === 1 && body.matches[0]?.line === 2 &&
+        body.matches[0]?.before[0] === "前文" && body.matches[0]?.after[0] === "后文",
+        "未命中的文本不拆行，Unicode 小写展开与字面量匹配仍保留上下文");
+    } finally {
+      split.mock.restore();
+    }
+  } finally {
+    ws.cleanup();
+  }
 }
 
 /**

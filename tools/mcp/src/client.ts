@@ -17,7 +17,7 @@
  *   ② `outputSchema` **会解析失败** —— 真实服务器发得出 SDK 解不开的 `$ref`，
  *      处置是把 `outputSchema` 整个 omit 掉重试。**这条是引 SDK 的最好论据**：
  *      手写客户端根本不会预见到它，症状是"某个 server 一接就崩"
- *   ③ `resetTimeoutOnProgress` 要配一个**空的 `onprogress`** —— SDK 只在这个
+ *   ③ `resetTimeoutOnProgress` 要配 `onprogress` —— SDK 只在这个
  *      回调存在时才发 progress token，没有它，长任务会被超时误杀
  *   ④ `structuredContent` 兜底 —— content 空但有结构化结果时要 stringify 回去
  * ══════════════════════════════════════════════════════════════════════
@@ -283,34 +283,37 @@ export async function callTool(
    * **严格 schema 是唯一逼死它的东西。**
    * ══════════════════════════════════════════════════════════════════════
    */
-  const result = await conn.client.request(
-    { method: "tools/call", params: { name: mcpToolName, arguments: args } },
-    ResultSchema,
-    {
-      ...(opts.signal ? { signal: opts.signal } : {}),
-      timeout: opts.timeoutMs,
-      /**
-       * 细节 ③：这两行是**成对**的。
-       *
-       * `onprogress` 存在，SDK 才会在请求里带 progressToken，服务器才会发
-       * 进度通知，`resetTimeoutOnProgress` 才有东西可重置。少写 `onprogress`
-       * 的话另一行静默失效 —— 一个开着但永远不生效的开关。
-       *
-       * 顺带把进度转给 Atlas 的 `ctx.onProgress`。注意工具声明的是
-       * `progressReporting: NONE`（"允许偶尔报，不承诺节奏"）——
-       * 因为**服务器发不发进度通知完全由它自己决定**，
-       * 声明 HEARTBEAT 就是承诺一个可能不存在的节奏。
-       */
-      resetTimeoutOnProgress: true,
-      onprogress: (p) => {
-        const pct =
-          typeof p.total === "number" && p.total > 0
+  // SDK 在收到响应后仍保留 signal 上的取消回调。仅让它看到本次请求的局部信号，
+  // 结束时撤掉两个触发源，避免稍后取消 Run 时又给已结束的请求发送通知。
+  opts.signal?.throwIfAborted();
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(opts.signal?.reason);
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  // SDK 只在进度到来时检查 maxTotalTimeout，最后一次续期后的静默期也须计入总上限。
+  const limit = Math.min(2_147_483_647, Math.ceil(opts.timeoutMs * 4));
+  const timer = setTimeout(() => controller.abort(new DOMException("MCP 请求达到总时限", "TimeoutError")), limit);
+  let result;
+  try {
+    result = await conn.client.request(
+      { method: "tools/call", params: { name: mcpToolName, arguments: args } },
+      ResultSchema,
+      {
+        signal: controller.signal,
+        timeout: opts.timeoutMs,
+        // 只有注册进度回调，SDK 才会发送 progressToken 并在收到通知时续期空闲时限。
+        resetTimeoutOnProgress: true,
+        onprogress: (p) => {
+          const pct = typeof p.total === "number" && p.total > 0
             ? `${Math.round((p.progress / p.total) * 100)}%`
             : `${p.progress}`;
-        opts.onProgress(`${mcpToolName}：${p.message ?? pct}`);
+          opts.onProgress(`${mcpToolName}：${p.message ?? pct}`);
+        },
       },
-    },
-  );
+    );
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
 
   // `ResultSchema` 是 passthrough，字段原样保留 —— 按开放对象读。
   const open = result as Record<string, unknown>;
@@ -346,8 +349,11 @@ function renderContent(result: Record<string, unknown>): {
   const unknown: string[] = [];
 
   for (let index = 0; index < blocks.length; index++) {
-    const b = blocks[index];
-    const block = b as Record<string, unknown>;
+    const block = blocks[index];
+    if (!isRecord(block)) {
+      unknown.push("(非对象)");
+      continue;
+    }
     if (block.type === "text" && typeof block.text === "string") {
       texts.push(block.text as string);
       resources.push({
@@ -460,7 +466,7 @@ function renderContent(result: Record<string, unknown>): {
    *
    * 一个 `ok:true` ＋ 空 output，在模型那里读起来像"执行了，没什么可说的"；
    * 而实际情况是"服务器什么都没回"。两者该引出的下一步动作不同
-   * （前者继续走，后者应该怀疑这次调用）。与 `read_blob` 那条
+   * （前者继续走，后者应该怀疑这次调用）。与 `read_resource` 那条
    * 「分页不是截断，得让它看得出还有下一页」同一条纪律。
    */
   if (texts.length === 0) {
@@ -478,13 +484,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function decodeBase64(value: string): Uint8Array | undefined {
   const compact = value.replace(/\s/g, "");
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 === 1) {
-    return undefined;
-  }
-  const decoded = Buffer.from(compact, "base64");
-  const canonical = decoded.toString("base64").replace(/=+$/g, "");
-  if (canonical !== compact.replace(/=+$/g, "")) return undefined;
-  return new Uint8Array(decoded);
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) return undefined;
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  const length = compact.length - padding;
+  const rest = length % 4;
+  if (rest === 1 || (padding && compact.length % 4 !== 0)) return undefined;
+  // 允许无填充格式，但尾部未使用的 4 或 2 位必须为零，避免将整份图片再编码一次。
+  const tail = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".indexOf(compact[length - 1] ?? "");
+  if ((rest === 2 && (tail & 15)) || (rest === 3 && (tail & 3))) return undefined;
+  return Buffer.from(compact, "base64");
 }
 
 function filenameFromUri(uri: string): { suggestedFilename?: string } {

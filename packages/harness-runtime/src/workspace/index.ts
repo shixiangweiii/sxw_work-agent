@@ -33,65 +33,45 @@
  */
 
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { WorkspaceId } from "../types/ids.js";
 import { asId } from "../types/ids.js";
 import type { ExecutionPrivilege, WorkspaceExecutionSnapshot } from "../types/run.js";
 
-/**
- * 目录的真实路径。目标不存在时向上找**最近一个存在的祖先**再拼回去 ——
- * 与 `tools/common` 的 `isInsideWorkspace` 是同一套解析语义（那边的注释
- * 写着「对不存在的目标走最近已存在祖先的 realpath」）。
- *
- * 两处必须一致：一个判「这个 Run 属于哪个 workspace」，一个判「这次写在不在
- * workspace 内」。口径不同的话，会出现「闸门放行了、写入却被拒」这种
- * 谁都解释不了的状态。
- */
-export function canonicalWorkspacePath(root: string): string {
-  const abs = resolve(root);
-  let probe = abs;
-  const suffix: string[] = [];
+/** 新文件按最近已存在的祖先解析。只有确实不存在的路径段才能直接拼回，
+ * 断链、循环或权限错误不能退化为词法路径通过授权。 */
+export function safeRealpath(path: string): string | undefined {
+  let probe = resolve(path);
+  const tail: string[] = [];
   for (;;) {
     try {
-      return [realpathSync(probe), ...suffix].join("/").replace(/\/+/g, "/");
-    } catch {
+      return join(realpathSync.native(probe), ...tail.reverse());
+    } catch (err) {
       const parent = dirname(probe);
-      // 到根了还解析不了：如实返回词法路径，不猜。
-      if (parent === probe) return abs;
-      suffix.unshift(probe.slice(parent.length + 1));
+      if (parent === probe || (err as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      try {
+        if (lstatSync(probe, { throwIfNoEntry: false })) return undefined;
+      } catch {
+        return undefined;
+      }
+      tail.push(basename(probe));
       probe = parent;
     }
   }
 }
 
-/**
- * 这个路径落在 workspace 内吗 —— **Artifact 归属判定专用**（ADR-0012 收口）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 【定】它与 `tools/common` 的 `isInsideWorkspace` **不是重复的两份**，
- * 因为它们问的不是同一个问题，而且从 ADR-0012 起会**刻意给出不同答案**：
- *
- *   tools/common  「这个工具能不能往这里写？」→ UNRESTRICTED 下**能**
- *   这里           「这份东西算不算本 Run 的交付物？」→ 任何档位下**都不算**
- *
- * 把两者合成一个函数，等于把 ADR-0012 刚刚分开的两件事重新并回去 ——
- * 那正好是本仓反复清理的形态（一个函数同时回答两个问题，
- * 改其中一个语义时另一个静默跟着变）。
- *
- * 【定】它住在 Runtime 侧而不是工具侧，因为它守的是一条 **Runtime 不变量**：
- * `deliveredArtifactIds` 里不许出现 Atlas 无法证明其归属的东西（§17）。
- * 工具侧那道（`run_shell` 早就有）是第二道，两道都不能省（V05 §22.1）。
- *
- * 【定】解析走 `canonicalWorkspacePath`，**不新写一套 realpath**。
- * 词法前缀不够：`effect-resolver.ts` 的 `riskFactsFor` 就是纯词法的，
- * 而一个 workspace 内指向外面的符号链接能从那里一路走到底。
- * ══════════════════════════════════════════════════════════════════════
- */
+/** 身份展示可回退到绝对路径，权限判断必须使用严格的 safeRealpath。 */
+export function canonicalWorkspacePath(root: string): string {
+  return safeRealpath(root) ?? resolve(root);
+}
+
+/** 风险事实和交付物归属统一按真实路径判定。执行器另行检查词法范围和特权档位。 */
 export function isPathInsideWorkspace(root: string, target: string): boolean {
-  const realRoot = canonicalWorkspacePath(root);
-  const realTarget = canonicalWorkspacePath(resolve(root, target));
-  return realTarget === realRoot || realTarget.startsWith(`${realRoot}/`);
+  const realRoot = safeRealpath(root);
+  const realTarget = safeRealpath(resolve(root, target));
+  if (!realRoot || !realTarget) return false;
+  return realTarget === realRoot || realTarget.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep);
 }
 
 /**

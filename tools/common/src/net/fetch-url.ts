@@ -15,10 +15,7 @@
  * | 内容来自外部 | trust 链路**第一次名副其实**                         |
  * | 慢、可取消 | 批 3 的 Progress Guard ＋ 真实的步骤级 AbortSignal    |
  *
- * 第二条值得展开：`compile.ts` 早就把所有 tool_result 标成
- * `EXTERNAL_UNTRUSTED`，`run-loop.ts` 也早就把它喂给 Policy —— 但**此前
- * 流过那条链路的全是用户自己放进 workspace 的内容**。也就是说
- * 「不可信内容」这个概念在阶段 1–2 是一个没有实例的类型。
+ * 网页正文属于外部不可信内容，工具不能从正文推导任何授权。
  * ══════════════════════════════════════════════════════════════════════
  *
  * 【定】不做登录态、不做 Cookie、不做浏览器 —— 那些需要凭证，
@@ -62,8 +59,7 @@ import { htmlToMarkdown } from "./html-to-markdown.js";
  * 实际走的是 `redirect: "follow"`。一个定义了不生效的常量比没有更糟：
  * 读代码的人会以为上限是 5（阶段 3 收口批删掉）。
  *
- * 不改成手动重定向循环：那要求每一跳都重新过一次护栏，复杂度不抵收益，
- * 而**真正守住 SSRF 的是终点复判**（见下面 `finalGuard`），不是跳数。
+ * 终点复判只限制响应正文进入上下文，不能阻止跟随重定向期间已经发出的请求。
  */
 /** 响应体上限。超过就只回元数据 —— 内容本身没有意义地大。 */
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -222,6 +218,7 @@ export async function executeFetchUrl(
      */
     const finalGuard = await assertPublicUrl(res.url || input.url);
     if (!finalGuard.ok) {
+      await res.body?.cancel().catch(() => {});
       return {
         ok: false,
         output: "",
@@ -336,7 +333,7 @@ export async function executeFetchUrl(
                 label: resourceLabelFromUrl(res.url || input.url),
                 mediaType: contentType || "application/octet-stream",
                 ...(suggestedFilename ? { suggestedFilename } : {}),
-                content: new Uint8Array(buf),
+                content: buf,
               },
             ]
         : undefined;
@@ -419,7 +416,7 @@ async function readResponseBody(res: Response, limit: number): Promise<ResponseB
   } finally {
     reader.releaseLock();
   }
-  const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), observed);
+  const bytes = Buffer.concat(chunks, observed);
   return {
     bytes,
     exceeded: false,

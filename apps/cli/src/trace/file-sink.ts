@@ -23,8 +23,9 @@
  * 整份都解析不了 —— 恰好在最需要看轨迹的那种情况下最没用。
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { backwards } from "./backwards.js";
 import { createSegment } from "./langfuse.js";
 import {
   executionPrivilegeOf, isThinkingEffort,
@@ -101,6 +102,7 @@ export interface TraceHeader {
 export class FileTraceSink implements TraceSinkPort {
   warning?: string;
   private headerWritten = false;
+  private finished = false;
   private eventCount = 0;
   private resolvedPath: string | undefined;
   private segmentIndex = 0;
@@ -157,13 +159,13 @@ export class FileTraceSink implements TraceSinkPort {
       mkdirSync(dirname(path), { recursive: true });
 
       /**
-       * 已存在就**续写**，不覆盖。段号 = 文件里已有的 header 行数。
+       * 已存在就**续写**，不覆盖。从上段段尾或段头读取段号。
        *
        * 覆盖会把上一段的轨迹删掉 —— 而跨进程恢复的那次运行，正是最需要
        * 把两段并排着看的时候。
        */
       if (existsSync(path)) {
-        this.segmentIndex = countHeaders(path);
+        this.segmentIndex = prepareNextSegment(path);
       } else {
         writeFileSync(path, "", "utf8");
         this.segmentIndex = 0;
@@ -200,7 +202,8 @@ export class FileTraceSink implements TraceSinkPort {
    */
   finish(footer: Record<string, unknown>): void {
     // 一个事件都没发出过（比如 resume 前就抛了）时没有文件，也就没有 footer 可写。
-    if (!this.resolvedPath || this.warning) return;
+    if (!this.resolvedPath || this.warning || this.finished) return;
+    this.finished = true;
     try {
       this.write({ kind: "footer", segmentIndex: this.segmentIndex, eventCount: this.eventCount, ...footer });
     } catch (error) {
@@ -221,16 +224,12 @@ export class FileTraceSink implements TraceSinkPort {
   }
 }
 
-/** 数已有的 header 行，得出本次是第几段。坏行忽略——它不该让恢复失败。 */
-function countHeaders(path: string): number {
-  let n = 0;
-  for (const line of readFileSync(path, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      if ((JSON.parse(line) as { kind?: string }).kind === "header") n += 1;
-    } catch {
-      /* 忽略 */
-    }
+/** 正常续跑只读最近的 footer。崩溃丢失段尾时退到上一条完整 header。 */
+function prepareNextSegment(path: string): number {
+  // 即使强杀只留下半行，也要先保全原始字节并隔开新段头，否则下一次倒读会丢掉段号。
+  for (const row of backwards(path, () => appendFileSync(path, "\n"))) {
+    if ((row.kind === "header" || row.kind === "footer") &&
+        typeof row.segmentIndex === "number" && Number.isSafeInteger(row.segmentIndex)) return row.segmentIndex + 1;
   }
-  return n;
+  return 0;
 }

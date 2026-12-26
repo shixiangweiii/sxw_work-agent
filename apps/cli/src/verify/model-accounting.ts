@@ -40,6 +40,41 @@ async function beforeDispatch(audit: boolean) {
   } finally { c.db.close(); }
 }
 
+/** 适配器交还尾帧时用户取消。用量可以是完整的，也可能缺少最后一次累计输出。 */
+async function cancelAtTail(missing: boolean) {
+  const model = new ScriptedModelPort([{ toolCalls: [], text: "取消前尾帧" }, { toolCalls: [], text: "恢复完成" }]);
+  const c = open(model);
+  try {
+    let id!: RunId;
+    const invoke = model.invoke.bind(model);
+    model.invoke = async function* (request, signal, observer) {
+      const reply = yield* invoke(request, signal, observer);
+      if (model.turnsConsumed === 1) {
+        if (missing) {
+          reply.usageIncomplete = { input: false, output: true };
+          reply.usage = { ...reply.usage, outputTokens: 0 };
+        }
+        c.runtime.cancel(id);
+      }
+      return reply;
+    };
+    for await (const e of c.runtime.start(c.makeRunSpec("尾帧取消"))) id = e.runId;
+    const before = (await c.runtime.inspect(id))!;
+    if (before.status === "CANCELLED") for await (const _ of c.runtime.resume(id)) { /* 续跑并检查重试归属 */ }
+    const after = (await c.runtime.inspect(id))!;
+    const usage = before.budgetUsage;
+    fact("尾帧缺用量 / 状态 / 阶段 / 未确认 / 续跑关联", [missing, before.status, before.modelAttempt?.phase,
+      usage.unconfirmedModelCalls, !!after.modelAttempt?.retryOf]);
+    // M8 完整组把用户取消并入 incomplete 会虚增未确认。缺失组去掉阶段判断的 interrupted 会丢失 retryOf。
+    verdict(before.status === "CANCELLED" && before.turnCount === 0 && usage.modelCalls === 1 &&
+      usage.inputTokens === 100 && usage.outputTokens === (missing ? 0 : 20) && usage.unconfirmedModelCalls === Number(missing) &&
+      before.modelAttempt?.phase === (missing ? "INTERRUPTED_UNKNOWN_USAGE" : "COMPLETED") &&
+      after.status === "COMPLETED" && after.modelAttempt?.retryOf === (missing ? before.modelAttempt.invocationId : undefined) &&
+      after.budgetUsage.unconfirmedModelCalls === Number(missing) && !JSON.stringify(model.requestBodies).includes("取消前尾帧"),
+    "M8 " + (missing ? "缺用量" : "完整用量") + " 尾帧发生取消时不接纳回复，按实际用量确定是否挂账和关联重试");
+  } finally { c.db.close(); }
+}
+
 async function partialStream(cancel: boolean, withTool = false) {
   let calls = 0;
   const tail = "未结束的回答";
@@ -245,4 +280,7 @@ await runVerify(async () => {
   section("E. 流内报错后重试，正文中途退出并冷启动");
   await lostStream();
   await usageWriteFailure();
+  section("F. 供应商返回后、接纳回复前取消");
+  await cancelAtTail(false);
+  await cancelAtTail(true);
 }, ws.cleanup);

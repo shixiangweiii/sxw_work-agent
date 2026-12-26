@@ -17,7 +17,7 @@ const model = new ScriptedModelPort([
 ], estimateFromBody);
 const c = compose({
   workspaceRoot: root, trace: new NullTraceSink(),
-  skillsCatalog: prepareSkills(join(root, "skills")),
+  skillsCatalog: await prepareSkills(join(root, "skills")),
   approvalDecider: async () => ({ approved: false }),
   modelPortOverride: model,
   contextPolicy: {

@@ -24,7 +24,7 @@ import type { ModelUsage, RunSpec } from "../types/run.js";
 import type { ContextMessage } from "../types/transcript.js";
 import type { ModelContent } from "../types/context.js";
 import type { RunId } from "../types/ids.js";
-import type { RuntimePorts } from "../ports/index.js";
+import type { ModelRequest, RuntimePorts } from "../ports/index.js";
 import { compileFrame, persistStopIndex } from "../context/compile.js";
 import { contextComposition } from "../context/diagnostics.js";
 import { lastVisibleNote, NO_GAIN_LIMIT } from "../context/checkpoint.js";
@@ -84,6 +84,7 @@ export async function* runLoop(
   const registry = new ToolRegistry(spec.agentSpec.toolSnapshots);
   const usedToolCallIds = deps.usedToolCallIds ?? new Set<string>();
   const now = (): number => ports.clock.now();
+  const totalNow = () => Math.max(now(), budget.totalClockFloorAt);
 
   /**
    * D-2：事件号一律向 transcript store 要，不再维护本地计数器。
@@ -99,7 +100,7 @@ export async function* runLoop(
     type: T,
     payload: Extract<RunEvent, { type: T }>["payload"],
   ): Promise<RunEvent> => {
-    lastSequence = await ports.transcript.nextSequence(runId, lastSequence);
+    lastSequence = await ports.transcript.nextSequence(runId, lastSequence, type === "ModelStreamDelta");
     const e = { runId, sequence: lastSequence, occurredAt: now(), type, payload } as RunEvent;
     ports.trace.emit(e);
     return e;
@@ -222,15 +223,27 @@ export async function* runLoop(
     }
   }
 
-  // 正常回复已与终态一起提交。其他出口仍要保存最后累计事实，事件一律带最终交接。
+  // 计数、子任务回收也消耗活跃时间。保留定时器触发时校正过的下限。
+  function refreshActiveTime() {
+    const activeWallClockMs = Math.max(activeNow(), state.budgetUsage.activeWallClockMs);
+    state = { ...state, budgetUsage: { ...state.budgetUsage, activeWallClockMs } };
+  }
+
+  // 正常收尾可能在回收子任务或复检文件时被取消。转入取消结算时不再重复回收、复检。
+  let closedForFinish = false;
+  async function closeForFinish() {
+    if (closedForFinish) return;
+    await closeJobs();
+    if (!interrupts.paused) await recheckDeliverables(runId, ports, artifactChecks);
+    closedForFinish = true;
+  }
+
+  // 正常回复已与终态一起提交。其他出口保存最后累计事实，暂停段不广播终态。
   async function* finish(
     terminal: Terminal,
     completed?: ReturnType<typeof settleOutcome>,
   ): AsyncGenerator<RunEvent, RunLoopResult> {
-    if (!completed) {
-      await closeJobs();
-      if (!interrupts.paused) await recheckDeliverables(runId, ports, artifactChecks);
-    }
+    if (!completed) await closeForFinish();
     const contextStop = terminal.reason === "CONTEXT_EXHAUSTED";
     const stopIndex = contextStop ? await persistStopIndex(state.messages, ports.resources) : undefined;
     const summary = contextStop
@@ -243,6 +256,7 @@ export async function* runLoop(
     if (!completed) {
       const cancelled = outcome.kind === "CANCELLED";
       const paused = cancelled && interrupts.paused;
+      refreshActiveTime();
       const facts = snapshotFacts();
       if (!paused) facts.finalOutcome = outcome;
       if (stopIndex?.ref) facts.contextStopIndexRef = stopIndex.ref;
@@ -280,10 +294,23 @@ export async function* runLoop(
     let checkpoint: BudgetCheckpoint | undefined;
     if (policy.onExhausted === "ASK_USER" && !failure && !summaryOnly) {
       await closeJobs("PAUSE");
+      if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
+      // 等待回收也消耗活跃时间。子模型此时才可能交回最后一笔用量。
+      const createdAt = now();
+      refreshActiveTime();
+      const settled = budgetVerdicts({
+        usage: delegation?.pool.total(state.budgetUsage) ?? state.budgetUsage,
+        consecutiveFailures: state.consecutiveFailures, budgets, policy, now: Math.max(createdAt, budget.totalClockFloorAt),
+      }).filter((v) => v.kind === "HARD");
+      // 定时器可能先于时钟读数达到限值，保留刚触发的 deadline。
+      hits = [...settled, ...hits.filter((hit) =>
+        (hit.axis === "activeWallClockMs" || hit.axis === "totalWallClockMs") &&
+        !settled.some((v) => v.axis === hit.axis))];
+      if (!hits.length) throw new Error("回收后已无触顶资源，拒绝写入空预算检查点。");
       checkpoint = {
         checkpointId: ports.ids.next("budget"),
         blocked: hits.flatMap(({ axis }) => axis === "consecutiveFailures" ? [] : [axis]),
-        createdAt: now(), revision: budget.revision,
+        createdAt, revision: budget.revision,
       };
       // 同事务提交后才向外发通知。退出生成器，释放前台，等待期间不持有活的审批 Promise。
       lastSequence = await ports.transcript.append({
@@ -308,10 +335,30 @@ export async function* runLoop(
     const activeWallClockMs = total ? activeNow() : Math.max(activeNow(), budgets.maxActiveWallClockMs);
     state = { ...state, budgetUsage: { ...state.budgetUsage, activeWallClockMs } };
     const verdicts = budgetVerdicts({
-      usage: state.budgetUsage, consecutiveFailures: state.consecutiveFailures, budgets, policy,
-      now: total ? Math.max(now(), state.budgetUsage.startedAt + budgets.maxTotalWallClockMs!) : now(),
+      usage: delegation?.pool.total(state.budgetUsage) ?? state.budgetUsage,
+      consecutiveFailures: state.consecutiveFailures, budgets, policy,
+      now: total ? Math.max(totalNow(), state.budgetUsage.startedAt + budgets.maxTotalWallClockMs!) : totalNow(),
     });
     return yield* onHardLimit(verdicts.filter((v) => v.kind === "HARD"));
+  }
+
+  // 调用前、等待预占及审计通知后都需重新取余额。只在轮间检查无法打断单次耗尽全部预算的请求。
+  function callWindow() {
+    const activeMs = budgets.maxActiveWallClockMs - activeNow();
+    const totalMs = (budgets.maxTotalWallClockMs ?? Infinity) - (totalNow() - state.budgetUsage.startedAt);
+    const familyMs = ports.parentBudget?.remainingMs(now()) ?? Infinity;
+    const remainingMs = policy.mode === "UNLIMITED" ? Infinity : Math.min(activeMs, totalMs, familyMs);
+    return {
+      remainingMs,
+      // Node 会把超出有符号 32 位范围的延迟当作 1ms。长任务只继承用户取消。
+      signal: () => remainingMs > 2_147_483_647 ? interrupts.signal : interrupts.stepSignal(remainingMs),
+      onDeadline: () => {
+        if (familyMs >= Math.min(activeMs, totalMs)) return finishOnCallDeadline(totalMs < activeMs);
+        if (!ports.parentBudget?.pauseOnLimit) return finish({ reason: "BUDGET_EXHAUSTED" });
+        interrupts.paused = true;
+        return finish({ reason: "ABORTED_STREAMING" });
+      },
+    };
   }
 
   // ════════════════════════════════════════════════════════ while(true)
@@ -322,13 +369,6 @@ export async function* runLoop(
   }
 
   while (true) {
-    const notices = [...interrupts.jobs.notifications(), ...(delegation?.notifications() ?? [])];
-    if (notices.length && !interrupts.aborted) {
-      state = { ...state, messages: await appendAndPush(state.messages, {
-        role: "user", origin: "RUNTIME", turn: state.turnCount,
-        content: [{ type: "text", text: "[系统事件] " + notices.join("\n") }],
-      }) };
-    }
     const pendingProgress = progress.checkpoint.pending;
     if (pendingProgress) {
       // 配对已提交、状态投影还没写完时崩溃，恢复也不能绕过硬停。
@@ -387,12 +427,22 @@ export async function* runLoop(
       usage: charged,
       consecutiveFailures: state.consecutiveFailures,
       budgets, policy,
-      now: now(),
+      now: totalNow(),
     });
 
     state = { ...state, budgetUsage: budgetState };
     const hard = verdicts.filter((verdict) => verdict.kind === "HARD");
     if (hard.length) return yield* onHardLimit(hard);
+    // 读取通知会标为已投递。仅在接下来允许继续执行工具时消费。
+    if (!summaryOnly) {
+      const notices = [...interrupts.jobs.notifications(), ...(delegation?.notifications() ?? [])];
+      if (notices.length) {
+        state = { ...state, messages: await appendAndPush(state.messages, {
+          role: "user", origin: "RUNTIME", turn: state.turnCount,
+          content: [{ type: "text", text: "[系统事件] " + notices.join("\n") }],
+        }) };
+      }
+    }
     for (const verdict of verdicts) {
       const warningKey = verdict.axis + ":" + verdict.limit;
       if (summaryOnly || verdict.kind !== "SOFT" || softLimitAnnounced.has(warningKey)) continue;
@@ -451,6 +501,7 @@ export async function* runLoop(
     }
 
     yield await emit("TurnStarted", { turn: state.turnCount + 1 });
+    if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
 
     // ── ① 上下文治理
     // 总结只额外授权一轮，不能借此提高累计输出限额。
@@ -491,7 +542,14 @@ export async function* runLoop(
        * 恢复当天 —— 冻到 Run 级会让产物写上启动那天的日期。
        */
       timeFactAt: segmentStartedAt,
+    }).catch((error: unknown) => {
+      if (!interrupts.aborted) throw error;
+      return undefined;
     });
+    if (!compiled || interrupts.aborted) {
+      if (compiled?.stagedCompactionRefs) await ports.resources.discardUncommitted(compiled.stagedCompactionRefs);
+      return yield* finish({ reason: "ABORTED_TOOLS" });
+    }
 
     const completion = compiled.compaction?.completed;
     const previousNoGain = consecutiveNoGain;
@@ -610,6 +668,7 @@ export async function* runLoop(
       return yield* finish({ reason: "MODEL_ERROR", error: err });
     }
 
+    if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
     const frame = compiled.frame;
     lastSequence = await ports.transcript.append({
       runId, kind: "RUN_META", createdAt: now(),
@@ -627,7 +686,8 @@ export async function* runLoop(
       source: compiled.count.source, accuracy: compiled.count.accuracy,
       baseTokens: compiled.count.baseTokens, fallbackReason: compiled.count.fallbackReason,
       softLimit: spec.agentSpec.contextPolicy.softInputLimitTokens, hardLimit: inputLimit,
-      targetTokens: spec.agentSpec.contextPolicy.compactTargetTokens, reservedOutputTokens: frame.reservedOutputTokens,
+      targetTokens: Math.min(spec.agentSpec.contextPolicy.compactTargetTokens, inputLimit),
+      reservedOutputTokens: frame.reservedOutputTokens,
       composition: contextComposition(frame),
       fixedOverheadTokens: frame.fixedOverheadTokens,
       compacted: compiled.compactionApplied.length > 0,
@@ -642,109 +702,109 @@ export async function* runLoop(
     });
 
     // ── ② 调模型
-    // 父子可能在编译期间交错完成。发起请求前再同步核对，避免并发透支调用次数。
+    // 即使没有装配委派工具，编帧也可能耗尽墙钟。先检查再打开模型审计。
     if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
-    const denied = pool?.reserve(runId, now());
-    if (denied?.length) {
-      if (ports.parentBudget?.pauseOnLimit) {
-        interrupts.paused = true;
-        return yield* finish({ reason: "ABORTED_TOOLS" });
+    let window = callWindow();
+    if (window.remainingMs <= 0) return yield* window.onDeadline();
+    if (pool) {
+      let denied = pool.reserve(runId, now());
+      // 预占期间仅等待派发登记，不关闭子任务、插话或后台作业。醒来同时重查时钟和共享预算。
+      while (denied === "WAIT") {
+        const signal = window.signal();
+        await pool.waitForRelease(signal);
+        if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
+        if (signal.aborted) return yield* window.onDeadline();
+        window = callWindow();
+        if (window.remainingMs <= 0) return yield* window.onDeadline();
+        denied = pool.reserve(runId, now());
       }
-      state = { ...state, budgetUsage: { ...state.budgetUsage, activeWallClockMs: activeNow() } };
-      return yield* onHardLimit(denied);
+      if (denied.length) {
+        if (ports.parentBudget?.pauseOnLimit) {
+          interrupts.paused = true;
+          return yield* finish({ reason: "ABORTED_TOOLS" });
+        }
+        refreshActiveTime();
+        return yield* onHardLimit(denied);
+      }
     }
-    const request = ports.protocol.buildRequest(frame);
-    const startedAt = now();
-    const audit = new FailOpenModelInvocationAudit(
-      ports.modelAudit,
-      {
-        runId,
-        invocationId: frame.invocationId,
-        frameId: frame.id,
-        turn: state.turnCount + 1,
-        endpointProfileVersion: frame.endpointProfileVersion,
-        modelId: request.modelId,
-        startedAt,
-        // 图像字节不进审计（CU-8，见 omitLiveImageBytes）；其余逐字是实际请求。
-        requestBody: omitLiveImageBytes(request.body, frame.liveImages),
-      },
-      now,
-      spec.origin.kind !== "EVAL",
-    );
+
+    let request: ModelRequest;
+    let startedAt: number;
+    let audit: FailOpenModelInvocationAudit;
+    let callSignal: AbortSignal;
     const auditFailureEvent = async (): Promise<RunEvent | undefined> => {
       const failure = audit.takeFailure();
       if (!failure) return undefined;
       return emit("ModelInvocationAuditFailed", {
-        invocationId: frame.invocationId,
-        stage: failure.stage,
-        message: failure.message,
+        invocationId: frame.invocationId, stage: failure.stage, message: failure.message,
       });
     };
-    const openWarning = await auditFailureEvent();
-    if (openWarning) yield openWarning;
-    // 编帧及审计通知都可让出控制权。已取消时只释放进程内预占，不登记尚未发送的请求。
-    if (interrupts.aborted) {
-      pool?.record(runId, state.budgetUsage);
-      audit.finish({ outcome: "INTERRUPTED", finishedAt: now(), durationMs: now() - startedAt,
-        interruptionReason: "USER_ABORT" });
-      return yield* finish({ reason: "ABORTED_TOOLS" });
-    }
-
-    /**
-     * ── C1：给在途模型调用挂预算 deadline ────────────────────────────────
-     *
-     * 【定】不挂的话，`maxActiveWallClockMs` 的真实语义是
-     * **「至少 N 毫秒、上不封顶」** —— 预算只在循环顶部查一次，
-     * 而两次检查之间的那一个模型调用可以跑任意久。
-     *
-     * 2026-08-28 办公任务实跑：三次 trial 分别在 645 / 809 / 1,011 秒才结算，
-     * 限额是 600 秒；其中 trial3 的**最后一次调用单独跑了 613 秒**，
-     * 一次调用就超过了整个预算。循环入口的 active 从 404,093ms
-     * 一步跳到 806,406ms —— 480s 软限带和 600s 硬限带被同一次调用一起跨过，
-     * 所以连软限提醒都没发出过。
-     *
-     * `stepSignal()` 早就写好了（`loop/interrupt/index.ts`），
-     * 它此前属于「已声明未接线」，这里接上其中一处。
-     *
-     * 下限取 1ms 而不是 0：额度已经耗尽时也要真的发起再立刻中断，
-     * 这样走的仍然是同一条 deadline 分支。若在这里直接返回，
-     * 「额度恰好为 0」会变成一条没有判据覆盖的独立路径。
-     */
-    const remainingActiveMs = budgets.maxActiveWallClockMs - activeNow();
-    const remainingTotalMs = budgets.maxTotalWallClockMs === undefined
-      ? Infinity : budgets.maxTotalWallClockMs - (now() - state.budgetUsage.startedAt);
-    const totalDeadline = remainingTotalMs < remainingActiveMs;
-    const familyMs = ports.parentBudget?.remainingMs(now()) ?? Infinity;
-    const remainingMs = Math.min(remainingActiveMs, remainingTotalMs, familyMs);
-    // 不向 Node 定时器传 Infinity 或超过有符号 32 位范围的数。长任务只继承用户取消。
-    const callSignal = policy.mode === "UNLIMITED" || remainingMs > 2_147_483_647
-      ? interrupts.signal : interrupts.stepSignal(Math.max(1, remainingMs));
-
-    /**
-     * 【定】判别式是「用户没取消，但这次调用的 signal 断了」。
-     *
-     * `interrupts.aborted` 读的是**用户那个 controller**，
-     * `callSignal` 是它与 deadline 的 `AbortSignal.any()`。
-     * 两者一比就能分清是谁 abort 的 —— 不需要去解析 DOMException 的 name。
-     */
-    const deadlineHit = (): boolean => !interrupts.aborted && callSignal.aborted;
-
-    // 父额度可能先于子额度耗尽。子任务就地停止，追加预算始终由父入口处理。
-    const onDeadline = () => {
-      if (familyMs >= Math.min(remainingActiveMs, remainingTotalMs)) return finishOnCallDeadline(totalDeadline);
-      if (!ports.parentBudget?.pauseOnLimit) return finish({ reason: "BUDGET_EXHAUSTED" });
-      interrupts.paused = true;
-      return finish({ reason: "ABORTED_STREAMING" });
+    // 同步落盘和消费尾帧都可能抢在定时器回调之前结束，必须按实际时钟复核。
+    const deadlineHit = () => !interrupts.aborted && policy.mode !== "UNLIMITED" &&
+      (callSignal.aborted || activeNow() >= budgets.maxActiveWallClockMs ||
+        totalNow() - state.budgetUsage.startedAt >= (budgets.maxTotalWallClockMs ?? Infinity) ||
+        ports.parentBudget?.remainingMs(now()) === 0);
+    const stopBeforeDispatch = async function* (): AsyncGenerator<RunEvent, RunLoopResult> {
+      pool?.release(runId);
+      const finishedAt = now();
+      audit.finish({ outcome: "INTERRUPTED", finishedAt, durationMs: finishedAt - startedAt,
+        interruptionReason: interrupts.aborted ? "USER_ABORT" : "DEADLINE" });
+      const warning = await auditFailureEvent();
+      if (warning) yield warning;
+      if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
+      return yield* window.onDeadline();
     };
-    // 请求可能已经出网而进程未收到任何字节。先扣次数，只有拿到用量才解除待确认。
-    const retryOf = modelAttempt?.phase === "INTERRUPTED_UNKNOWN_USAGE" ? modelAttempt.invocationId : undefined;
-    modelAttempt = { invocationId: frame.invocationId, turn: state.turnCount + 1, startedAt, phase: "DISPATCHED", retryOf };
-    state = { ...state, budgetUsage: {
-      ...state.budgetUsage, modelCalls: state.budgetUsage.modelCalls + 1,
-      unconfirmedModelCalls: (state.budgetUsage.unconfirmedModelCalls ?? 0) + 1, activeWallClockMs: activeNow(),
-    } };
-    lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
-    pool?.record(runId, state.budgetUsage);
+    let pendingCommit = false;
+    try {
+      request = ports.protocol.buildRequest(frame);
+      startedAt = now();
+      audit = new FailOpenModelInvocationAudit(ports.modelAudit, {
+        runId, invocationId: frame.invocationId, frameId: frame.id, turn: state.turnCount + 1,
+        endpointProfileVersion: frame.endpointProfileVersion, modelId: request.modelId, startedAt,
+        // 图像字节不进审计（CU-8，见 omitLiveImageBytes）；其余逐字是实际请求。
+        requestBody: omitLiveImageBytes(request.body, frame.liveImages),
+      }, now, spec.origin.kind !== "EVAL");
+      const openWarning = await auditFailureEvent();
+      if (openWarning) yield openWarning;
+
+      window = callWindow();
+      if (interrupts.aborted || window.remainingMs <= 0) return yield* stopBeforeDispatch();
+      callSignal = window.signal();
+      // 请求可能已出网而进程未收到任何字节。先扣次数，只有拿到用量或确知未投递才解除待确认。
+      const priorAttempt = modelAttempt;
+      const priorUsage = state.budgetUsage;
+      const retryOf = modelAttempt?.phase === "INTERRUPTED_UNKNOWN_USAGE" ? modelAttempt.invocationId : undefined;
+      modelAttempt = { invocationId: frame.invocationId, turn: state.turnCount + 1, startedAt, phase: "DISPATCHED", retryOf };
+      state = { ...state, budgetUsage: {
+        ...state.budgetUsage, modelCalls: state.budgetUsage.modelCalls + 1,
+        unconfirmedModelCalls: (state.budgetUsage.unconfirmedModelCalls ?? 0) + 1, activeWallClockMs: activeNow(),
+      } };
+      const entry = makeRunFactsEntry(runId, snapshotFacts(), now());
+      pendingCommit = true;
+      lastSequence = await ports.transcript.append(entry);
+      if (interrupts.aborted || deadlineHit()) {
+        // 尚未调用 ModelPort。原派发登记保留，追加更正恢复上次请求及其重试关系。
+        // 更正回执到达前仍占用名额。若写入抛错，由恢复或子任务协调器按实际提交结果重建。
+        const usage = { ...priorUsage, activeWallClockMs: Math.max(activeNow(), state.budgetUsage.activeWallClockMs) };
+        const facts = { ...snapshotFacts({ ...state, budgetUsage: usage }), modelAttempt: priorAttempt };
+        const correction = makeRunFactsEntry(runId, facts, now());
+        lastSequence = await ports.transcript.append({
+          ...correction, meta: { ...correction.meta, undispatchedInvocationId: frame.invocationId },
+        });
+        modelAttempt = priorAttempt;
+        state = { ...state, budgetUsage: usage };
+        pool?.record(runId, usage);
+        pendingCommit = false;
+        return yield* stopBeforeDispatch();
+      }
+      pool?.record(runId, state.budgetUsage);
+      pendingCommit = false;
+    } finally {
+      // 子任务提交抛错时可能只丢了回执。协调器回读后才可替换或释放这笔预占。
+      if (!pendingCommit || !ports.parentBudget) pool?.release(runId, pendingCommit);
+      if (pendingCommit) audit!.closeIncomplete();
+    }
+    const { onDeadline } = window;
     // 首帧、后续用量和最终回复都是同一笔请求的累计值。始终从派发时的余额算，避免重复扣费。
     const dispatched = state.budgetUsage;
     const withUsage = (usage: ModelUsage) => ({
@@ -786,7 +846,8 @@ export async function* runLoop(
     }
     if (!invocation) {
       const err = failure?.error;
-      modelAttempt = { ...modelAttempt, phase: callSignal.aborted ? "INTERRUPTED_UNKNOWN_USAGE" : "FAILED" };
+      const expired = deadlineHit();
+      modelAttempt = { ...modelAttempt, phase: interrupts.aborted || expired ? "INTERRUPTED_UNKNOWN_USAGE" : "FAILED" };
       // 未拿到 usage 的异常保留先前扣除的次数，不估算未知的 Token 用量。
       state = {
         ...state, budgetUsage: {
@@ -803,22 +864,17 @@ export async function* runLoop(
        * 别的实现完全可以抛 AbortError —— 那时若直接 classifyError，
        * 一次预算撞墙会被记成 `MODEL_ERROR`，成因线索当场丢失。
        */
-      if (deadlineHit()) {
+      if (expired || interrupts.aborted) {
         const finishedAt = now();
         audit.finish({
           outcome: "INTERRUPTED",
           finishedAt,
           durationMs: finishedAt - startedAt,
-          interruptionReason: "DEADLINE",
+          interruptionReason: interrupts.aborted ? "USER_ABORT" : "DEADLINE",
         });
         const auditWarning = await auditFailureEvent();
         if (auditWarning) yield auditWarning;
-        return yield* onDeadline();
-      }
-
-      if (interrupts.aborted && ports.parentBudget) {
-        audit.finish({ outcome: "INTERRUPTED", finishedAt: now(), durationMs: now() - startedAt,
-          interruptionReason: "USER_ABORT" });
+        if (!interrupts.aborted) return yield* onDeadline();
         return yield* finish({ reason: "ABORTED_STREAMING" });
       }
       const e = ports.protocol.classifyError(err);
@@ -885,7 +941,8 @@ export async function* runLoop(
       return yield* finish({ reason: "MODEL_ERROR", error: e });
     }
 
-    if (ports.parentBudget && callSignal.aborted) invocation = { ...invocation, interrupted: true };
+    // 完整尾帧与用户取消、执行段截止可以同时到达。是否采纳回复与模型是否完整交回用量分别判断。
+    const expired = deadlineHit();
     const invocationFinishedAt = now();
     audit.finish({
       outcome: invocation.interrupted ? "INTERRUPTED" : "COMPLETED",
@@ -894,7 +951,7 @@ export async function* runLoop(
       result: invocation,
       ...(invocation.interrupted
         ? {
-            interruptionReason: deadlineHit()
+            interruptionReason: expired
               ? "DEADLINE" as const
               : interrupts.aborted
                 ? "USER_ABORT" as const
@@ -907,8 +964,6 @@ export async function* runLoop(
     const incomplete = invocation.interrupted || invocation.replyIssue === "MODEL_INVALID_USAGE" ||
       invocation.replyIssue === "MODEL_STREAM_INCOMPLETE";
     const unknownUsage = incomplete || !!invocation.usageIncomplete;
-    modelAttempt = { ...modelAttempt, phase: incomplete ? "INTERRUPTED_UNKNOWN_USAGE"
-      : invocation.replyIssue ? "FAILED" : "COMPLETED" };
     const usageAfter = {
       ...withUsage(usage),
       unconfirmedModelCalls: (dispatched.unconfirmedModelCalls ?? 1) - (unknownUsage ? 0 : 1),
@@ -927,11 +982,13 @@ export async function* runLoop(
       invocation.toolCalls.some((c) => usedToolCallIds.has(c.toolCallId));
     const summaryViolation = summaryOnly &&
       (invocation.toolCalls.length > 0 || invocation.content.some((c) => c.type === "tool_call"));
-    const pauseForBudget = deadlineHit() && policy.onExhausted === "ASK_USER";
+    const invalidReply = invocation.replyIssue || summaryViolation || duplicateId ||
+      observations.some((o) => o?.disposition === "FAIL_FAST");
     const complete = invocation.toolCalls.length === 0;
     const emptyOutput = invocation.stopReason === "max_tokens" && complete &&
       !invocation.content.some((part) => part.type === "text" && part.text.trim());
     const truncatedToolCall = (invocation.droppedToolCalls ?? 0) > 0 ||
+      (invocation.stopReason === "max_tokens" && !complete) ||
       (invocation.stopReason === "tool_use" && complete);
     const batchCheckpoint = {
       turnCount: state.turnCount + 1,
@@ -940,19 +997,24 @@ export async function* runLoop(
     };
     let messages = state.messages;
     let outcome: ReturnType<typeof settleOutcome> | undefined;
-    if (invocation.replyIssue || observations.some((o) => o?.disposition === "FAIL_FAST") ||
-        summaryViolation || pauseForBudget || duplicateId || invocation.interrupted || emptyOutput || truncatedToolCall) {
+    const discard = expired || invalidReply || invocation.interrupted || emptyOutput || truncatedToolCall;
+    // 生成期间收到的新指示尚未送达模型。保留本轮回复，下一轮先投递插话再继续。
+    const conclude = !discard && !interrupts.aborted && complete && (!interrupts.interjections.pending || summaryOnly);
+    if (conclude) {
+      // 回收会让出执行权，其他并行请求在此期间也要看到完整的累计用量。
+      pool?.record(runId, usageAfter);
+      await closeForFinish();
+      batchCheckpoint.budgetUsage.activeWallClockMs = Math.max(activeNow(), usageAfter.activeWallClockMs);
+    }
+    const interrupted = invocation.interrupted || interrupts.aborted;
+    modelAttempt = { ...modelAttempt, phase: incomplete || ((expired || interrupted) && unknownUsage) ? "INTERRUPTED_UNKNOWN_USAGE"
+      : invocation.replyIssue ? "FAILED" : "COMPLETED" };
+    if (discard || interrupted) {
       pool?.record(runId, usageAfter);
       lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     } else {
       pool?.record(runId, batchCheckpoint.budgetUsage);
       lastAssistantText = textOf(invocation.content) ?? lastAssistantText;
-      // 生成期间收到的新指示尚未送达模型。保留本轮回复，下一轮先投递插话再继续。
-      const conclude = complete && (!interrupts.interjections.pending || summaryOnly);
-      if (conclude) {
-        await closeJobs();
-        await recheckDeliverables(runId, ports, artifactChecks);
-      }
       const facts = snapshotFacts(batchCheckpoint);
       if (conclude) {
         outcome = settleOutcome({
@@ -978,6 +1040,13 @@ export async function* runLoop(
       durationMs: invocationFinishedAt - startedAt,
     });
 
+    // 截止或父任务暂停时只保留用量。允许接续的子任务不能看到一轮虚构的取消回执。
+    if (expired && !interrupts.aborted) return yield* onDeadline();
+    // 取消优先于协议报错。异常、越权和重号调用都不能进入恢复历史，也不能合成取消配对。
+    if (interrupted && interrupts.paused) return yield* finish({ reason: "ABORTED_STREAMING" });
+    if (interrupts.aborted && (expired || invalidReply)) {
+      return yield* finish({ reason: "ABORTED_STREAMING" });
+    }
     if (invocation.replyIssue) {
       const safeMessage = {
         MODEL_STREAM_INCOMPLETE: "模型响应未完整结束，保留已收到的内容，未执行本轮工具。",
@@ -1033,10 +1102,6 @@ export async function* runLoop(
     if (summaryViolation) {
       return yield* finish({ reason: "BUDGET_EXHAUSTED" });
     }
-    if (pauseForBudget) {
-      // 尚未执行任何工具。丢弃截断调用，避免崩在助手消息与合成结果之间时被当成待重试操作。
-      return yield* onDeadline();
-    }
     if (duplicateId) {
       const error = makeError({
         code: "MODEL_DUPLICATE_TOOL_CALL_ID", source: "MODEL_PROVIDER", category: "PROTOCOL",
@@ -1048,7 +1113,7 @@ export async function* runLoop(
     }
 
     // 流式中断：半截内容不进入后续 Context，未闭合的 call 已被适配器丢弃。
-    if (invocation.interrupted) {
+    if (interrupted) {
       // 已发出但无 result 的 tool_use 在此合成 —— 三条中断路径之一。
       if (invocation.toolCalls.length > 0) {
         const synthesized = invocation.toolCalls.map(
@@ -1067,19 +1132,16 @@ export async function* runLoop(
         const content = invocation.content.filter((part) => part.type === "reasoning" || part.type === "tool_call");
         // 不分两次提交，否则崩在中间会把已取消的调用变成恢复时待投递的调用。
         const turn = state.turnCount + 1;
+        // 用户仍可恢复 CANCELLED。保留配对就占一个轮号，但未执行工具不计工具次数。
+        state = { ...state, turnCount: turn, budgetUsage: { ...state.budgetUsage, turns: turn },
+          modelErrorRetries: 0, outputLimitRecoveries: 0, maxOutputTokensOverride: undefined };
         lastSequence = await ports.transcript.append({
           runId, kind: "MESSAGE", createdAt: now(),
           message: { role: "assistant", origin: "MODEL", turn, content },
           pairedToolResult: { role: "user", origin: "TOOL", turn, content: synthesized },
+          pairedFacts: snapshotFacts(),
         });
       }
-      /**
-       * 【定】按 abort 的**来源**分流，不要一律记成 ABORTED_STREAMING。
-       *
-       * 上面合成未配对 tool_result 的逻辑两条路都要走（不变量 8 与谁 abort 无关），
-       * 分流只发生在出口这一行。
-       */
-      if (deadlineHit()) return yield* onDeadline();
       return yield* finish({ reason: "ABORTED_STREAMING" });
     }
 
@@ -1096,7 +1158,7 @@ export async function* runLoop(
             retryability: "AFTER_ENVIRONMENT_CHANGE",
             sideEffectState: "NO_EFFECT",
             safeMessage: truncatedToolCall
-              ? `模型发起的 ${invocation.droppedToolCalls} 个工具调用不完整（未闭合或参数 JSON 不完整，stop_reason=${invocation.stopReason}），` +
+              ? `工具调用批次不完整（stop_reason=${invocation.stopReason}，丢弃 ${invocation.droppedToolCalls ?? 0} 个未闭合调用），` +
                 `没有执行，也不按「完成」结算；第 ${attempt} 次抬高输出上限重试`
               : `输出预算被推理吃光（stop_reason=max_tokens 且正文为空），第 ${attempt} 次抬高上限重试`,
           }),

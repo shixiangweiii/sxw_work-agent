@@ -6,8 +6,11 @@ import { execFile } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { readBudgetState, readRunFacts } from "@workagent/harness-runtime";
+import { budgetSnapshot, readBudgetState, readRunFacts } from "@workagent/harness-runtime";
 import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
+import { PassThrough } from "node:stream";
+import { requestBudget } from "../budget-prompt.js";
+import { StdinChannel } from "../stdin-channel.js";
 import { REPO_ROOT, workspaceStorage } from "../paths.js";
 import { closeServer, startFakeProvider, type FakeProvider } from "./fixtures/fake-provider.js";
 import { banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
@@ -74,6 +77,7 @@ async function inspect(workspace: string) {
     const entries = await new SqliteTranscriptStore(db).readAll(row.runId);
     return {
       count: rows.length, id: row.runId, status: row.status, spec,
+      snapshot: budgetSnapshot(readBudgetState(spec, entries), readRunFacts(entries)!, Date.now()),
       budget: readBudgetState(spec, entries), usage: readRunFacts(entries)?.budgetUsage,
     };
   } finally {
@@ -84,6 +88,32 @@ async function inspect(workspace: string) {
 await runVerify(async () => {
   banner("CLI 执行预算", "无终端交互时，真实 CLI 能否留下可用的检查点，并由另一个进程接续同一执行？");
   prepare();
+  await trial("异常收尾", async (workspace, provider) => {
+    const tracePath = join(root, "failed.jsonl");
+    const preload = join(root, "failure.mjs");
+    writeFileSync(preload, `
+      import { FileTraceSink } from "./apps/cli/src/trace/file-sink.ts";
+      import { StdinChannel } from "./apps/cli/src/stdin-channel.ts";
+      const emit = FileTraceSink.prototype.emit;
+      FileTraceSink.prototype.emit = function (event) {
+        emit.call(this, event);
+        throw new Error("模拟执行失败");
+      };
+      StdinChannel.prototype.close = () => { throw new Error("模拟清理失败"); };
+    `);
+    const failure = await promisify(execFile)(process.execPath, [
+      "--import", "tsx", "--import", preload, "apps/cli/src/main.ts",
+      "--workspace", workspace, "--task", "检查收尾", "--trace", tracePath,
+    ], { cwd: root, timeout: 30_000, encoding: "utf8", env: { PATH: process.env.PATH, HOME: root } })
+      .then(() => "", (e) => String(e.stderr));
+    const footers = readFileSync(tracePath, "utf8").trim().split("\n").map((row) => JSON.parse(row))
+      .filter(({ kind }) => kind === "footer");
+    fact("CLI 主错 / 页脚数 / 请求数", [failure.includes("模拟执行失败"), footers.length, provider.messageBodies.length]);
+    // R2-24 去掉异常清理的 fileSink.finish，或清理异常直接重抛，均会翻红。
+    verdict(failure.includes("模拟执行失败") && !failure.includes("模拟清理失败") && !provider.messageBodies.length &&
+      footers.length === 1 && footers[0]?.interrupted && footers[0].terminal === null,
+      "R2-24 CLI 清理失败仍保留主错，未完成执行只写一次中断页脚");
+  });
   section("A. 来自偏好文件的两条上限，CLI 选择暂停并追加");
   await trial("多轴 budget", async (workspace, provider) => {
     preferences(1, 1, "STOP");
@@ -103,6 +133,20 @@ await runVerify(async () => {
       command.includes("--budget-decision extend") && command.includes("--add-budget turns=9,modelCalls=10"),
       "CLI 继承配置文件的上限，显式询问策略覆盖全局结束策略，无人值守时打印原执行与检查点");
     if (!checkpoint) return;
+    const input = new PassThrough();
+    const outputStream = new PassThrough();
+    const stdin = new StdinChannel({ interactive: true, input, output: outputStream, onInterject() {} });
+    const lines = ["+2", "turns=2", "turns=2,unknown=3", "turns=3,modelCalls=5"];
+    outputStream.on("data", () => setImmediate(() => {
+      if (lines.length) input.write(lines.shift() + "\n");
+      else input.end();
+    }));
+    const decision = await requestBudget(first.snapshot, undefined, stdin, AbortSignal.timeout(2000));
+    stdin.close();
+    input.end();
+    // B05 去掉 requestBudget 的 validateIncrements，第二行会被提前接受。
+    verdict(decision?.increments?.turns === 3 && decision.increments.modelCalls === 5,
+      "B05 多轴用尽时重问不完整或拼错的增量，只接受能够解除全部阻塞的输入");
     // 改新任务默认值不能给已经停下的 Run 追加额度。
     preferences(70, 80);
     // 新建时明确选择百炼，恢复时省略端点，检查 CLI 是否取回旧模型而非今天的默认模型。

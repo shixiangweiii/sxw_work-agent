@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   asId, DeclarativeEffectResolver, DelegationBudget, digest, freezeRunSpec, HarnessRuntime, makeError,
   cancelledChildFacts, interruptedChildFacts, makeRunFactsEntry, needsResolution, readRunFacts, settleWallOutcome, TRUSTED_PERSONAL,
-  type TranscriptEntry,
+  type BudgetUsage, type ResumableRunFacts, type RunOutcome, type TranscriptEntry,
   type DelegatedResult, type ResourceStorePort,
   type AgentSpecId, type DelegationPort, type DelegationSession, type EndpointCapabilityProfile,
   type PreparedAction, type RunId, type RunListItem, type RunSpec, type RunSpecId, type RunStatus, type RuntimePorts,
@@ -18,6 +18,8 @@ import { SUBAGENT_PROMPT } from "./system-prompts.js";
 const MAX_ACTIVE = 3;
 const MAX_CHILDREN = 6;
 const SUMMARY_CHARS = 4_000;
+const MAX_GAPS = 6;
+const GAP_CHARS = 256;
 const CHILD_AGENT = asId<AgentSpecId>("agent_subagent");
 const childResource = {
   ...readResourceSnapshot,
@@ -49,7 +51,16 @@ interface Child {
   notified?: boolean;
   diagnostic?: string;
   uncertain?: boolean;
+  settled?: { budgetUsage: BudgetUsage; finalOutcome: RunOutcome };
   active?: { done: Promise<void>; stop(mode: Closing): void };
+}
+
+function settledFacts({ finalOutcome, budgetUsage }: Pick<ResumableRunFacts, "finalOutcome" | "budgetUsage">) {
+  return finalOutcome && { finalOutcome, budgetUsage };
+}
+
+function clip(text: string, limit: number) {
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
 function reject(safeMessage: string): ToolExecutionOutcome {
@@ -102,7 +113,7 @@ class Family implements DelegationSession {
   readonly pool: DelegationBudget;
   private readonly children = new Map<RunId, Child>();
   private readonly received: Map<RunId, DelegatedResult>;
-  private closing?: Promise<void>;
+  private closing?: { mode: Closing; done: Promise<void> };
   private unconfirmedLaunch = false;
 
   constructor(
@@ -130,7 +141,7 @@ class Family implements DelegationSession {
       throw new Error("子任务缺少派生记录或用量，无法安全接续。");
     }
     this.pool.record(row.runId, facts.budgetUsage);
-    const child = { id: row.runId, spec, status: row.status };
+    const child: Child = { id: row.runId, spec, status: row.status, settled: settledFacts(facts) };
     this.children.set(row.runId, child);
     if (row.status === "RUNNING") await this.closeInactive(child, interrupted, entries);
     return child;
@@ -147,7 +158,7 @@ class Family implements DelegationSession {
     const notices: string[] = [];
     for (const id of this.outstanding()) {
       const child = this.children.get(id)!;
-      if (child.active || child.notified) continue;
+      if (child.active || child.notified || child.uncertain) continue;
       child.notified = true;
       const hint = child.status === "PAUSED" ? "按原编号用 wait 接续，timeoutMs 必须大于 0。勿重复派生。" : "用 wait 获取结果。";
       notices.push(`子任务 ${id} 状态为 ${child.status}。${hint}`);
@@ -156,12 +167,18 @@ class Family implements DelegationSession {
   }
 
   close(mode: Closing = "PAUSE") {
-    return this.closing ??= (async () => {
+    const prior = this.closing;
+    if (prior && (prior.mode === "STOP" || mode === "PAUSE")) return prior.done;
+    const done = (async () => {
+      // 回收期间用户可能改为取消。即使先前暂停部分失败，STOP 仍要逐个检查并报告剩余故障。
+      if (prior) await Promise.allSettled([prior.done]);
       this.detach();
       const settled = await Promise.allSettled([...this.children.values()].map((child) => this.stop(child, mode)));
       const failed = settled.find((r) => r.status === "rejected");
       if (failed) throw failed.reason;
     })();
+    this.closing = { mode, done };
+    return done;
   }
 
   private async stop(child: Child, mode: Closing) {
@@ -178,15 +195,35 @@ class Family implements DelegationSession {
     // 无活句柄的子任务同样需要原子提交状态与事实。子任务不允许单独接管。
     const facts = readRunFacts(entries);
     if (!facts) throw new Error("缺少子任务累计事实，无法安全结束本段。");
-    const next = status === "CANCELLED" ? cancelledChildFacts(facts) : interruptedChildFacts(facts);
-    if (status === "FAILED") {
-      next.finalOutcome = settleWallOutcome("FAILED", { ...facts, summary: "子执行段意外结束，未取得完整结果。" });
-    }
+    const next = status === "CANCELLED" ? cancelledChildFacts(facts) : status === "PAUSED"
+      ? interruptedChildFacts(facts) : {
+        ...interruptedChildFacts(facts),
+        finalOutcome: settleWallOutcome("FAILED", { ...facts, summary: "子执行段意外结束，未取得完整结果。" }),
+      };
     await this.ports.transcript.append({
       ...makeRunFactsEntry(child.id, next, this.ports.clock.now()),
       budgetTransition: { from: child.status, to: status, expectedSequence: entries.at(-1)?.sequence },
     });
     child.status = status;
+    child.settled = settledFacts(next);
+  }
+
+  /** 可能只丢了提交回执。回读已结算用量，只有确实失去执行者的 RUNNING 才补失败。 */
+  private async reconcile(child: Child) {
+    try {
+      const status = await this.ports.runs.getStatus(child.id);
+      const entries = await this.ports.transcript.readAll(child.id);
+      const facts = readRunFacts(entries);
+      if (!status || !facts) throw new Error("子任务缺少状态或用量。");
+      this.pool.record(child.id, facts.budgetUsage);
+      child.status = status;
+      if (status === "RUNNING") await this.closeInactive(child, "FAILED", entries);
+      else child.settled = settledFacts(facts);
+      child.uncertain = false;
+    } catch {
+      // 未确认期间由 result 拒绝领取。不要把暂时的存储故障混入确认后仍需展示的 Trace 诊断。
+      child.uncertain = true;
+    }
   }
 
   private async launch(spec: RunSpec, prior?: Child): Promise<Child> {
@@ -194,7 +231,6 @@ class Family implements DelegationSession {
     // 诊断出口故障不能把已经建好的 Run 留成孤儿，也不能让后台异常逃出父循环。
     let sink: ReturnType<ChildTrace> | undefined;
     let traceFailed = false;
-    try { sink = childTrace?.(spec); } catch { traceFailed = true; }
     const trace: TraceSinkPort = {
       emit(event) {
         try { sink?.trace.emit(event); } catch { traceFailed = true; }
@@ -229,9 +265,13 @@ class Family implements DelegationSession {
       },
     });
     const events = prior ? runtime.resume(prior.id) : runtime.start(spec);
+    try { sink = childTrace?.(spec); } catch { traceFailed = true; }
     // 首事件之前，Run、任务、身份和执行租约已经原子提交。此处绝不能等模型返回。
     const first = await events.next().catch((error) => { finishTrace(); throw error; });
-    if (first.done) throw new Error("子任务未进入执行段。");
+    if (first.done) {
+      finishTrace(first.value);
+      throw new Error("子任务未进入执行段。");
+    }
     const child: Child = prior ?? { id: first.value.runId, spec, status: "RUNNING" };
     child.status = "RUNNING";
     this.children.set(child.id, child);
@@ -247,29 +287,22 @@ class Family implements DelegationSession {
         let step = await events.next();
         while (!step.done) step = await events.next();
         result = step.value;
-        child.status = (await this.ports.runs.getStatus(child.id))!;
-      } catch {
-        // 后台 Promise 的失败必须可领取。即使诊断写入失败，也不能覆盖已经提交的结果。
         const status = await this.ports.runs.getStatus(child.id);
         if (!status) throw new Error("子任务状态缺失。");
         child.status = status;
-        // 派发登记可能未提交，也可能只丢了提交回执。按最后一笔持久用量替换预占，不能一律释放或扣费。
-        const entries = await this.ports.transcript.readAll(child.id);
-        const facts = readRunFacts(entries);
-        if (!facts) throw new Error("子任务用量缺失。");
-        this.pool.record(child.id, facts.budgetUsage);
-        if (child.status === "RUNNING") await this.closeInactive(child, "FAILED", entries);
+      } catch {
+        // 先确定状态或标记存储异常，最后才向通知与领取路径公开子段已结束。
+        await this.reconcile(child);
       } finally {
+        // 派发登记抛错也可能已提交。先让 reconcile 回读替换预占，回读也失败才按未知释放。
+        this.pool.release(child.id, child.uncertain);
         signal.removeEventListener("abort", onAbort);
-        child.active = undefined;
-        child.notified = false;
         finishTrace(result);
         if (traceFailed) child.diagnostic = "子任务诊断记录不完整。";
+        child.notified = false;
+        child.active = undefined;
       }
-    })().catch(() => {
-      child.uncertain = true;
-      child.diagnostic = "子任务状态存储异常，未能确认结算。";
-    });
+    })();
     child.active = { done, stop };
     return child;
   }
@@ -331,17 +364,23 @@ class Family implements DelegationSession {
       // 状态查询不领取、不接续。尤其不能把强杀后的第一次轮询变成计费请求。
       return { ...receipt(child, { queryOnly: true, collected: this.received.has(child.id) }), stillWaiting: !!child.active };
     }
-    if (cancel) await this.stop(child, "STOP");
-
     const steer = this.parent.steering();
     const signal = AbortSignal.any([this.parent.signal, steer]);
     const startedAt = this.ports.clock.now();
     timeoutMs = Math.min(timeoutMs, this.pool.remainingMs(startedAt));
-    if (child.status === "PAUSED" && timeoutMs > 0 && !signal.aborted) {
-      if (this.busy()) return reject("已有 3 个并行子任务，请先等待结果或取消不需要的任务。");
-      await this.launch(child.spec, child);
-      // 取得执行权、读取旧消息也在本次等待窗口内，接续后不能再领一次父余额。
-      timeoutMs -= Math.max(0, this.ports.clock.now() - startedAt);
+    try {
+      if (cancel) await this.stop(child, "STOP");
+      else if (child.status === "PAUSED" && timeoutMs > 0 && !signal.aborted) {
+        if (this.busy()) return reject("已有 3 个并行子任务，请先等待结果或取消不需要的任务。");
+        await this.launch(child.spec, child);
+        // 取得执行权、读取旧消息也在本次等待窗口内，接续后不能再领一次父余额。
+        timeoutMs -= Math.max(0, this.ports.clock.now() - startedAt);
+      }
+    } catch {
+      // 认领前或取消提交前失败，原任务仍可重试。避免把本地管理异常记成外部未知副作用。
+      await this.reconcile(child);
+      if (child.uncertain) return reject("子任务存储异常，无法确认状态。");
+      if (child.status === "PAUSED") return reject("子任务仍暂停，未完成接续或取消。请核对后再操作。");
     }
     if (child.active && timeoutMs > 0 && !signal.aborted) {
       await new Promise<void>((resolve) => {
@@ -359,11 +398,20 @@ class Family implements DelegationSession {
     if (child.active || child.status === "PAUSED") {
       return { ...receipt(child, { reason: steer.aborted ? "INTERJECTION" : "TIMEOUT" }), stillWaiting: true };
     }
-    const facts = readRunFacts(await this.ports.transcript.readAll(child.id));
-    if (!facts) return reject("子任务缺少结算记录。");
-    const summary = child.status === "COMPLETED" ? facts.finalOutcome?.summary : undefined;
-    const truncated = (summary?.length ?? 0) > SUMMARY_CHARS;
-    const outcome = facts.finalOutcome?.kind ?? (child.status === "CANCELLED" ? "CANCELLED" : "FAILED");
+    if (!child.settled) {
+      try {
+        const facts = await this.ports.transcript.readRunSummary(child.id);
+        child.settled = facts && settledFacts(facts);
+        if (!child.settled) return reject("子任务缺少结算记录。");
+      } catch {
+        return reject("暂时无法读取子任务结算记录，请稍后重试。");
+      }
+    }
+    const { finalOutcome, budgetUsage } = child.settled;
+    const summary = child.status === "COMPLETED" ? finalOutcome.summary : undefined;
+    const { incompleteItems: gaps, kind: outcome } = finalOutcome;
+    const truncated = (summary?.length ?? 0) > SUMMARY_CHARS || gaps.length > MAX_GAPS ||
+      gaps.some(({ what, why }) => what.length > GAP_CHARS || why.length > GAP_CHARS);
     const result = this.received.get(child.id) ?? {
       agentId: child.id, outcome, truncated,
       ...(cancel && outcome === "CANCELLED" ? { resolution: "父模型主动取消此次委派。" } : {}),
@@ -371,9 +419,11 @@ class Family implements DelegationSession {
     this.received.set(child.id, result);
     return receipt(child, {
       outcome, needsResolution: needsResolution(result), resolution: result.resolution,
-      summary: summary?.slice(0, SUMMARY_CHARS).replace(/[\uD800-\uDBFF]$/, ""),
+      summary: summary && clip(summary, SUMMARY_CHARS),
+      ...(gaps.length ? { incompleteItems: gaps.slice(0, MAX_GAPS).map(({ what, why }) =>
+        ({ what: clip(what, GAP_CHARS), why: clip(why, GAP_CHARS) })) } : {}),
       truncated,
-      usage: facts.budgetUsage, diagnostic: child.diagnostic,
+      usage: budgetUsage, diagnostic: child.diagnostic,
     });
   }
 }

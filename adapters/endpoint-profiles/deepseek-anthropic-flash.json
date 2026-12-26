@@ -1,11 +1,11 @@
 {
-  "_comment_purpose": "deepseek-flash（DeepSeek-V4.1-Flash，2026-09-10）在 DeepSeek Anthropic 形状下的独立能力声明（ADR-0013 起）。根 .env 写的是 deepseek_model=deepseek-flash，而此前只登记了 deepseek-v4-flash —— 那份 PROBED 声明背后的模型已被服务端换成 V4.1（旧名路由到新模型），继续用它等于拿 V4 的实测去驱动 V4.1。",
+  "_comment_purpose": "默认模型 deepseek-flash 的独立能力声明。视觉能力来自 Spike 1，协议部分仍有沿用旧模型探针的假设。",
   "_comment_evidence": "vision 来自 Spike 1。协议与推理回传规则沿用 Spike 0，采用本地检查点换段，未复测远端兼容性。计数见 _comment_tokens。",
   "id": "epcp_deepseek_anthropic_flash_v41",
   "endpointId": "ep_deepseek_anthropic",
   "shape": "ANTHROPIC_MESSAGES",
   "modelId": "deepseek-flash",
-  "_comment_expectedBaseUrlHost": "U-6：compose 据此断言 baseUrl 与声明指向同一个端点。这条对本 profile 尤其要紧 —— 它与主力端点的三组判定几乎处处相反，错配会静默跑出一堆莫名其妙的 400。",
+  "_comment_expectedBaseUrlHost": "发起真实调用前核对端点与模型声明。",
   "expectedBaseUrlHost": "api.deepseek.com",
   "_comment_protocol": "沿用 V4-Flash（Spike 0 第三轮）：缺 tool_result / 错 tool_call_id → 400。未在 V4.1 上重测。",
   "protocol": {
@@ -25,7 +25,7 @@
     "maxContextTokens": 1000000,
     "quotaBeforeContextLimit": false
   },
-  "_comment_tokens": "84 是 Spike 0 P4 OpenAI 形状探针测得的单字符请求开销，只用于本地估算。Anthropic 形状按 count_tokens 的返回值计数。2026-12-19 本地复核中，deepseek-flash 的 57 个帧计数扣除重复添加的 84 后，逐一等于含缓存的总输入。",
+  "_comment_tokens": "84 是 Spike 0 P4 OpenAI 形状探针测得的单字符请求开销，只用于本地估算。Anthropic 形状按 count_tokens 的返回值计数。2026-12-19 本地复核中，deepseek-flash 的 57 个帧计数扣除重复添加的 84 后，逐一等于含缓存的总输入。该样本不覆盖所有请求形态，暂不声明会触发强制停止的 EXACT。",
   "tokens": {
     "hasCountTokensEndpoint": true,
     "perRequestBaseTokens": 84,

@@ -40,7 +40,7 @@ export interface ComputerUseConfig {
   allowBrowsers: boolean;
 }
 
-export const COMPUTER_OFF: ComputerUseConfig = { level: "off", apps: [], allowBrowsers: false };
+const COMPUTER_OFF: ComputerUseConfig = { level: "off", apps: [], allowBrowsers: false };
 
 /**
  * 硬拒绝名单：**无论白名单怎么写都不能操作**的应用（ADR-0013）。

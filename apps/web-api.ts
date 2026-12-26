@@ -452,7 +452,7 @@ export interface UiServiceInfo {
    */
   fullAccessWarning?: string;
   toolNames: string[];
-  /** 工具数 × 180（§16.1【定·实测】）。过拟合警报，随工具数线性增长。 */
+  /** 工具注册表估算的固定开销，包含工具数量及额外的枚举字符。 */
   fixedOverheadTokens: number;
   notices: UiNotice[];
   /**
@@ -654,10 +654,8 @@ export interface UiRunDetail {
    */
   snapshot: {
     turnCount: number;
-    consecutiveFailures: number;
     messageCount: number;
     budgetUsage: UiBudgetUsage;
-    resumeBranchCounts: Record<string, number>;
     unmetCauseCounts: Record<string, number>;
   };
   budgetAxes: UiBudgetAxis[];

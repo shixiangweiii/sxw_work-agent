@@ -22,7 +22,8 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { evaluatePolicy, TRUSTED_PERSONAL, validateAndNormalize } from "@workagent/harness-runtime";
@@ -39,7 +40,7 @@ import {
   type McpConfig,
   type McpRuntime,
 } from "@workagent/tools-mcp";
-import { DEFAULT_TOOLS, compose } from "../compose.js";
+import { DEFAULT_TOOLS, ResumeToolsetMismatchError, compose } from "../compose.js";
 import { REPO_ROOT } from "../paths.js";
 import { BOUNDARIES, grepBoundary } from "./boundaries.js";
 import {
@@ -55,7 +56,7 @@ import {
 const FIXTURE = resolve(REPO_ROOT, "apps/cli/src/verify/fixtures/fake-mcp-server.ts");
 const TSX = resolve(REPO_ROOT, "node_modules/.bin/tsx");
 
-function configFor(tools?: Record<string, "read" | "execute">): McpConfig {
+function configFor(tools?: Record<string, "read" | "execute">, requestMs = 20_000): McpConfig {
   return parseMcpConfig(
     {
       servers: {
@@ -63,7 +64,7 @@ function configFor(tools?: Record<string, "read" | "execute">): McpConfig {
           type: "local",
           command: [TSX, FIXTURE],
           ...(tools ? { tools } : {}),
-          timeout: { startup: 30_000, request: 20_000 },
+          timeout: { startup: 30_000, request: requestMs },
         },
       },
     },
@@ -506,11 +507,12 @@ async function main(): Promise<void> {
     actionFor(tiered.snapshots.find((s) => s.definition.name.endsWith("always_errors"))!.definition.name, {}),
     ctxFor(ws.root),
   );
-  const readErrRt = await connectMcpServers({
+  const connectReadError = (requestMs: number) => connectMcpServers({
     configPath: "(不读盘)",
     workspaceRoot: ws.root,
-    config: configFor({ always_errors: "read" }),
+    config: configFor({ always_errors: "read" }, requestMs),
   });
+  const readErrRt = await connectReadError(300);
   mcpToClose.push(readErrRt);
   const errAsRead = await readErrRt.handler.execute(
     actionFor(
@@ -519,6 +521,44 @@ async function main(): Promise<void> {
     ),
     ctxFor(ws.root),
   );
+
+  const shortTool = readErrRt.snapshots.find((s) => s.definition.name.endsWith("echo_text"))!;
+  const testProgress = (message: string, signal: AbortSignal) => readErrRt.handler.execute(
+    actionFor(shortTool.definition.name, { message }), { ...ctxFor(ws.root), signal });
+  const step = shortTool.definition.timeoutPolicy.timeoutMs;
+  const ongoing = await testProgress("progress", step ? AbortSignal.timeout(step) : new AbortController().signal);
+  const silent = await testProgress("silent", new AbortController().signal);
+  const cancel = new AbortController();
+  const pending = testProgress("inflight", cancel.signal);
+  cancel.abort();
+  const cancelled = await pending;
+  fact("进度续期 / 静默 / 主动取消", [ongoing.output, silent.error?.code, cancelled.error?.code]);
+  // 反例：恢复 tool-bridge 同值的 step 超时会中断 400ms 的调用。
+  verdict(ongoing.ok && ongoing.output === "completed" && silent.error?.code === "MCP_CALL_TIMEOUT" &&
+    cancelled.error?.code === "MCP_CALL_ABORTED", "持续进度可超过空闲时限，静默超时与外部取消可区分");
+
+  const later = new AbortController();
+  const done = await testProgress("finished", later.signal);
+  const listeners = getEventListeners(later.signal, "abort").length;
+  later.abort();
+  const started = performance.now();
+  const extended = await testProgress("extended", new AbortController().signal);
+  const elapsed = performance.now() - started;
+  fact("持续进度总时限 / 实耗", [extended.error?.code, Math.round(elapsed)]);
+  // 反例：将总时限系数 4 改为 8，夹具会在 1800ms 成功返回。误用空闲时限则在 300ms 失败。
+  verdict(extended.error?.code === "MCP_CALL_TIMEOUT" && extended.output.includes("总时限") && elapsed >= 1100,
+    "每 100ms 报进度仍在四倍空闲时限处终止");
+
+  // 这次往返既等到了前几次调用的旧期限，也让 stdio 队列里的取消通知先由服务器处理。
+  const history = await testProgress("history", new AbortController().signal);
+  const { calls, cancellations } = JSON.parse(history.output) as {
+    calls: Record<string, string>; cancellations: number[];
+  };
+  const labels = cancellations.map((id) => calls[id]).sort();
+  fact("服务器收到的取消 ID / 对应请求 / 已结束请求的 Run 监听数", [cancellations, labels, listeners]);
+  // 反例：删除 removeEventListener 会取消 finished，删除 clearTimeout 会取消 progress 等已完成请求。
+  verdict(done.ok && listeners === 0 && JSON.stringify(labels) === '["extended","inflight","silent"]',
+    "超时或在途取消各通知一次，成功请求不受后续 Run 取消或旧定时器影响");
 
   fact("execute 档报错 → sideEffectState", errAsExec.sideEffectState);
   fact("read 档报错 → sideEffectState", errAsRead.sideEffectState);
@@ -676,7 +716,7 @@ async function main(): Promise<void> {
   fact("调用结果", unknownOut.ok ? "ok" : `失败：${unknownOut.error?.code}`);
   fact("返回文本", unknownOut.output.replace(/\n/g, " ⏎ ").slice(0, 170));
   const keptText = unknownOut.output.includes("未知块旁边的正常文本");
-  const namedIt = unknownOut.output.includes("widget_v2");
+  const namedIt = unknownOut.output.includes("widget_v2") && unknownOut.output.includes("非对象");
   verdict(
     unknownOut.ok && keptText && namedIt,
     unknownOut.ok && keptText && namedIt
@@ -739,26 +779,23 @@ async function main(): Promise<void> {
       "   如果不说话，与「验过并通过」在事后\n" +
       "   完全不可区分。硬拒则会让一个只用过一次 browser_snapshot 的长任务整个\n" +
       "   恢复不了，而那次调用可能无关紧要。\n\n" +
-      "   E2 的另一半：工具身份要覆盖 schema / description / 档位。配 `@latest` 时\n" +
+      "   E2 的另一半：工具身份要覆盖 schema / description / 档位和请求时限。配 `@latest` 时\n" +
       "   「版本号没变而 schema 变了」是每次重启都可能走到的常规路径。",
   );
   {
     const rws = tempWorkspace();
     try {
-      const mcpForRun = await connectMcpServers({
-        configPath: "(不读盘)",
-        workspaceRoot: rws.root,
-        config: configFor(),
-      });
+      const mcpForRun = await connectReadError(20_000);
       mcpToClose.push(mcpForRun);
-      const composed = compose({
+      const options = {
         dbPath: ":memory:",
         workspaceRoot: rws.root,
         approvalDecider: async () => ({ approved: true }),
         trace: { async emit() {} },
-        mcp: mcpForRun,
         modelPortOverride: new ScriptedModelPort([{ text: "收尾。", toolCalls: [] }]),
-      });
+      };
+      const composed = compose({ ...options, mcp: mcpForRun });
+      using sharedDb = composed.db;
 
       // 起一个 Run 再立刻 cancel —— CANCELLED 是可 resume 的（§10：没有 PAUSED）。
       const spec = composed.makeRunSpec("用得到 MCP 的任务");
@@ -772,6 +809,20 @@ async function main(): Promise<void> {
         }
         step = await gen.next();
       }
+
+      // 只改变 request 时限。删除 bridgeTools 身份摘要中的 timeoutMs，旧任务就会被新配置接管。
+      const changed = compose({ ...options, sharedDb, mcp: readErrRt });
+      let rejected = false;
+      try {
+        for await (const _event of changed.runtime.resume(runId as RunId)) break;
+      } catch (error) {
+        if (!(error instanceof ResumeToolsetMismatchError)) throw error;
+        rejected = error.message.includes(shortTool.definition.name);
+      }
+      const status = await composed.ports.runs.getStatus(runId as RunId);
+      fact("请求空闲时限 20000 → 300 ms，拒绝恢复 / 原任务状态", [rejected, status]);
+      if (!verdict(rejected && status === "CANCELLED" && !options.modelPortOverride.requestBodies.length,
+        "MCP 空闲时限变化时在认领前拒绝恢复，保留原任务且未请求模型")) return;
 
       const events: string[] = [];
       let payload: { toolNames: string[] } | undefined;
@@ -870,22 +921,14 @@ async function main(): Promise<void> {
       "   上游 closeAll() 只遍历「已经完整连上」的连接，失败中的这个从没进过名单。\n\n" +
       "   用户重试一次多一个孤儿，而 MCP 子进程里常常挂着一个浏览器窗口。",
   );
-  const countFixtures = (): number => {
-    try {
-      const out = execFileSync("pgrep", ["-f", "fake-mcp-server"], { encoding: "utf8" });
-      return out.trim().split("\n").filter(Boolean).length;
-    } catch {
-      return 0; // pgrep 无命中时退出码非 0
-    }
-  };
-  const beforeProcs = countFixtures();
+  const hangPidFile = resolve(ws.root, "hang-mcp.pid");
   const hangConfig = parseMcpConfig(
     {
       servers: {
         hang: {
           type: "local",
           command: [TSX, FIXTURE],
-          environment: { FAKE_MCP_HANG: "1" },
+          environment: { FAKE_MCP_HANG: "1", FAKE_MCP_PID_FILE: hangPidFile },
           // 【定】短 startup，否则这条判据要跑 30 秒。
           timeout: { startup: 2_000, request: 2_000 },
         },
@@ -900,19 +943,10 @@ async function main(): Promise<void> {
   } catch (err) {
     hangThrew = (err as Error).message;
   }
-  // 给被 close 的进程一点退出时间 —— 立刻数会把"正在退"当成"没退"。
-  await new Promise((r) => setTimeout(r, 1200));
-  const afterProcs = countFixtures();
+  const hung = fixtureStatus(hangPidFile);
   fact("握手超时是否抛出", hangThrew ? "抛了" : "没抛");
-  fact("夹具进程数（前 → 后）", `${beforeProcs} → ${afterProcs}`);
-  verdict(
-    hangThrew.length > 0 && afterProcs <= beforeProcs,
-    hangThrew.length > 0 && afterProcs <= beforeProcs
-      ? "握手卡住时抛错，且子进程被收干净 —— 没有孤儿留下"
-      : hangThrew
-        ? `抛了，但留下了 ${afterProcs - beforeProcs} 个孤儿进程 —— connectServer 的失败路径没收 transport`
-        : "握手卡住却没抛 —— startup 预算没有生效",
-  );
+  fact("本次卡住的夹具进程", hung);
+  verdict(hangThrew.length > 0 && hung.pid > 0 && !hung.alive, "握手卡住时抛错，且本次启动的子进程已退出");
 
   // required:false 的另一侧 —— 否则一个"永远抛"的实现在上面那条下也是绿的。
   const optionalConfig = parseMcpConfig(
@@ -1046,18 +1080,7 @@ async function main(): Promise<void> {
     ],
     { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 },
   );
-  const lifecyclePid = existsSync(lifecyclePidFile)
-    ? Number(readFileSync(lifecyclePidFile, "utf8"))
-    : 0;
-  let lifecycleAlive = false;
-  if (lifecyclePid > 0) {
-    try {
-      process.kill(lifecyclePid, 0);
-      lifecycleAlive = true;
-    } catch {
-      lifecycleAlive = false;
-    }
-  }
+  const { pid: lifecyclePid, alive: lifecycleAlive } = fixtureStatus(lifecyclePidFile);
   const lifecycleOutput = `${failedCli.stdout ?? ""}\n${failedCli.stderr ?? ""}`;
   fact("CLI 失败阶段", lifecycleOutput.includes("命令执行失败") ? "compose 后异常" : lifecycleOutput.trim().slice(0, 120));
   fact("MCP 子进程", lifecyclePid > 0 ? (lifecycleAlive ? `${lifecyclePid} 仍存活` : `${lifecyclePid} 已退出`) : "未写出 pid");
@@ -1079,6 +1102,20 @@ async function main(): Promise<void> {
   fact("夹具 MCP 带来", `${plain.snapshots.length} 个 ≈ ${plain.snapshots.length * 180} token`);
 }
 
+/** 仅检查本次启动的进程。并行验收不能用全局进程名计数或清理。 */
+function fixtureStatus(pidFile: string): { pid: number; alive: boolean } {
+  const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+  if (pid > 0) {
+    try {
+      process.kill(pid, 0);
+      return { pid, alive: true };
+    } catch {
+      // 子进程已退。
+    }
+  }
+  return { pid, alive: false };
+}
+
 let cleanupWs: (() => void) | undefined;
 const mcpToClose: McpRuntime[] = [];
 
@@ -1087,11 +1124,6 @@ void runVerify(main, async () => {
   // 故障注入在 $HOME 留下探针文件，之后每次 existsSync 都为真，判据被永久毒化。
   const closeResults = await Promise.allSettled(mcpToClose.map((m) => m.close()));
   cleanupWs?.();
-  try {
-    execFileSync("pkill", ["-f", "fake-mcp-server"], { stdio: "ignore" });
-  } catch {
-    /* 没有残留进程时 pkill 退出码非 0，那是好事 */
-  }
   const failed = closeResults.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") throw failed.reason;
 });

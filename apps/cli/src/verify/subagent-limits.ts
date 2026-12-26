@@ -3,8 +3,9 @@ import { linkSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  CollectingTraceSink, readRunFacts, type ModelPort, type RunEvent, type RunId, type StartResult,
+  CollectingTraceSink, readRunFacts, type ModelPort, type PreparedAction, type RunEvent, type RunId, type StartResult,
 } from "@workagent/harness-runtime";
+import { AttachmentHandler } from "@workagent/tools-common";
 import { compose } from "../compose.js";
 import { DEFAULT_EXECUTION, executionPlan } from "../execution-budgets.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
@@ -68,7 +69,8 @@ function open(name: string) {
         if (body.tools && requests.length === 1) {
           toolCalls = name === "calls" ? [spawn("one"), spawn("two")] : [spawn("one")];
           if (name === "files") {
-            toolCalls = [".env.local", ".workagent/test.txt", "history.txt", "link", "hard", "../outside", "records/parent.jsonl"].map(
+            toolCalls = [".env.local", ".workagent/test.txt", "history.txt", "link", "hard", "../outside", "records/parent.jsonl",
+              "alias/document"].map(
               (file, index) => call("deny" + index, { action: "spawn", task: "应拒绝", file }),
             );
           }
@@ -235,15 +237,36 @@ async function files() {
     symlinkSync("history.txt", path("link"));
     linkSync(path("ordinary"), path("hard"));
     mkdirSync(path("records"));
+    mkdirSync(path("notes"));
+    writeFileSync(path("notes/document"), "普通文档");
+    symlinkSync("notes", path("alias"));
     symlinkSync("../records", path(".workagent/runs"));
     writeFileSync(path("records/parent.jsonl"), "父任务私有轨迹");
     const { id } = await c.start();
     const denied = receipts(c.requests[1]!).filter((b) => b.is_error);
     fact("拒绝数 / 实际子模型调用数", [denied.length, c.stats().childCalls]);
     // F6 去掉 excludedPaths 中的默认轨迹目录，映射后的 records/parent.jsonl 将被交付。
-    verdict(denied.length === 7 && !c.stats().childCalls && !(await c.runtime.children(id)).length,
+    verdict(denied.length === 8 && !c.stats().childCalls && !(await c.runtime.children(id)).length,
       "F6 凭证、内部状态、轨迹真实路径、软硬链接和越界路径没有派生任何子任务");
   } finally { c.db.close(); }
+}
+
+async function pages() {
+  const handler = new AttachmentHandler({ name: "a", text: "😀" + "\n".repeat(4_100) });
+  const page = async (inlineResultLimitTokens: number) => {
+    const result = await handler.execute({ toolName: "read_attachment", normalizedInput: {} } as PreparedAction, {
+      workspaceRoot: ws.root, signal: new AbortController().signal, timezone: "UTC",
+      executionPrivilege: "SANDBOXED", inlineResultLimitTokens, onProgress() {},
+    });
+    return { ok: result.ok, length: result.output.length, ...JSON.parse(result.output || "{}") };
+  };
+  const [emoji, wide, zero] = await Promise.all([page(29), page(2_800), page(0)]);
+  fact("代理对 / 转义后的最大页 / 极窄预算", [emoji.nextOffset, wide.nextOffset, zero.note]);
+  // F11 将 high = end - 1 改成 high = Math.floor(end / 2)，会跳过最长可装入前缀。
+  verdict(emoji.ok && emoji.content === "😀" && emoji.nextOffset === 2 && wide.ok &&
+    wide.length <= 7_000 && wide.length + 2 > 7_000 && wide.nextOffset === wide.content.length &&
+    zero.ok && zero.offset === 0 && zero.truncated && !zero.nextOffset && !!zero.note,
+  "F11 附件按转义长度装满页，代理对不拆分，零余额提示重试且不累积失败");
 }
 
 async function checkpoint() {
@@ -352,6 +375,7 @@ await runVerify(async () => {
   await batchClock();
   await replayClock();
   await files();
+  await pages();
   await checkpoint();
   for (const mode of ["standard", "long", "switch"] as const) await longMode(mode);
 }, ws.cleanup);

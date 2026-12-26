@@ -951,9 +951,21 @@ async function sectionStdinArbitration(): Promise<void> {
           ? "同一行既喂了等待者又当成了插话 —— 三态串台"
           : `abort 之后 waiter 没被清干净，插话被一个没人要的等待者吃掉了（收到 ${JSON.stringify(interjected)}）`,
     );
+    const first = chan.askLine("等待第一行");
+    const second = chan.askLine("不能覆盖第一行");
+    await type("first");
+    const eof = chan.askLine("等待 EOF");
+    input.end();
+    const result = await Promise.race([
+      Promise.all([first, second, eof]),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 500)),
+    ]);
+    // W04 去掉 close 监听器中的 waiter 唤醒，即会超时。
+    fact("并发与 EOF", result ?? "超时");
+    verdict(result?.[0] === "first" && result[1] === undefined && result[2] === undefined && !chan.isInteractive,
+      "W04 并发请求不能替换先来的等待者，EOF 结束在途和后续等待");
   } finally {
     chan.close();
-    input.end();
   }
 }
 

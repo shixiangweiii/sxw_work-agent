@@ -230,7 +230,7 @@ class AnthropicModelPort implements ModelPort {
       // 消息完整只代表收齐了事件。暂停、拒答和无法辨认的停止原因都不能授权工具。
       // max_tokens 及残缺的工具参数由循环按剩余输出预算处理。
       if (!["end_turn", "stop_sequence", "tool_use", "max_tokens"].includes(stopReason) ||
-          (result.toolCalls.length && stopReason !== "tool_use")) {
+          (result.toolCalls.length && stopReason !== "tool_use" && stopReason !== "max_tokens")) {
         result.replyIssue = "MODEL_UNEXPECTED_STOP";
       } else if ((stopReason === "end_turn" || stopReason === "stop_sequence") &&
           !result.toolCalls.length && !result.droppedToolCalls &&
@@ -242,6 +242,7 @@ class AnthropicModelPort implements ModelPort {
   }
 
   async countTokens(request: ModelRequest, signal?: AbortSignal): Promise<number | undefined> {
+    signal?.throwIfAborted();
     if (!this.profile.tokens.hasCountTokensEndpoint) return undefined;
     try {
       const r = (await this.client.messages.countTokens(
@@ -249,6 +250,7 @@ class AnthropicModelPort implements ModelPort {
       )) as { input_tokens?: number };
       return r?.input_tokens;
     } catch {
+      signal?.throwIfAborted();
       // 抛出无敏错误以区分调用失败和成功响应缺字段。不要把 SDK 异常内容带入诊断。
       throw new Error("模型输入计数请求失败");
     }
@@ -293,10 +295,10 @@ function assemble(
   for (const idx of indices) {
     const b = blocks.get(idx)!;
 
-    // 闭合判据：有显式事件时用事件，没有时用「后继 index 已开始」。
+    // 没有显式块结束事件时，正常的消息结束也能确认末块闭合。中断或残流不能确认它。
     const closed = profile.context.hasExplicitBlockCloseEvent
       ? b.closed
-      : indices.some((i) => i > idx);
+      : !interrupted || idx !== indices.at(-1);
 
     if (b.type === "thinking") {
       // 推理块的保留策略由端点声明决定，这里只负责如实产出。

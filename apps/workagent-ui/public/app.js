@@ -194,7 +194,7 @@ function renderService() {
   renderModelOptions(s);
   renderModelInfo();
   renderSkillOptions();
-  // 工具数 × 180 是 §16.1【定·实测】的固定开销。摆在顶栏是刻意的：
+  // 固定开销由工具注册表估算，包含工具数量及额外的枚举字符。
   // 它是随时可读的过拟合警报 ——「一个 Case 一套工具」会直接反映在这个数字上。
   box.appendChild(item("工具", s.toolNames.length + " 个 / 起步价 ≈ " + s.fixedOverheadTokens + " token"));
   box.appendChild(item("workspace", s.workspaceRoot));
@@ -409,6 +409,7 @@ function clearRunSelection() {
 }
 function clearWorkspaceSelection() {
   clearRunSelection();
+  clear(wsWarn);
   // 另一标签页切换也走这里。原任务草稿和会后跟进切换前的备份均不得带到新目录。
   if (document.getElementById("meeting").checked) setMeeting(false);
   freeTask = "";
@@ -1328,7 +1329,7 @@ function renderArtifacts(view, d) {
            * workspace 内的 symlink 把仓库根的 .env（含真实凭证）读出来。
            */
           const r = await api(
-            "/api/artifact?runId=" + encodeURIComponent(S.runId) +
+            "/api/artifact?runId=" + encodeURIComponent(d.runId) +
               "&artifactId=" + encodeURIComponent(a.artifactId),
           );
           pre.textContent = r.content + (r.truncated ? "\n…（预览已截断，实际 " + r.sizeBytes + " 字节）" : "");
@@ -1345,6 +1346,7 @@ function renderArtifacts(view, d) {
             : "⚠️ 磁盘内容已与登记 hash 不同（登记后被改过）：磁盘 " + r.diskHash.slice(0, 16) + "…";
           drift.className = r.hashMatchesRegistration ? "kv" : "kv bad";
         } catch (err) {
+          delete det.dataset.loaded;
           pre.textContent = "读不到：" + err.message;
         }
       });
@@ -1368,13 +1370,16 @@ async function copyTraceJson(value) {
 }
 
 function renderTraceJsonDetails(label, value) {
-  return el("details", { class: "trace-json" }, [
+  const details = el("details", { class: "trace-json" }, [
     el("summary", { text: label }),
     el("div", { class: "trace-json-actions" }, [
       el("button", { class: "link", type: "button", text: "复制 JSON", onclick: () => void copyTraceJson(value) }),
     ]),
-    el("pre", { text: traceJson(value, true) }),
   ]);
+  details.addEventListener("toggle", () => {
+    if (details.open && !details.querySelector("pre")) details.appendChild(el("pre", { text: traceJson(value, true) }));
+  });
+  return details;
 }
 
 function renderTraceEvent(event) {
@@ -1490,12 +1495,7 @@ function renderTraceTurnBody(turn, options) {
     ? event.type !== "ModelStreamDelta" || options.showStream
     : traceEventMatches(event, options);
   const groupMatches = (group) => importantWholeTurn || traceGroupMatches(group, turn, options);
-  const grouped = new Set([
-    ...turn.actions.flatMap((g) => g.events),
-    ...turn.batches.flatMap((g) => g.events),
-    ...turn.artifacts.flatMap((g) => g.events),
-  ]);
-  const plain = turn.events.filter((e) => !grouped.has(e) && e.type !== "TurnStarted");
+  const plain = turn.ungrouped.filter((e) => e.type !== "TurnStarted");
   const appendPlainPhases = (phaseDefs) => {
     for (const [label, cls, categories] of phaseDefs) {
       const matched = plain.filter((e) => categories.includes(e.category) && eventMatches(e));
@@ -1564,12 +1564,14 @@ function renderTraceTurn(turn, options, ui) {
       ]),
       el("div", { class: "trace-turn-badges" }, badges),
     ]),
-    renderTraceTurnBody(turn, options),
+    isOpen ? renderTraceTurnBody(turn, options) : null,
   ]);
   details.addEventListener("toggle", () => {
     ui.touched.add(turn.id);
-    if (details.open) ui.expanded.add(turn.id);
-    else ui.expanded.delete(turn.id);
+    if (details.open) {
+      ui.expanded.add(turn.id);
+      if (!details.querySelector(".trace-turn-body")) details.appendChild(renderTraceTurnBody(turn, options));
+    } else ui.expanded.delete(turn.id);
   });
   return details;
 }
@@ -2299,7 +2301,11 @@ function questionCard(p) {
     el("div", { class: "row" }, [
       el("button", {
         text: "用我写的",
-        onclick: () => answer(p, { kind: "QUESTION", choice: free.value }),
+        onclick: () => {
+          const choice = free.value.trim();
+          if (!choice) return free.focus();
+          return answer(p, { kind: "QUESTION", choice });
+        },
       }),
       // 【定】「你自己定」是一条**正常的降级路径**，不是错误（阶段 3.5 决 3）。
       // 措辞跟着语义走，不要写成「跳过」。
@@ -2415,6 +2421,12 @@ async function refresh() {
     }
     if (!current()) return;
     S.detail = d;
+    if (d.liveInThisProcess && !S.sse) connectSSE(d.runId, d.cursor);
+    if (!d.liveInThisProcess && S.sse) {
+      S.sse.close();
+      S.sse = null;
+      S.stream = "";
+    }
     if (d.status === "BUDGET_REQUIRED" && d.budget.checkpoint && S.lastCheckpoint !== d.budget.checkpoint.checkpointId) {
       S.lastCheckpoint = d.budget.checkpoint.checkpointId;
       S.tab = "budget";
@@ -2459,16 +2471,14 @@ function selectRun(runId) {
   S.modelAuditUi = createModelAuditUi(runId);
   renderRuns();
   void refresh().catch((err) => toast(err.message, true));
-  connectSSE(runId);
 }
 
 /**
  * 事件流。游标是 transcript sequence（D-2 那条统一序列）——
  * 一个数字同时定位两条轨道，所以重连只带一个 `since` 就够。
  */
-function connectSSE(runId) {
-  if (S.sse) S.sse.close();
-  const since = S.detail ? S.detail.cursor : 0;
+function connectSSE(runId, since) {
+  let frame = 0;
   const es = new EventSource(
     "/api/runs/" + encodeURIComponent(runId) + "/events?since=" + since + "&t=" + encodeURIComponent(TOKEN),
   );
@@ -2486,7 +2496,13 @@ function connectSSE(runId) {
     }
     if (e.type === "ModelStreamDelta") {
       S.stream += e.payload.text;
-      if (S.tab === "timeline") renderView();
+      if (!frame && S.tab === "timeline") frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (!current() || S.tab !== "timeline" || !S.stream) return;
+        const body = document.querySelector("#view .body.stream");
+        if (body) body.textContent = S.stream;
+        else renderView();
+      });
       return;
     }
     S.stream = "";

@@ -58,7 +58,6 @@ export function validateOverrides(raw: unknown): Record<string, number> {
   const result: Record<string, number> = {};
   for (const { axis, limit } of readBudgetLimits(validated)) {
     if (!Object.hasOwn(raw, axis)) continue;
-    if (!Number.isSafeInteger(limit)) throw new Error("预算 " + axis + " 超出安全整数范围");
     result[axis] = limit!;
   }
   return result;
@@ -122,13 +121,16 @@ export function executionPlan(
     const selected = choice.mode === undefined ? (custom ? "STANDARD" : mode) : choice.mode;
     if (selected !== "STANDARD" && selected !== "UNLIMITED") throw new Error("不认识的预算模式");
     if (selected === "UNLIMITED" && custom) throw new Error("长任务不能同时指定本次预算上限");
+    if (choice.onExhausted !== undefined && choice.onExhausted !== "ASK_USER" && choice.onExhausted !== "STOP") {
+      throw new Error("预算耗尽策略必须为 ASK_USER 或 STOP");
+    }
     if (choice.guardFailures !== undefined && typeof choice.guardFailures !== "boolean") throw new Error("连续失败保护配置无效");
     if (selected === "STANDARD" && choice.guardFailures === false) throw new Error("标准模式必须开启连续失败保护");
     return {
       budgets: applyBudgetOverrides(budgets, changes),
       budgetPolicy: {
         mode: selected,
-        onExhausted: startup.onExhausted ?? preferences.onExhausted,
+        onExhausted: choice.onExhausted ?? startup.onExhausted ?? preferences.onExhausted,
         guardFailures: selected === "STANDARD" || (choice.guardFailures ?? startup.guardFailures ?? preferences.guardFailures),
         defaultExtraTurns: preferences.defaultExtraTurns,
       },

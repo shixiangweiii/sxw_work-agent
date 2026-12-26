@@ -153,8 +153,10 @@ export function PendingAction({ item, privilege, act }: {
   </fieldset>;
 }
 
+export type ResumeService = Pick<UiServiceInfo, "approvalModeId" | "executionPrivilege">;
+
 interface ResumeContext extends HTMLElement {
-  configure(detail: UiRunDetail, service: UiServiceInfo, enable: (ready: boolean) => void): void;
+  configure(detail: UiRunDetail, service: ResumeService, enable: (ready: boolean) => void): void;
 }
 
 function RecoveryItems({ items }: { items: UiRecoveryItem[] }) {
@@ -180,7 +182,7 @@ export function RecoveryHistory({ detail }: { detail: UiRunDetail }) {
   </details>;
 }
 
-export function RecoveryAction({ detail, act, service }: { detail: UiRunDetail; act: RunAction; service: UiServiceInfo }) {
+export function RecoveryAction({ detail, act, service }: { detail: UiRunDetail; act: RunAction; service: ResumeService }) {
   const [note, setNote] = useState("");
   const [ready, setReady] = useState(false);
   const context = useRef<ResumeContext>(null);

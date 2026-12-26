@@ -833,6 +833,10 @@ async function main(): Promise<void> {
       ],
     },
     {
+      text: "另一个选择交给模型。",
+      toolCalls: [{ toolCallId: "c2b", name: "ask_user", input: { question: "是否排序？", options: "是\n否" } }],
+    },
+    {
       text: "有一步我做不了，请人接手。",
       toolCalls: [
         {
@@ -914,7 +918,19 @@ async function main(): Promise<void> {
       "提问：ask_user 的选项原样送到界面，选一个之后 Run 继续（QuestionChannel）",
     );
 
+    const delegated = await nextPending(svc, "QUESTION");
+    const choose = (choice: string) => call(svc, `/api/pending/${delegated?.pendingId}`, {
+      method: "POST", body: { kind: "QUESTION", choice },
+    });
+    const blank = await choose("   ");
+    const auto = await choose("");
+    // 反例 S04 恢复旧校验时用正常答案结束等待，避免影响后续用例。
+    if (auto.status !== 200) await choose("是");
     const p3 = await nextPending(svc, "HANDOFF");
+    const recorded = (await svc.host.history.transcriptEntries(runId)).some(({ message }) =>
+      message?.content.some((c) => c.type === "tool_result" && c.toolCallId === "c2b" && c.content.includes("NO_ANSWER")));
+    fact("空白 / 你自己定 / 已写回 NO_ANSWER", [blank.status, auto.status, recorded]);
+    verdict(blank.status === 400 && auto.status === 200 && recorded, "S04 拒绝空白，允许空串明确交由模型选择");
     fact("③ 接管请求送达界面", p3 ? p3.handoff?.instructions : "（没等到）");
     // 【定】expectedCompletion 必须送到界面。它是 §20.3「完成信号 ≠ 任务成功」
     // 的载体 —— 界面上看不到「做完之后应该能看到什么」，人就只能凭感觉点完成。
@@ -1704,11 +1720,12 @@ async function main(): Promise<void> {
       fact("对终态 Run 点 resume", `HTTP ${rejected.status}`);
       fact("resume 之后 liveInThisProcess", String(after.body["liveInThisProcess"]));
       fact("serviceError 是否在场", after.body["serviceError"] ? "是" : "否");
+      // R2-07 将预检异常写成历史记录的 error，即使原执行已成功，后续读取也会永久挂红。
       verdict(
-        rejected.status === 500 &&
-          after.body["liveInThisProcess"] === false &&
-          typeof after.body["serviceError"] === "string",
-        "被闸门拒掉的 resume：不留「在跑」幻影，且错误原文经 serviceError 到得了界面",
+        rejected.status === 500 && String(rejected.body["error"]).includes("COMPLETED") &&
+          after.body["liveInThisProcess"] === false && after.body["status"] === "COMPLETED" &&
+          !after.body["serviceError"] && JSON.stringify(after.body["outcome"]) === JSON.stringify(detailG.body["outcome"]),
+        "R2-07 恢复拒绝的原文随本次响应返回，历史结算和服务诊断保持不变",
       );
 
       const nextRun = await call(svcG, "/api/runs", { method: "POST", body: { task: "闸门没被锁死吧" } });

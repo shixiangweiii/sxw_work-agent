@@ -198,7 +198,7 @@ export async function executeMaterializeResource(
         path: input.path,
         role,
         kind: artifactKindOf(input.path),
-        content: new Uint8Array(written),
+        content: written,
         sourceResourceRef: input.ref,
         ...(replacedBytes === undefined ? {} : { replacedBytes }),
       },

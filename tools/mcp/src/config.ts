@@ -47,7 +47,7 @@ export type ToolTier = "read" | "execute";
 export interface McpTimeout {
   /** 建连 ＋ initialize ＋ tools/list 的总上限。 */
   startup?: number;
-  /** 建连之后每次请求的上限。 */
+  /** 请求超时（毫秒）。tools/call 收到进度时重计空闲时限，总时限为此值的四倍。 */
   request?: number;
 }
 
@@ -96,7 +96,7 @@ export interface McpConfig {
   servers: Record<string, McpServerConfig>;
 }
 
-export const EMPTY_MCP_CONFIG: McpConfig = { servers: {} };
+const EMPTY_MCP_CONFIG: McpConfig = { servers: {} };
 
 const SERVER_KEYS = new Set([
   "type",

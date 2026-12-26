@@ -8,7 +8,6 @@ import { homedir } from "node:os";
 import { statSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { RunEvent } from "@workagent/harness-runtime";
 import { BudgetDecisionConflict, RecoveryDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
 import { parseExecution, type NewRunBudget } from "../../cli/src/execution-budgets.js";
 import { parseApprovalMode } from "../../cli/src/execution-policy.js";
@@ -164,27 +163,7 @@ async function handle(
   const path = url.pathname;
 
   const isApi = path.startsWith("/api/");
-  /**
-   * ── 鉴权分两层，是实测逼出来的 ─────────────────────────────────────────
-   *
-   * `Host` / `Origin` 校验对**所有**请求生效（DNS rebinding 与外部网页调用
-   * 都要在这里挡住）；**Token 只校验 `/api/`**。
-   *
-   * 这里原本写的是「首屏也要鉴权」，理由是「没有 Token 的人应该什么都拿不到」。
-   * 一跑就翻车：浏览器拿着带 `?t=` 的 URL 打开首页之后，`<link href="/app.css">`
-   * 与 `<script src="/app.js">` 是**不带任何凭据**发出去的 —— 两个 401，
-   * 页面变成一张没有样式、没有脚本的白纸。
-   *
-   * 补救只有两条路，都比现在这条差：
-   *   · 发 Cookie —— 它会被浏览器自动附带，那正是 CSRF 的载体，
-   *     而我们上面刚把跨源挡掉，没必要再开一扇自动填钥匙的门；
-   *   · 把 Token 注进 HTML —— 等于把它从 URL 搬进页面源码，一样会被截图、
-   *     被贴进 issue，还多了一份动态改写静态文件的代码。
-   *
-   * 【定】所以让静态壳公开：`index.html` / `app.css` / `app.js` 里**没有任何
-   * 运行数据**。数据全在 `/api/` 后面，
-   * §22.6 要保护的东西一个都没漏出去。
-   */
+  // 两套静态界面均不包含运行数据。所有请求校验 Host 与 Origin，API 还需本次服务的 Token。
   const verdict = guard.check(req, url, { requireToken: isApi });
   if (!verdict.ok) {
     sendText(res, verdict.status ?? 401, `${verdict.message}\n`);
@@ -200,12 +179,14 @@ async function handle(
   // ── Query
   if (req.method === "GET" && path === "/api/state") {
     const activeId = workspaces.activeEntry()?.id ?? "";
+    const preferences = workspaces.preferences();
+    const active = host();
     const body: UiStateResponse = {
-      service: host().info(),
-      ...await host().activity(),
-      preferences: workspaces.preferences(),
+      service: active.info(preferences.execution),
+      ...await active.activity(),
+      preferences,
       defaultProjectRoot: join(homedir(), "Atlas"),
-      pending: host().pending(),
+      pending: active.pending(),
       workspaces: workspaces.list().map((w) => ({
         id: w.id,
         name: w.name,
@@ -563,7 +544,7 @@ async function handle(
         (body.reason !== undefined && typeof body.reason !== "string"))) {
       throw new InvalidCommand("审批决定格式无效。");
     }
-    if (kind === "QUESTION" && (typeof body.choice !== "string" || !body.choice.trim()))
+    if (kind === "QUESTION" && (typeof body.choice !== "string" || (body.choice !== "" && !body.choice.trim())))
       throw new InvalidCommand("请选择或填写回答。");
     if (kind === "HANDOFF" && body.note !== undefined && typeof body.note !== "string")
       throw new InvalidCommand("接管说明必须是文本。");
@@ -631,35 +612,53 @@ function streamEvents(
   since: number,
   tail?: number,
 ): void {
-  res.writeHead(200, {
-    ...SECURITY_HEADERS,
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
-
-  const write = (e: RunEvent): void => {
-    // SSE 的 id 用 sequence —— 浏览器断线重连会把它放进 Last-Event-ID，
-    // 于是「重连游标」这件事连代码都不用写。
-    res.write(`id: ${e.sequence}\ndata: ${JSON.stringify(e)}\n\n`);
-  };
-
-  const unsubscribe = host.subscribe(runId, since, write, tail);
-  const unsubPending = host.onPendingChange(() => {
-    // 等人的请求变化不是 RunEvent（它不进事实轨道），用一条自定义事件通知界面。
-    res.write(`event: pending\ndata: ${JSON.stringify(host.pending(runId))}\n\n`);
-  });
-  // 立刻推一次当前的等待，否则刷新页面时正在等的审批要等到下一次变化才出现。
-  res.write(`event: pending\ndata: ${JSON.stringify(host.pending(runId))}\n\n`);
-
-  const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), 15_000);
-  const cleanup = (): void => {
+  let closed = false;
+  let unsubscribe: (() => void) | undefined;
+  let unsubPending: (() => void) | undefined;
+  let keepAlive: NodeJS.Timeout | undefined;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
     clearInterval(keepAlive);
-    unsubscribe();
-    unsubPending();
+    unsubscribe?.();
+    unsubPending?.();
+    detach?.();
+    if (!res.destroyed && !res.writableEnded) {
+      try { res.end(); } catch { res.destroy(); }
+    }
   };
-  req.on("close", cleanup);
-  res.on("close", cleanup);
+  // ownsRun 的读取与 SSE 注册之间可能已换项目，发出 200 前先拿到订阅资格。
+  const detach = host.onStreamClose(cleanup);
+  if (!detach) {
+    sendJson(res, 503, { error: "原工作区已关闭，请刷新后重试。" });
+    return;
+  }
+  const write = (chunk: string) => {
+    if (closed) return;
+    if (res.destroyed || res.writableEnded) return cleanup();
+    try { res.write(chunk); } catch { cleanup(); }
+  };
+  req.once("close", cleanup);
+  res.once("close", cleanup);
+  res.on("error", cleanup);
+  try {
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    unsubscribe = host.subscribe(runId, since, (e) => write(`id: ${e.sequence}\ndata: ${JSON.stringify(e)}\n\n`), tail);
+    // subscribe 会同步回放历史，写失败可能发生在取得退订函数之前。
+    if (closed) return unsubscribe();
+    const pending = () => write(`event: pending\ndata: ${JSON.stringify(host.pending(runId))}\n\n`);
+    unsubPending = host.onPendingChange(pending);
+    keepAlive = setInterval(() => write(": keep-alive\n\n"), 15_000).unref();
+    pending();
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════ 静态
@@ -762,12 +761,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   for await (const c of req) {
     const buf = c as Buffer;
     total += buf.length;
-    // 【定】上限。一个没有上限的 JSON 读取是本进程唯一一个可以被一句
-    // curl 打爆内存的地方。
-    // 语义上这是 413，但这条链路上外层只认 Error → 500。
-    // 一个本地单人服务上 500 与 413 的差别不值得为它加一套错误类型体系，
-    // 这里如实把上限写进消息里，让读到 500 的人知道发生了什么。
-    if (total > 1_000_000) throw new Error("请求体过大（上限 1MB，语义上应为 413）");
+    if (total > 1_000_000) throw new InvalidCommand("请求体过大（上限 1MB）");
     chunks.push(buf);
   }
   if (chunks.length === 0) return {};

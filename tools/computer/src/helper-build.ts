@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 const HELPER_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "helper");
 const SOURCE = join(HELPER_DIR, "AtlasGUIHelper.swift");
 const PLIST = join(HELPER_DIR, "Info.plist");
-export const HELPER_BUNDLE_ID = "com.workagent.atlas.gui-helper";
+const HELPER_BUNDLE_ID = "com.workagent.atlas.gui-helper";
 
 export interface HelperBuildResult {
   appPath: string;

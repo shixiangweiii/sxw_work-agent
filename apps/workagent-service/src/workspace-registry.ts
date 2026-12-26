@@ -1,3 +1,4 @@
+import { withFileMutex } from "@workagent/store-sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { parseExecution } from "../../cli/src/execution-budgets.js";
@@ -174,29 +175,23 @@ export class WorkspaceRegistry {
   // 原子替换防半截文件，独占写入防两个进程按各自的旧快照相互覆盖。
   private update<T>(change: (stored: RegistryFile) => T, activate = false): T {
     mkdirSync(dirname(this.file), { recursive: true });
-    const lock = this.file + ".lock";
-    const temp = this.file + "." + randomUUID();
-    try {
-      writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST")
-        throw new Error("注册表正被写入，请重试。若进程已退出，核对并清理 " + lock);
-      throw error;
-    }
-    try {
-      const stored = this.load();
-      const result = change(stored);
-      writeFileSync(temp, JSON.stringify(stored, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-      renameSync(temp, this.file);
-      // 另一服务切换项目不能切换本进程的宿主。即便它移除了登记，当前项目仍可使用。
-      const active = activate ? undefined : this.active();
-      this.data = { ...stored, activeId: active?.id ?? stored.activeId };
-      if (active && !this.get(active.id)) this.data.workspaces.push(active);
-      return result;
-    } finally {
-      rmSync(lock, { force: true });
-      rmSync(temp, { force: true });
-    }
+    // 空锁文件可长期保留。只有内核写锁表示忙，异常退出后下一次操作可直接接手。
+    return withFileMutex(this.file + ".mutex", () => {
+      const temp = this.file + "." + randomUUID();
+      try {
+        const stored = this.load();
+        const result = change(stored);
+        writeFileSync(temp, JSON.stringify(stored, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+        renameSync(temp, this.file);
+        // 另一服务切换项目不能切换本进程的宿主。即便它移除了登记，当前项目仍可使用。
+        const active = activate ? undefined : this.active();
+        this.data = { ...stored, activeId: active?.id ?? stored.activeId };
+        if (active && !this.get(active.id)) this.data.workspaces.push(active);
+        return result;
+      } finally {
+        rmSync(temp, { force: true });
+      }
+    });
   }
 }
 

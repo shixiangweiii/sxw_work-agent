@@ -21,12 +21,24 @@
  */
 
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { BlockList, isIP } from "node:net";
 
 export type UrlGuardResult = { ok: true; url: URL } | { ok: false; why: string };
 
 /** 字面量就能判掉的主机名。判它们不需要 DNS，先便宜地过一遍。 */
 const DENIED_HOSTNAMES = new Set(["localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"]);
+
+// 由 Node 按地址位判定，展开与压缩的写法等价，短十六进制分组也不会误中。
+const deniedV6 = new BlockList();
+// 特殊 IPv4 嵌入和转换前缀整体拒绝。通常的 IPv4-mapped 形式仍按其 IPv4 地址判定。
+deniedV6.addSubnet("::", 96, "ipv6");
+deniedV6.addSubnet("::ffff:0:0:0", 96, "ipv6");
+deniedV6.addSubnet("64:ff9b:1::", 48, "ipv6");
+deniedV6.addSubnet("fc00::", 7, "ipv6");
+deniedV6.addSubnet("fe80::", 10, "ipv6");
+deniedV6.addSubnet("fec0::", 10, "ipv6");
+deniedV6.addSubnet("ff00::", 8, "ipv6");
+deniedV6.addSubnet("64:ff9b::", 96, "ipv6");
 
 export async function assertPublicUrl(raw: string): Promise<UrlGuardResult> {
   let url: URL;
@@ -46,7 +58,7 @@ export async function assertPublicUrl(raw: string): Promise<UrlGuardResult> {
     return { ok: false, why: `只允许 http / https，收到 ${url.protocol}` };
   }
 
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$|\.$/g, "");
   if (DENIED_HOSTNAMES.has(host)) {
     return { ok: false, why: `指向本机（${host}）` };
   }
@@ -94,60 +106,21 @@ export async function assertPublicUrl(raw: string): Promise<UrlGuardResult> {
  * 单独摊平 —— 它看起来是 IPv6，实际打到的是 IPv4 回环。
  */
 export function isPrivateAddress(addr: string): boolean {
-  let a = addr.toLowerCase();
+  const bare = addr.toLowerCase().replace(/^\[|\]$/g, "");
+  if (bare.includes(":")) {
+    if (isIP(bare) !== 6 || bare.includes("%")) return true;
+    if (deniedV6.check(bare, "ipv6")) return true;
 
-  /**
-   * ── 【定】方括号必须先剥掉（2026-08-30 评审 P1 实测的绕过）───────────────
-   *
-   * `new URL("http://[::ffff:127.0.0.1]/x").hostname` 返回的是
-   * **`[::ffff:7f00:1]`** —— 带方括号、且已被规范化成十六进制。
-   * 原实现两处都对不上：正则要求点分十进制、`isIP()` 对带括号的串返回 0。
-   * 于是它两条分支都不进，掉到最后的 IPv4 解析里 `split(".")` 得到长度 1，
-   * 直接 `return false` —— **放行**。
-   *
-   * 实测（修复前）：`http://[::ffff:127.0.0.1]/x` 与 `http://[::ffff:7f00:1]/x`
-   * 都被放行，能打到本机回环端口。
-   */
-  const bare = a.startsWith("[") && a.endsWith("]") ? a.slice(1, -1) : a;
-
-  /**
-   * IPv4-mapped IPv6，**两种写法都要认**：
-   *   点分十进制 `::ffff:127.0.0.1`（用户可能这么写）
-   *   十六进制   `::ffff:7f00:1`（URL 解析器规范化之后的样子）
-   *
-   * 【定】只认前者是本次绕过的直接成因 —— 而 URL 解析器**总是**产出后者。
-   * 也就是说那条规则从来没有在真实链路上生效过。
-   */
-  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(bare);
-  if (mappedDotted) return isPrivateAddress(mappedDotted[1]!);
-
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bare);
-  if (mappedHex) {
-    const hi = Number.parseInt(mappedHex[1]!, 16);
-    const lo = Number.parseInt(mappedHex[2]!, 16);
-    return isPrivateAddress(
-      `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`,
-    );
+    // 用 URL 统一 IPv4-mapped IPv6 的点分、十六进制和展开形式。
+    const canonical = new URL(`http://[${bare}]/`).hostname;
+    const mapped = /^\[::ffff:([0-9a-f]+):([0-9a-f]+)\]$/.exec(canonical);
+    if (!mapped) return false;
+    const hi = Number.parseInt(mapped[1]!, 16);
+    const lo = Number.parseInt(mapped[2]!, 16);
+    return isPrivateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
   }
 
-  if (isIP(bare) === 6) {
-    if (bare === "::1" || bare === "::") return true;
-    // fc00::/7 唯一本地地址；fe80::/10 链路本地
-    return bare.startsWith("fc") || bare.startsWith("fd") || bare.startsWith("fe8") ||
-      bare.startsWith("fe9") || bare.startsWith("fea") || bare.startsWith("feb");
-  }
-
-  /**
-   * 【定】到这里还认不出来的 IPv6 一律**拒绝**，不落到下面的 IPv4 解析。
-   *
-   * 下面那段用 `split(".")` 判 IPv4，对任何含冒号的串都会得到「不是 4 段」
-   * 然后 `return false` —— 也就是**放行**。一个我们看不懂的 IPv6 形态
-   * 落进一条默认放行的路径，正是这次绕过的形状。
-   */
-  if (bare.includes(":")) return true;
-  a = bare;
-
-  const p = a.split(".").map(Number);
+  const p = bare.split(".").map(Number);
   if (p.length !== 4 || p.some((n) => Number.isNaN(n))) return false;
   const [x, y] = p as [number, number, number, number];
 

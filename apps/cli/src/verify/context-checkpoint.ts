@@ -1,13 +1,14 @@
 /** 固定本地替身。检查换段前后真正的请求、可读回的证据，以及无法换段时的停止。 */
 import { resolve } from "node:path";
 import {
-  asId, CollectingTraceSink, compileFrame, DEFAULT_CONTEXT_POLICY, loadProfileFromFile, readRunFacts,
+  asId, CollectingTraceSink, compactMessages, compileFrame, DEFAULT_CONTEXT_POLICY, loadProfileFromFile, readRunFacts,
   type CompileDeps, type ContextMessage, type RunId,
 } from "@workagent/harness-runtime";
 import { createAnthropicProtocol } from "@workagent/shape-anthropic-messages";
 import { openDb, SqliteResourceStore } from "@workagent/store-sqlite";
 import { listDirSnapshot } from "@workagent/tools-common";
 import { compose } from "../compose.js";
+import { solidPng } from "./fixtures/fake-gui-driver.js";
 import { verifyContextBoundaryFailure } from "./context-boundary-failure.js";
 import { REPO_ROOT } from "../paths.js";
 import { banner, fact, runVerify, ScriptedModelPort, section, tempWorkspace, verdict } from "./harness.js";
@@ -322,6 +323,117 @@ async function oversizedHistory() {
   "G1 实际长度触发换段，回退有据可查，原始证据完整，内部推理和异常正文均不进入诊断");
 }
 
+async function checkpointRegressions() {
+  section("H. 主动延后、二次换段、计数取消和输出扩限");
+  const fixed = createAnthropicProtocol({ profile, countTokensFn: async () => 6_000 });
+  const delayed = await compileFrame(history().slice(0, 3), { ...deps, protocol: fixed });
+  const noGain = await compileFrame(history().slice(0, 1), {
+    ...deps, protocol: createAnthropicProtocol({
+      profile: { ...profile, context: { ...profile.context, reasoningBlockRule: "DROPPABLE" } },
+      countTokensFn: async () => 6_000,
+    }),
+  });
+  fact("暂缓和无收益时的提醒", [delayed.pressure?.reason, noGain.pressure?.reason]);
+  // 注入 H1：把 attempted && !deferred 改为 attempted。
+  verdict(delayed.compaction?.completed.reason === "TOO_FEW_TURNS" &&
+    delayed.pressure?.reason === "APPROACHING" && noGain.pressure?.reason === "STALLED",
+    "H1 暂缓换段不会误报停滞，可丢推理的端点首次无收益也会提醒");
+
+  const aborter = new AbortController();
+  const countRefs = () => db.prepare("SELECT COUNT(*) AS n FROM resource_refs").get()!.n;
+  const before = countRefs();
+  let counts = 0;
+  const aborting = createAnthropicProtocol({ profile, countTokensFn: async () => {
+    if (++counts === 2) aborter.abort();
+    return 6_000;
+  } });
+  const aborted = await compileFrame(history(), { ...deps, protocol: aborting, signal: aborter.signal })
+    .then(() => false, (error) => error === aborter.signal.reason);
+  fact("候选帧计数取消前后的 Resource 数", [before, countRefs()]);
+  // 注入 H2：将候选帧计数异常分支的 discardPreparedCompaction 参数改为空数组。
+  verdict(aborted && counts === 2 && countRefs() === before, "H2 重计中取消，清理全部候选引用并透传取消");
+
+  const messages = history();
+  const result = messages.findLast((m) => m.origin === "TOOL")!.content[0]!;
+  if (result.type !== "tool_result") throw new Error("缺少末条回执");
+  result.content = "回执".repeat(3_000);
+  const previous: ContextMessage = {
+    origin: "RUNTIME", role: "user", turn: 0, content: [{ type: "text", text: "上段" }],
+    checkpointNote: "旧摘要".repeat(2_000), checkpointObservations: "旧观察".repeat(2_000),
+    recoveryIndexRefs: ["prior"],
+  };
+  const rotated = await compileFrame([previous, ...messages], {
+    ...deps, summaryOnly: true, pendingAgentIds: [asId("child_pending")],
+    pendingAgentGaps: [{ what: "待核验事项", why: "子任务未完成" }],
+  });
+  const observations = rotated.compactSummary?.checkpointObservations;
+  const summary = JSON.stringify(rotated.compactSummary?.content);
+  fact("换段后观察字符数", observations?.length);
+  // 注入 H3：固定开销重新计入旧 checkpointEvidence。
+  verdict(!!observations && observations.length > 900 && !observations.includes("resourceRefs") &&
+    summary.includes("child_pending") && summary.includes("待核验事项") && !/agenttool|read_resource|原编号查询/.test(summary),
+    "H3 旧观察不重复扣减，不展开索引元数据，仅总结时保留缺口且不建议调用工具");
+
+  result.content = "\t".repeat(3_000);
+  let measures = 0;
+  const tight = await compileFrame(messages, {
+    ...deps, consecutiveNoGain: 2, protocol: createAnthropicProtocol({ profile, countTokensFn: async () =>
+      ++measures === 1 ? 6_000 : 3_000 }),
+  });
+  fact("收紧候选字符数 / 计数次数", [tight.compactSummary?.checkpointObservations?.length, measures]);
+  // 注入 H4：删除 evidenceBudget > 1_200 判断，JSON 转义后超过 1500 字的候选会重计两次。
+  verdict((tight.compactSummary?.checkpointObservations?.length ?? 0) > 1_500 && measures === 2,
+    "H4 已使用最小证据预算时，跳过完全相同的重计");
+
+  const exact = createAnthropicProtocol({
+    profile: { ...profile, limits: { maxContextTokens: 17_000, quotaBeforeContextLimit: false },
+      tokens: { ...profile.tokens, countTokensAccuracy: "EXACT" } },
+    countTokensFn: async () => 2_500,
+  });
+  const limited = await compileFrame(history().slice(0, 1), {
+    ...deps, protocol: exact, fixedOverheadTokens: 1_900, reservedOutputTokensOverride: 16_000,
+  });
+  fact("扩限后整理目标和不可压缩估算", [limited.compaction?.evaluated.targetTokens, limited.irreducibleTokens]);
+  // 注入 H5：computeIrreducible 从 0 起算，缺少工具固定开销。
+  verdict(limited.count.accuracy === "EXACT" && limited.compaction?.evaluated.targetTokens === 1_000 &&
+    (limited.irreducibleTokens ?? 0) >= 1_900, "H5 扩限后的目标不超过输入上限，独立估算包含工具定义");
+
+  const imageStore = new SqliteResourceStore(db);
+  let imageReads = 0;
+  const readImage = imageStore.readImageForModel.bind(imageStore);
+  imageStore.readImageForModel = (ref) => { imageReads++; return readImage(ref); };
+  const image = await imageStore.put({
+    kind: "image", label: "计数夹具", mediaType: "image/png", content: solidPng(32, 32, 9),
+    redactionDisposition: "IMAGE_NOT_REDACTED_SENT_TO_MODEL",
+  });
+  const withImage: ContextMessage[] = [
+    history()[0]!,
+    { turn: 1, role: "assistant", origin: "MODEL", content: [
+      { type: "reasoning", text: "查看", signature: "sig" },
+      { type: "tool_call", name: "capture", input: {}, toolCallId: "image" },
+    ] },
+    { turn: 1, role: "user", origin: "TOOL", content: [
+      { type: "tool_result", isError: false, toolCallId: "image", content: "已截图", resourceRefs: [image] },
+    ] },
+  ];
+  const warned = await compileFrame(withImage, {
+    ...deps, resources: imageStore, protocol: createAnthropicProtocol({ profile, countTokensFn: async () => 3_500 }),
+  });
+  const eligible = [...withImage, ...history().slice(3, 7)];
+  const compactProtocol = createAnthropicProtocol({
+    profile: { ...profile, context: { ...profile.context, reasoningBlockRule: "DROPPABLE" } },
+  });
+  const compact = (liveImages = {}) => compactMessages(eligible, {
+    protocol: compactProtocol, liveImages, targetTokens: 220, now: 0,
+  }).dropped.length;
+  const visible = compact(warned.frame?.liveImages);
+  const hidden = compact();
+  fact("提醒重计时读图次数 / 计图、未计图时移出消息数", [imageReads, visible, hidden]);
+  // 注入 H6：删除 attachLiveImages 中 cache.set，提醒重计时读图两次。
+  verdict(!!warned.noticeCount && imageReads === 1 && visible === 2 && hidden === 0,
+    "H6 同次编译的两次计数只读图一次，压缩仅在图像仍可见时扣除图像成本");
+}
+
 await runVerify(async () => {
   banner("上下文接续", "受保护推理如何安全换段，何时必须停止？");
   await rotation();
@@ -330,4 +442,5 @@ await runVerify(async () => {
   await retryAndFallback();
   await verifyContextBoundaryFailure();
   await oversizedHistory();
+  await checkpointRegressions();
 }, () => { db.close(); ws.cleanup(); });

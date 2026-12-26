@@ -58,6 +58,8 @@ export function validateBudgetPolicy(input: unknown): RunBudgetPolicy {
 
 export interface BudgetState extends Omit<RunBudgetSnapshot, "axes"> {
   budgets: RunBudgets;
+  /** 已登记的总墙钟下限。仅用于预算读数，不改写事件时间和活跃时长。 */
+  totalClockFloorAt: number;
 }
 
 /** 只从落盘授权恢复，不能拿新部署的启动参数给旧 Run 增加额度。 */
@@ -65,6 +67,7 @@ export function readBudgetState(spec: RunSpec, entries: TranscriptEntry[] = []):
   const state: BudgetState = {
     policy: validateBudgetPolicy(spec.budgetPolicy),
     budgets: { ...spec.budgets },
+    totalClockFloorAt: spec.createdAt,
     revision: 0,
     decisions: [],
     summaryOnly: false,
@@ -77,6 +80,9 @@ export function readBudgetState(spec: RunSpec, entries: TranscriptEntry[] = []):
         throw new BudgetDecisionConflict("预算检查点版本不连续，无法恢复");
       }
       state.checkpoint = item;
+      // 定时器可能先于系统时钟触顶。按当时的限额固定下限，避免把后续追加的额度也算作已用。
+      const elapsed = item.blocked.includes("totalWallClockMs") ? state.budgets.maxTotalWallClockMs ?? 0 : 0;
+      state.totalClockFloorAt = Math.max(state.totalClockFloorAt, item.createdAt, spec.createdAt + elapsed);
     }
     if (meta?.metaKind === "BUDGET_DECISION") {
       const decision = meta.decision as AppliedBudgetDecision;
@@ -85,6 +91,7 @@ export function readBudgetState(spec: RunSpec, entries: TranscriptEntry[] = []):
         throw new BudgetDecisionConflict("预算授权缺少对应检查点，无法恢复");
       }
       state.decisions.push(decision);
+      state.totalClockFloorAt = Math.max(state.totalClockFloorAt, decision.at);
       state.revision = decision.revision;
       state.summaryOnly = decision.decision === "SUMMARY";
       if (decision.decision === "UNLIMITED") {
@@ -120,12 +127,34 @@ export function blockedResources(axes: BudgetAxisReading[]): BudgetResourceAxis[
 }
 
 export function budgetSnapshot(state: BudgetState, facts: Reading, now: number): RunBudgetSnapshot {
-  const { budgets, checkpoint, ...rest } = state;
+  const { budgets, checkpoint, totalClockFloorAt, ...rest } = state;
   const axes = readBudgetAxes({
-    usage: facts.budgetUsage, consecutiveFailures: facts.consecutiveFailures, budgets, policy: state.policy, now,
+    usage: facts.budgetUsage, consecutiveFailures: facts.consecutiveFailures, budgets, policy: state.policy,
+    now: Math.max(now, totalClockFloorAt),
   });
   // 等候追加暂停 active 计时，total 仍可能在用户决定之前触顶。
   return { ...rest, axes, ...(checkpoint ? { checkpoint: { ...checkpoint, blocked: blockedResources(axes) } } : {}) };
+}
+
+/** 交互预检和实际授权共用相同的轴、溢出和充足性判据。提交时仍须按最新读数重验。 */
+export function validateIncrements(before: BudgetAxisReading[], changes?: Record<string, number>) {
+  if (!changes || typeof changes !== "object" || Array.isArray(changes) || !Object.keys(changes).length) {
+    throw new BudgetDecisionConflict("请逐项填写要追加的额度");
+  }
+  const increments: Record<string, number> = {};
+  for (const [key, value] of Object.entries(changes)) {
+    const axis = before.find((a) => a.axis === key);
+    if (!axis || axis.axis === "consecutiveFailures" || axis.limit === undefined ||
+        !Number.isSafeInteger(value) || value <= 0 || !Number.isSafeInteger(axis.limit + value)) {
+      throw new BudgetDecisionConflict("预算增量必须为可追加资源的正整数且不得溢出");
+    }
+    increments[key] = value;
+  }
+  const remaining = before.filter(({ axis, used, limit }) => axis !== "consecutiveFailures" &&
+    limit !== undefined && used >= limit + (increments[axis] ?? 0));
+  if (remaining.length) throw new BudgetDecisionConflict("追加后的上限仍未超过累计用量，请继续增加：" +
+    remaining.map((item) => item.axis).join("、"));
+  return increments;
 }
 
 /** 校验本次增量，不能部分解除阻塞后立即在另一轴再次撞墙。 */
@@ -152,18 +181,10 @@ export function applyDecision(
   if (decision === "EXTEND" || decision === "SUMMARY") {
     const changes = decision === "SUMMARY" ? { turns: 1 }
       : input.increments === undefined && onlyTurns ? { turns: policy.defaultExtraTurns } : input.increments;
-    if (!changes || typeof changes !== "object" || Array.isArray(changes) || !Object.keys(changes).length) {
-      throw new BudgetDecisionConflict("请逐项填写要追加的额度");
-    }
-    increments = {};
-    for (const [key, value] of Object.entries(changes)) {
-      const axis = before.find((a) => a.axis === key);
-      if (!axis || axis.axis === "consecutiveFailures" || axis.limit === undefined ||
-          !Number.isSafeInteger(value) || value <= 0 || !Number.isSafeInteger(axis.limit + value)) {
-        throw new BudgetDecisionConflict("预算增量必须为可追加资源的正整数且不得溢出");
-      }
-      budgets[axis.field] = axis.limit + value;
-      increments[key] = value;
+    increments = validateIncrements(before, changes);
+    for (const axis of before) {
+      const extra = increments[axis.axis];
+      if (extra !== undefined) budgets[axis.field] = axis.limit! + extra;
     }
   } else if (decision === "UNLIMITED") {
     policy.mode = "UNLIMITED";

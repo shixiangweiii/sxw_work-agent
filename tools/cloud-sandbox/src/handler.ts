@@ -1,20 +1,19 @@
 /** 【场景工具】在一次性云沙箱处理办公材料、执行代码或完成对话中的文件转换。 */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import {
   makeError, type PreparedAction, type ProducedArtifact, type ToolExecutionContext,
   type ToolExecutionOutcome, type ToolHandlerPort,
 } from "@workagent/harness-runtime";
-import { artifactKindOf, checkReadAllowed, isInsideWorkspace, openSingleLinkFile, resolveToolPath, safeRealpath } from "@workagent/tools-common";
+import { checkReadAllowed, isInsideWorkspace, openSingleLinkFile, readStableBytes, resolveToolPath, safeRealpath } from "@workagent/tools-common";
 import { PoolClient, PoolError, type EgressEcho, type EgressRequest, type Lease } from "./client.js";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, SANDBOX_WORKDIR } from "./definitions.js";
-import { parseInput, type CloudShellInput, type NetworkSpec } from "./input.js";
+import { DEFAULT_TIMEOUT_MS, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS, SANDBOX_WORKDIR } from "./definitions.js";
+import { outputArtifact, parseInput, validArtifactRole, type CloudShellInput, type NetworkSpec } from "./input.js";
 
 const MiB = 1024 * 1024;
 const MAX_UPLOAD_BYTES = 48 * MiB;
 const MAX_TOTAL_UPLOAD = 96 * MiB;
-const MAX_DOWNLOAD_BYTES = 256 * MiB;
 const cleanupNote = {
   DESTROYED: "租约已结束，实例已销毁。",
   RELEASED: "租约已结束，实例销毁待确认。",
@@ -56,6 +55,9 @@ async function prepare(input: CloudShellInput, ctx: ToolExecutionContext): Promi
   for (const path of input.outputs) {
     if (!target(ctx.workspaceRoot, path)) return refused("TOOL_PATH_ESCAPE", "输出必须是工作区内的相对路径。");
   }
+  if (!validArtifactRole(input)) {
+    return refused("TOOL_CLOUD_INVALID_ARTIFACT", "artifact_role 只能是 DELIVERABLE 或 INTERMEDIATE。");
+  }
   if (input.artifactPath && !input.outputs.includes(input.artifactPath)) {
     return refused("TOOL_CLOUD_INVALID_ARTIFACT", "声明的交付物必须在 outputs 中。");
   }
@@ -76,18 +78,10 @@ async function prepare(input: CloudShellInput, ctx: ToolExecutionContext): Promi
         if (info.size > Math.min(remaining, MAX_UPLOAD_BYTES)) {
           return refused("TOOL_CLOUD_UPLOAD_TOO_LARGE", "上传上限为单文件 48 MiB、每批 96 MiB。");
         }
-        // 用同一个描述符定长读取，多读一字节捕获增长，避免 stat 后文件变大撑满内存。
-        const data = Buffer.alloc(info.size + 1);
-        let pos = 0;
-        while (pos < data.length) {
-          ctx.signal.throwIfAborted();
-          const { bytesRead } = await handle.read(data, pos, data.length - pos);
-          if (bytesRead === 0) break;
-          pos += bytesRead;
-        }
-        if (pos !== info.size) return refused("TOOL_CLOUD_INPUT_CHANGED", "读取期间文件大小改变，请重新核对。");
-        remaining -= pos;
-        files.push([path, data.subarray(0, pos)]);
+        const data = await readStableBytes(handle, info.size, ctx.signal);
+        if (!data) return refused("TOOL_CLOUD_INPUT_CHANGED", "读取期间文件大小改变，请重新核对。");
+        remaining -= data.length;
+        files.push([path, data]);
       } finally {
         await handle.close();
       }
@@ -101,7 +95,7 @@ async function prepare(input: CloudShellInput, ctx: ToolExecutionContext): Promi
   return files;
 }
 
-async function saveOutput(ctx: ToolExecutionContext, rel: string, data: Uint8Array): Promise<void> {
+async function saveOutput(ctx: ToolExecutionContext, rel: string, data: Uint8Array, artifactPath?: string): Promise<void> {
   // 命令可能运行数分钟，写回前重新检查路径。仅在下载完整且未取消时替换旧文件。
   ctx.signal.throwIfAborted();
   const path = target(ctx.workspaceRoot, rel);
@@ -112,6 +106,13 @@ async function saveOutput(ctx: ToolExecutionContext, rel: string, data: Uint8Arr
   try {
     await writeFile(temp, data, { flag: "wx", signal: ctx.signal });
     ctx.signal.throwIfAborted();
+    // 词法不同的目录链接也可能指向同一目标。只允许声明的输出本身替换交付物。
+    if (artifactPath && rel !== artifactPath) {
+      const diskKey = (file: string) => safeRealpath(file)?.normalize("NFC").toLowerCase();
+      const declared = diskKey(resolveToolPath(ctx.workspaceRoot, artifactPath));
+      const destination = diskKey(path);
+      if (!declared || !destination || declared === destination) throw new Error("输出与声明的交付物路径冲突");
+    }
     await rename(temp, path);
   } finally {
     await rm(temp, { force: true });
@@ -187,41 +188,51 @@ export class CloudShellHandler implements ToolHandlerPort {
     const exec = await client.command(id, input.command, SANDBOX_WORKDIR, input.timeoutMs, ctx.signal);
     const timedOut = exec.error?.startsWith("TimeoutError") ?? false;
     const outputs: string[] = [];
+    const outputHashes: string[] = [];
+    const saveReceipt = input.network.kind === "none" ? ctx.recordReceipt : undefined;
     const missing: string[] = [];
     let artifact: ProducedArtifact | undefined;
+    const succeeded = !timedOut && exec.exitCode === 0 && !exec.error;
     for (const rel of input.outputs) {
-      if (ctx.signal.aborted) break;
+      // 非零退出可带回诊断文件，但不能覆盖已声明的交付物，否则恢复时会误认其为成功写回。
+      if (ctx.signal.aborted || (!succeeded && input.artifactPath === rel)) {
+        missing.push(rel);
+        continue;
+      }
       try {
         const bytes = await client.download(id, SANDBOX_WORKDIR + "/" + rel, MAX_DOWNLOAD_BYTES, ctx.signal);
-        await saveOutput(ctx, rel, bytes);
+        await saveOutput(ctx, rel, bytes, input.artifactPath);
         outputs.push(rel);
-        if (input.artifactPath === rel) {
-          artifact = {
-            logicalId: rel, role: input.artifactRole === "INTERMEDIATE" ? "INTERMEDIATE" : "DELIVERABLE",
-            kind: artifactKindOf(rel), path: rel, content: bytes,
-          };
+        if (saveReceipt && succeeded) {
+          outputHashes.push(createHash("sha256").update(bytes).digest("hex"));
         }
+        artifact ??= outputArtifact(input, rel, bytes);
       } catch {
         missing.push(rel);
       }
     }
+    // 只有断网命令所有输出已原子写回，才具备整体核验的依据。不记录租约、文件内容或命令正文。
+    if (saveReceipt && outputHashes.length && outputHashes.length === input.outputs.length && !ctx.signal.aborted) {
+      await saveReceipt({ outputHashes });
+    }
     const note = [
       timedOut && "命令超时，仅保留已收到的输出。",
+      !succeeded && input.artifactPath && "命令未成功，未写回声明的交付物。",
       exec.truncated && `输出被截断，stdout 实际 ${exec.stdoutBytes} 字节、stderr 实际 ${exec.stderrBytes} 字节。`,
       missing.length > 0 && "这些 outputs 没能取回（单文件上限 256 MiB）：" + missing.join("、"),
     ].filter(Boolean).join(" ");
     const output = JSON.stringify({
       exitCode: exec.exitCode, stdout: exec.stdout, stderr: exec.stderr, truncated: exec.truncated,
-      durationMs: Date.now() - started, outputs, note,
+      durationMs: Date.now() - started, outputs, missing, note,
     });
     const status: ToolExecutionOutcome = timedOut
       ? failed("TOOL_CLOUD_TIMEOUT", "云命令已超时，副作用未知。", "UNKNOWN")
       : ctx.signal.aborted
-        ? failed("TOOL_CANCELLED", "命令已返回，后续写回已停止。", "APPLIED")
+        ? failed("TOOL_CANCELLED", "命令已返回，后续写回已停止。", missing.length ? "PARTIALLY_APPLIED" : "APPLIED")
         : input.artifactPath && !artifact
           ? failed("TOOL_CLOUD_ARTIFACT_MISSING", "命令已返回，声明的交付物未取回。", "APPLIED")
           : { ok: true, output: "", sideEffectState: "APPLIED" };
-    return { ...status, output, ...(artifact ? { artifact } : {}) };
+    return { ...status, output, ...(status.ok && artifact ? { artifact } : {}) };
   }
 }
 

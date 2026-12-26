@@ -44,11 +44,28 @@ export function parseProfile(raw: Record<string, unknown>): EndpointCapabilityPr
 
   const effort = (raw.protocol as Record<string, unknown> | undefined)?.supportsThinkingEffort;
   if (effort !== undefined && typeof effort !== "boolean") throw new Error("supportsThinkingEffort 必须是布尔值");
-  const rotation = (raw.context as Record<string, unknown> | undefined)?.historyRotation;
+  const context = raw.context as Record<string, unknown> | undefined;
+  const rotation = context?.historyRotation;
   if (rotation !== undefined && rotation !== "CHECKPOINT") {
     throw new Error("端点能力声明的 context.historyRotation 只能是 CHECKPOINT");
   }
+  if (typeof context?.reasoningBlockRule !== "string" ||
+      !["DROPPABLE", "PLACEHOLDER_REQUIRED", "VERBATIM_REQUIRED"].includes(context.reasoningBlockRule)) {
+    throw new Error("端点能力声明的 context.reasoningBlockRule 无效");
+  }
+  const errors = raw.errors as Record<string, unknown> | undefined;
+  if (errors !== undefined && (!Array.isArray(errors?.discriminators) ||
+      !errors.discriminators.every((d) => ["HTTP_STATUS", "TYPE", "CODE", "MESSAGE_MATCH"].includes(d)))) {
+    throw new Error("端点能力声明的 errors.discriminators 无效");
+  }
   const tokens = raw["tokens"] as Record<string, unknown>;
+  const base = tokens?.perRequestBaseTokens;
+  if (typeof base !== "number" || !Number.isSafeInteger(base) || base < 0) {
+    throw new Error("端点能力声明的 tokens.perRequestBaseTokens 必须是非负整数");
+  }
+  if (tokens.billedInputFormula !== "INPUT_ONLY" && tokens.billedInputFormula !== "INPUT_PLUS_CACHE") {
+    throw new Error("端点能力声明的 tokens.billedInputFormula 无效");
+  }
   const usageFieldMap = tokens?.["usageFieldMap"];
   if (!usageFieldMap || typeof usageFieldMap !== "object" || Array.isArray(usageFieldMap)) {
     throw new Error("端点能力声明的 tokens.usageFieldMap 必须是对象");
@@ -69,7 +86,7 @@ export function parseProfile(raw: Record<string, unknown>): EndpointCapabilityPr
   }
   const limits = raw["limits"] as Record<string, unknown> | undefined;
   if (limits !== undefined) {
-    if (typeof limits !== "object" || Array.isArray(limits)) {
+    if (!limits || typeof limits !== "object" || Array.isArray(limits)) {
       throw new Error("端点能力声明的 limits 必须是对象");
     }
     if (typeof limits["quotaBeforeContextLimit"] !== "boolean") {
@@ -184,7 +201,7 @@ function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
 /**
  * Run 启动时冻结。冻结后的对象进 RunSpec，执行期间不得替换。
  *
- * 先浅拷贝再深冻：直接冻 `p` 会把调用方手里那个可复用的 profile 一并冻死，
+ * 先深拷贝再深冻：直接冻 `p` 会把调用方手里那个可复用的 profile 一并冻死，
  * 而 `compose()` 会把同一个 profile 交给 protocol 适配器长期持有。
  */
 export function freezeProfile(
@@ -200,7 +217,7 @@ export function freezeProfile(
  * `endpointProfile` 兑现了一半，`toolSnapshots` / 各 policy / `budgets`
  * 全都还是活对象 —— 而 §18.2 的三条恢复分支判定读的正是 `toolSnapshots`。
  *
- * 返回浅拷贝的深冻结版本：调用方传进来的对象不受影响。
+ * 返回深拷贝的深冻结版本：调用方传进来的对象不受影响。
  */
 export function freezeRunSpec<T>(spec: T): T {
   return deepFreeze(structuredClone(spec));
@@ -272,17 +289,7 @@ function behaviorFingerprint(p: EndpointCapabilityProfile): string {
 /**
  * §18.3【定】的兑现：resume 前必须校验「当前端点声明是否仍与 RunSpec 冻结的一致」。
  *
- * ── 为什么这条一直是欠账（P1-1，首评 / 二次评审）─────────────────────────
- *
- * `profileMatches` 在阶段 1 就写好了，**零调用点**；`profile-loader.ts` 自己的
- * 注释里还写着「§18.3【定】要求 resume 时校验」—— 代码自认的欠账。
- *
- * 现有的两道断言都拦不住它：
- *   · U-6（`assertProfileMatchesEndpoint`）只校验**新环境自身**声明与 baseUrl 配套；
- *   · M-5 只校验**新环境自身**的 `.env` 模型名与声明一致。
- * 两者都不知道昨天那个 Run 是用什么跑的。于是「改 `.env` 换个模型，再
- * `--resume` 一个昨天的 Run」在今天是完全静默的 —— 而 §18.2 的三条恢复分支、
- * 协议校验强度、token 口径全都会跟着变，盘上却看不出任何异常。
+ * 入口的主机和模型检查只覆盖当前环境。恢复还要核对当初冻结的身份和行为指纹。
  *
  * 【定】不一致时**抛错，不静默降级**。与 `getRunSpec` 读不到时的处置同理：
  * 「用现在的顶上去」是这条不变量最容易被顺手写出来的破法。
@@ -342,16 +349,32 @@ export function assertProfileMatchesEndpoint(
   baseUrl: string,
 ): void {
   if (!p.expectedBaseUrlHost) return; // 声明没写就没法判，不制造假保护
-  let host: string;
+  let url: URL;
   try {
-    host = new URL(baseUrl).host;
+    url = new URL(baseUrl);
   } catch {
     throw new Error(`baseUrl 不是合法 URL：${baseUrl}`);
   }
-  if (host.includes(p.expectedBaseUrlHost)) return;
+  // 显式端口约束同时适用于默认端口。URL 会把 :443 / :80 归一化为空串，
+  // 因此必须先记录声明是否指定了端口，再用同一协议归一化两端。
+  const raw = p.expectedBaseUrlHost;
+  const bareV6 = !raw.startsWith("[") && raw.split(":").length > 2;
+  const declared = bareV6 ? "[" + raw + "]" : raw;
+  const explicitPort = /:\d+$/.test(declared);
+  let expected: URL;
+  try {
+    if (/[\s/\\@?#]/.test(declared) || declared.endsWith(":")) throw new Error();
+    expected = new URL(url.protocol + "//" + declared);
+  } catch {
+    throw new Error("端点能力声明的 expectedBaseUrlHost 必须是主机名或主机名加端口");
+  }
+  const host = url.hostname.replace(/\.$/, "");
+  const domain = expected.hostname.replace(/\.$/, "");
+  if (explicitPort ? host === domain && url.port === expected.port
+    : host === domain || host.endsWith("." + domain)) return;
   throw new Error(
     `端点声明与 baseUrl 不匹配：\n` +
-      `  声明 ${p.id}（endpointId=${p.endpointId}）期望主机包含 "${p.expectedBaseUrlHost}"\n` +
+      `  声明 ${p.id}（endpointId=${p.endpointId}）期望主机为或隶属于 "${p.expectedBaseUrlHost}"\n` +
       `  实际 baseUrl 的主机是 "${host}"\n` +
       `声明的粒度是端点 × 模型（§8.6 不变量 5）。拿一份别的端点的声明去驱动这个端点，` +
       `协议校验强度、推理块档位、token 口径三组判定全部会错，而且不会报错，只会悄悄跑错。`,

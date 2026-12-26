@@ -33,10 +33,7 @@ import { loadMcpConfig, type McpConfig } from "./config.js";
 import { McpToolHandler, type McpRoute } from "./handler.js";
 import { bridgeTools } from "./tool-bridge.js";
 
-export * from "./config.js";
-export { atlasToolName, sanitize, McpEffectResolver } from "./tool-bridge.js";
-export { McpToolHandler } from "./handler.js";
-export type { McpConnection, McpToolDef } from "./client.js";
+export { loadMcpConfig, parseMcpConfig, type McpConfig } from "./config.js";
 
 /**
  * 装配好的 MCP 运行时。由**入口**（`main.ts`）持有，跨 Run 存活。
@@ -84,7 +81,7 @@ export interface McpRuntime {
   close(): Promise<void>;
 }
 
-export const EMPTY_MCP_RUNTIME: McpRuntime = {
+const EMPTY_MCP_RUNTIME: McpRuntime = {
   snapshots: [],
   handler: new McpToolHandler(new Map()),
   resolvers: new Map(),

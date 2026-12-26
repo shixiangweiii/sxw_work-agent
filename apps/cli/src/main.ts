@@ -341,25 +341,7 @@ export function interactiveApproval(
   autoGrantOpts: AutoGrantOptions = {},
   elevated = new Set<string>(),
 ): ApprovalDecider {
-  /**
-   * ── E-3：默认档位不再是「批准一切」────────────────────────────────────
-   *
-   * 原实现对模型后续提出的**任何** PreparedAction 一律放行。复评报告的
-   * 措辞是「应增加基于 effect、路径和 operation 的有限 auto-grant，
-   * 并在执行前用 realpath/lstat 重新校验」。
-   *
-   * 现在的语义是「**workspace 内、找得回来的写，我事先同意**」——
-   * 三条都要满足才自动放行：
-   *   ① 作用域落在 workspace 内（realpath 之后，与 R-5 同一道判定）；
-   *   ② 不是 IRREVERSIBLE（覆盖写算「找得回来」，追加与删除不算）；
-   *   ③ 不是 EXECUTE。
-   *
-   * 不满足的仍然停下来问。真要「批准一切」，得显式写 `--approval auto` ——
-   * 让那个决定有名字，而不是藏在一个看起来很无害的开关后面。
-   *
-   * 【定】决 3 起这是**默认档位**，`--approval confirm` 才回到「每一步都问」。
-   */
-
+  // 默认档位由 autoGrantVerdict 决定。强制人工确认项不接受临时免打扰授权。
   /**
    * 「本次 Run 不再问」（ADR-0012）。
    *
@@ -795,7 +777,7 @@ async function finishSegment(
   }
   if (outcome && outcome.incompleteItems.length > 0) {
     console.log("未完成项：");
-    for (const i of outcome.incompleteItems) console.log(`  - ${i.what}：${i.why}`);
+    for (const i of outcome.incompleteItems) console.log("  - " + forTerminal(i.what) + "：" + forTerminal(i.why));
   }
   if (outcome && outcome.recoveryItems.length > 0) {
     console.log("状态未知项（需人工确认）：");
@@ -821,8 +803,7 @@ async function finishSegment(
        * transcript 条目占用的序号（D-2 的可核对形态）。
        *
        * 事件不落 transcript，所以事件流里会有空洞；把 transcript 这一侧的号
-       * 也写进 artifact，两条轨道就能只凭这一个文件对齐 ——
-       * 空洞应当恰好被这个列表填满，既不重号也不缺号。
+       * 也写进 artifact，便于对齐。强杀后未用的流式预留号会被跳过。
        */
       transcriptSequences: entries.map((e) => e.sequence),
       budgetUsage: readLastBudget(entries),
@@ -962,10 +943,20 @@ async function main(): Promise<void> {
   };
   process.once("exit", () => void (mcpClosed || mcp?.close()));
 
+  let active: ReturnType<typeof compose> | undefined;
+  const interrupt = (signal: NodeJS.Signals) => {
+    if (sigint.signal.aborted) process.exit(signal === "SIGINT" ? 130 : 143);
+    console.log("\n收到 " + signal + "，正在取消。再次中断将立即退出。");
+    sigint.abort(signal);
+    if (currentRunId) active?.runtime.cancel(asId<RunId>(currentRunId), signal);
+  };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  let failed = false;
   try {
     if (args.mode === "resume") {
       const prepared = await prepareResume(args, argv, stdin, sigint.signal);
-      if (!prepared) return;
+      if (!prepared || sigint.signal.aborted) return;
       traceSpec = prepared;
       if (isLocalStop(args)) {
         // 一次性执行本地收尾，旧 DWS、MCP、桌面助手和模型都无需启动。
@@ -979,7 +970,7 @@ async function main(): Promise<void> {
               runs: new SqliteRunStore(db), transcript, trace, clock: Date,
               artifacts: new SqliteArtifactStore(db), deliveryCheck: diskDeliveryCheck(args.workspace),
             },
-          }, id, resumeOptions(args));
+          }, id, { ...resumeOptions(args), signal: sigint.signal });
           let step = await gen.next();
           while (!step.done) {
             renderEvent(step.value);
@@ -1017,7 +1008,7 @@ async function main(): Promise<void> {
      * 降级成"少几个工具"的失败形态特别难查：同一句任务昨天能开浏览器
      * 今天不能，而 Run 照常跑到底，最后告诉你"我访问不了那个页面"。
      */
-    const skillsCatalog = args.skillsDir ? prepareSkills(args.skillsDir) : undefined;
+    const skillsCatalog = args.skillsDir ? await prepareSkills(args.skillsDir) : undefined;
     const dws = await prepareDwsTools(args.dwsConfig);
     if (args.meeting && !dws?.snapshots.some((t) => t.definition.name === "dws_todo_create_self")) {
       throw new Error("会后跟进需要 read-write 模式的 --dws-config，创建时逐笔人工确认。");
@@ -1035,6 +1026,7 @@ async function main(): Promise<void> {
      * 但探一次活要么拖慢每条命令的启动，要么在池子刚好重启时误判。
      */
     const cloudSandboxConfig = args.meeting ? undefined : loadCloudSandboxConfig(args.cloudSandboxConfig);
+    if (sigint.signal.aborted) return;
     const composed = compose({
       mcp, dws, skillsCatalog,
       meeting: args.meeting,
@@ -1091,6 +1083,7 @@ async function main(): Promise<void> {
       question: terminalQuestion(stdin, sigint.signal, () => args.approval),
     });
     // 晚绑定（见 `interactiveApproval` 的 describeGui 参数）。
+    active = composed;
     guiDescribe = composed.computer
       ? (a: PreparedAction) => composed.computer!.describeForApproval(a)
       : undefined;
@@ -1137,7 +1130,7 @@ async function main(): Promise<void> {
     let gen: AsyncGenerator<RunEvent, StartResult>;
 
     if (args.mode === "resume") {
-      gen = composed.runtime.resume(asId<RunId>(runId), resumeOptions(args));
+      gen = composed.runtime.resume(asId<RunId>(runId), { ...resumeOptions(args), signal: sigint.signal });
     } else {
       console.log();
       const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget, thinkingEffort: args.thinkingEffort });
@@ -1146,13 +1139,7 @@ async function main(): Promise<void> {
       gen = composed.runtime.start(spec);
     }
 
-    // Ctrl+C → cancel。单个 AbortController 传播到所有 Port（V05 §9.1）。
-    process.on("SIGINT", () => {
-      console.log("\n\n收到 Ctrl+C，正在协作式取消……（未启动的工具会合成 SKIPPED result）");
-      sigint.abort();
-      if (runId) composed.runtime.cancel(asId<RunId>(runId), "SIGINT");
-    });
-
+    if (sigint.signal.aborted) return;
     while (true) {
       let r = await gen.next();
       while (!r.done) {
@@ -1162,6 +1149,7 @@ async function main(): Promise<void> {
           // 插话要知道往哪个 Run 排队。start() 的 runId 是第一个事件才带出来的。
           currentRunId = runId;
         }
+        if (sigint.signal.aborted) composed.runtime.cancel(asId<RunId>(runId), sigint.signal.reason);
         renderEvent(e);
         r = await gen.next();
       }
@@ -1175,15 +1163,32 @@ async function main(): Promise<void> {
         args.dbPath === ":memory:" ? undefined : recoveryCommand(argv, runId), stdin, sigint.signal);
       if (!decision) break;
       fileSink = newSink();
-      gen = composed.runtime.resume(asId<RunId>(runId), { budgetDecision: decision });
+      gen = composed.runtime.resume(asId<RunId>(runId), { budgetDecision: decision, signal: sigint.signal });
     }
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    // compose、resume 与运行中任一异常都必须经过这里；readline 与 MCP
-    // 任一方还持有句柄，CLI 都可能在报错后继续挂着。exit 钩子只处理极端兜底。
-    stdin.close();
-    await shutdownMcp();
-    // 助手进程随本进程退出（它有看门狗），这里是正常出口的主动收尾。
-    await computerDriver?.close();
+    // 每项独立清理。异常段落下不含异常正文的页脚，不能把收尾失败误报成原始错误。
+    try {
+      const cleanup = await Promise.allSettled([
+        Promise.resolve().then(() => stdin.close()),
+        Promise.resolve().then(() => active?.db.close()),
+        shutdownMcp(),
+        Promise.resolve().then(() => computerDriver?.close()),
+        Promise.resolve().then(() => {
+          if (!failed || !fileSink) return;
+          fileSink.finish({ terminal: null, outcome: null, interrupted: true, finishedAt: new Date().toISOString() });
+          return fileSink.published;
+        }),
+      ]);
+      const error = cleanup.find((item) => item.status === "rejected");
+      if (error && !failed) throw error.reason;
+      if (error) console.warn("执行异常后部分资源未能正常关闭。");
+    } finally {
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", interrupt);
+    }
   }
 }
 
@@ -1204,8 +1209,8 @@ function terminalHandoff(stdin: StdinChannel, signal: AbortSignal): HandoffChann
       finishRendering();
       console.log(`\n${"─".repeat(60)}`);
       console.log(`\x1b[33m需要你接手一步\x1b[0m`);
-      console.log(`\n要做什么：\n  ${request.instructions.split("\n").join("\n  ")}`);
-      console.log(`\n做完之后应该能看到：\n  ${request.expectedCompletion.split("\n").join("\n  ")}`);
+      console.log(`\n要做什么：\n  ${forTerminal(request.instructions).split("\n").join("\n  ")}`);
+      console.log(`\n做完之后应该能看到：\n  ${forTerminal(request.expectedCompletion).split("\n").join("\n  ")}`);
       console.log(
         `\n\x1b[2m（完成后回车继续；也可以先写一句说明再回车。` +
           `系统会重新去核实，不会只凭你说完成就往下走。）\x1b[0m`,
@@ -1229,8 +1234,7 @@ function terminalHandoff(stdin: StdinChannel, signal: AbortSignal): HandoffChann
 /**
  * `ask_user` 的终端实现（阶段 3.5）。
  *
- * 【定】与 `terminalHandoff` 共用同一个 `StdinChannel` 与同一个
- * `WAITING_FOR_INTERACTION` 模式 —— **不新建 readline**。
+ * 与 terminalHandoff 共用同一个 StdinChannel，由当前的等待者接收下一行。
  * 见 stdin-channel.ts 的文件头：各建各的会让同一行被两个消费者抢，
  * 而那类 bug 只在「恰好在等回答时敲了一句插话」时出现，最难复现。
  *
@@ -1269,9 +1273,9 @@ function terminalQuestion(
       finishRendering();
       console.log(`\n${"─".repeat(60)}`);
       console.log(`\x1b[36m需要你定一下\x1b[0m`);
-      console.log(`\n${request.question.split("\n").join("\n  ")}`);
+      console.log(`\n${forTerminal(request.question).split("\n").join("\n  ")}`);
       console.log();
-      request.options.forEach((o, i) => console.log(`  \x1b[1m${i + 1}\x1b[0m) ${o}`));
+      request.options.forEach((o, i) => console.log(`  \x1b[1m${i + 1}\x1b[0m) ${forTerminal(o)}`));
       console.log(
         `\n\x1b[2m（敲序号回车；也可以直接写别的答案。` +
           `直接回车 = 让它自己定。）\x1b[0m`,

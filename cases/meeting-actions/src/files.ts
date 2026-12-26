@@ -66,8 +66,11 @@ async function ownsResource(action: PreparedAction, history: History): Promise<b
     const page = await history.resources.getTextPage(index, { maxChars: MAX_RESOURCE_BYTES });
     if (!page || page.truncated || !page.mediaType.startsWith("application/vnd.workagent.compact-index+json")) continue;
     if (createHash("sha256").update(page.content).digest("hex") !== page.contentHash) continue;
-    const body = JSON.parse(page.content) as { type?: string; entries?: { resultRef?: string }[] };
-    if (body.type === "COMPACT_RECOVERY_INDEX" && body.entries?.some((e) => e.resultRef === ref)) return true;
+    try {
+      const body = JSON.parse(page.content) as { type?: string; entries?: { resultRef?: string }[] };
+      if (body?.type === "COMPACT_RECOVERY_INDEX" && Array.isArray(body.entries) &&
+          body.entries.some((e) => e?.resultRef === ref)) return true;
+    } catch { /* 损坏的索引不能作为归属依据，继续检查其他已提交的索引。 */ }
   }
   return false;
 }

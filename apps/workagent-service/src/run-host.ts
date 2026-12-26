@@ -113,24 +113,15 @@ export interface LiveRun {
   runId: string;
   /** 逐 Run 的取消源。审批等待挂在它上面（见 human-channels 的 signalFor）。 */
   aborter: AbortController;
-  /** 本进程观察到的跨段事件缓冲，供 SSE 重连按 `since` 续拉。 */
+  /** 本段连续的事件缓冲，供 SSE 重连按 `since` 续拉。 */
   events: RunEvent[];
+  hasFullHistory?: boolean;
   outcome?: RunOutcome;
   /** 【定】只装 `terminal.reason` 这个字符串，名字跟着实际内容走。 */
   terminalReason?: string;
   /** 当前执行段是否在本进程中运行，独立于数据库里的 Run 状态。 */
   segmentActive: boolean;
   error?: string;
-  /**
-   * 后台消费 generator 的那个 Promise。
-   *
-   * 【定】必须存下来，`close()` 要 await 它（评审 codex P1-6）。
-   * 不存的话，Ctrl+C 的顺序是「cancel → 立刻 db.close()」，而 Runtime 侧
-   * 被 abort 唤醒的那条链还在微任务队列里 —— 它随后要写 transcript 与终态，
-   * 撞上一个已经关掉的 SQLite。「Ctrl+C 优雅取消」这句话因此是假的：
-   * 留下的可能是 RUNNING 状态与未落盘的配对补齐。
-   */
-  pump?: Promise<void>;
   /** 本段的 trace sink（写 header / event / footer 三种行，与 CLI 同一个契约）。 */
   sink?: FileTraceSink;
   /** 仅供诊断，不能将写入故障标成执行失败。 */
@@ -164,6 +155,9 @@ export class RunHost {
   private foregroundEnvironment?: Composed;
   private readonly pendingHub = new PendingHub();
   private readonly runs = new Map<string, LiveRun>();
+  private closing?: Promise<void>;
+  private readonly streamClosers = new Set<() => void>();
+  private readonly publications = new Set<Promise<unknown>>();
   private readonly listeners = new Map<string, Set<EventListener>>();
   /** 一个前台槽位，开始和恢复都在第一个事件写 header 前绑定冻结规格。 */
   private foregroundSpec?: RunSpec;
@@ -174,7 +168,10 @@ export class RunHost {
    * 【定】名字是 **holder** 不是 runId：它也可能装 `STARTING` 哨兵
    * （start 已经占位、runId 还没从第一个事件里出来的那个窗口）。
    */
-  private foregroundHolder = "";
+  private foreground?: { id: string; aborter: AbortController; done: Promise<void>; release: () => void };
+  private get foregroundHolder(): string {
+    return this.foreground?.id ?? "";
+  }
 
   /**
    * 当前审批档位。**可变，且这是它的权威副本**（ADR-0012）。
@@ -250,7 +247,7 @@ export class RunHost {
           }),
         () => this.approvalMode,
         (runId) => this.isRunElevated(runId),
-        (runId) => this.aborterFor(runId).signal,
+        (runId) => this.runs.get(runId)?.aborter.signal ?? AbortSignal.abort(),
         /**
          * GUI 动作的审批描述（ADR-0013）。**晚绑定**：decider 是 compose 的入参，
          * 而 `describeForApproval` 是 compose 的产出 —— 审批发生时它早已就绪。
@@ -359,8 +356,10 @@ export class RunHost {
     return executionPlan(defaults, this.opts.composeOverrides?.budgetOverrides, this.opts.budgetOptions);
   }
 
-  info(): UiServiceInfo {
-    const { budgetDefaults, budgetMode, budgetModeSource, budgetVersion, select } = this.budgetPlan();
+  private overhead?: number;
+
+  info(defaults?: UiExecutionPreferences): UiServiceInfo {
+    const { budgetDefaults, budgetMode, budgetModeSource, budgetVersion, select } = this.budgetPlan(defaults);
     const { budgetPolicy } = select({}, { mode: "UNLIMITED" });
     /**
      * 【定】读 `composed.tools`，**不要**在这里重算成
@@ -408,7 +407,7 @@ export class RunHost {
       // 这里此前写着 `tools.length * 180`，而 §16.1 那个系数的权威副本在
       // `fixedOverheadTokens()` 里 —— 改实现时这一处不会跟着变，
       // 而界面上那个「起步价」是给人读的过拟合警报。
-      fixedOverheadTokens: new ToolRegistry(tools).fixedOverheadTokens(),
+      fixedOverheadTokens: this.overhead ??= new ToolRegistry(tools).fixedOverheadTokens(),
       notices: this.defaultEnvironment.toolNotices,
       budgetDefaults, budgetMode, budgetModeSource, budgetVersion,
       longGuardFailures: budgetPolicy.guardFailures, onBudgetExhausted: budgetPolicy.onExhausted,
@@ -476,11 +475,12 @@ export class RunHost {
     } = {},
   ): Promise<{ runId: string; conversationId: string }> {
     // 先占位再 await，避免两个命令都认为自己能启动。
-    this.claimForeground(STARTING);
+    const signal = this.claimForeground(STARTING);
     try {
       const environment = this.environment(endpoint, meeting);
       const initial = environment.makeRunSpec(task, { entry: "WEB", applicationBudget: appBudget, thinkingEffort });
       const spec = conversationId ? await this.conversations.followUp(initial, conversationId) : initial;
+      if (signal.aborted) throw new ConversationConflict("服务正在关闭，任务未启动。");
       this.foregroundEnvironment = environment;
       this.foregroundSpec = spec;
       const gen = environment.runtime.start(spec);
@@ -492,10 +492,11 @@ export class RunHost {
     }
   }
 
-  async resumeRun(runId: string, options: ResumeOptions = {}): Promise<{ runId: string }> {
-    this.claimForeground(runId);
+  async resumeRun(runId: string, options: Omit<ResumeOptions, "signal"> = {}): Promise<{ runId: string }> {
+    const signal = this.claimForeground(runId);
     try {
       const spec = await this.defaultEnvironment.ports.runs.getRunSpec(asId<RunId>(runId));
+      if (signal.aborted) throw new ConversationConflict("已取消恢复，未提交决定。");
       if (!spec) throw new Error(`找不到 Run：${runId}`);
       if (spec.origin.kind === "SUBAGENT") throw new ConversationConflict("请恢复父任务。");
       this.conversations.requireOpen(spec.origin.kind === "WEB" ? spec.origin.conversationId ?? runId : runId);
@@ -507,14 +508,14 @@ export class RunHost {
           workspaceRoot: this.opts.workspaceRoot,
           currentExecutionPrivilege: this.executionPrivilege(),
           ports: this.defaultEnvironment.ports,
-        }, asId<RunId>(runId), options);
+        }, asId<RunId>(runId), { ...options, signal });
         return await this.drive(gen, runId);
       }
       const { endpointId, modelId } = spec.agentSpec.model;
       const endpoint = this.opts.modelCatalog.forResume(endpointId, modelId);
       const environment = this.environment(endpoint, spec.agentSpec.agentSpecId === MEETING_AGENT);
       this.foregroundEnvironment = environment;
-      const gen = environment.runtime.resume(asId<RunId>(runId), options);
+      const gen = environment.runtime.resume(asId<RunId>(runId), { ...options, signal });
       return await this.drive(gen, runId);
     } catch (error) {
       this.releaseForeground(runId);
@@ -524,18 +525,10 @@ export class RunHost {
 
   cancel(runId: string, reason = "用户在界面上取消"): void {
     if (this.foregroundHolder === runId) {
+      this.foreground?.aborter.abort();
       this.foregroundEnvironment?.runtime.cancel(asId<RunId>(runId), reason);
     }
-    /**
-     * 【定】同时 abort 逐 Run 的等待源。少了这一步，一个停在审批上的 Run
-     * 取消之后仍然挂在那个 await 上 —— 界面显示已取消，进程里还在等人。
-     *
-     * 【定】**只对已存在的记录动手，不凭空创建**（评审 zcode「同根因」）。
-     * 这里原本调的是 `aborterFor()`，而它查不到就**建一个「在跑」的记录**
-     * —— 于是对一个本进程从未跑过的历史 Run 点一次取消，它就在界面上变成
-     * 「在跑」。实测复现过：`live: false → true`。
-     * 这与决 6 反向违例：投影凭空断言了一个假事实。
-     */
+    // 只取消已存在的等待，历史记录不能因取消请求变成一个新执行段。
     this.runs.get(runId)?.aborter.abort();
   }
 
@@ -555,8 +548,15 @@ export class RunHost {
     return id;
   }
 
+  onStreamClose(close: () => void): (() => void) | undefined {
+    if (this.closing) return;
+    this.streamClosers.add(close);
+    return () => this.streamClosers.delete(close);
+  }
+
   /** SSE 订阅。先补发 `since` 之后的缓冲事件，再挂上实时监听。 */
   subscribe(runId: string, since: number, fn: EventListener, tail?: number): () => void {
+    if (this.closing) return () => {};
     for (const e of this.history.eventsFor(runId, since, tail)) fn(e);
     let set = this.listeners.get(runId);
     if (!set) {
@@ -584,27 +584,37 @@ export class RunHost {
    * 超时是必须的：一个卡在网络 IO 上的 Run 不该让 Ctrl+C 永远退不出去。
    * 超时发生时如实打印 —— **不假装收尾干净了**。
    */
-  async close(timeoutMs = 5_000): Promise<void> {
-    const pumps: Array<Promise<void>> = [];
-    for (const [runId, r] of this.runs) {
-      if (!r.segmentActive) continue;
-      this.cancel(runId, "服务关闭");
-      if (r.pump) pumps.push(r.pump);
+  close(timeoutMs = 5_000): Promise<void> {
+    // 同步停止接收新的请求。重复关闭等待同一轮清理，防止重复关库。
+    if (this.closing) return this.closing;
+    this.closing = Promise.resolve().then(() => this.shutdown(timeoutMs));
+    if (this.foreground) this.cancel(this.foreground.id, "服务关闭");
+    for (const record of this.runs.values()) if (record.segmentActive) record.aborter.abort();
+    return this.closing;
+  }
+
+  private async shutdown(timeoutMs: number): Promise<void> {
+    for (const close of this.streamClosers) {
+      try { close(); } catch { console.warn("关闭 SSE 连接失败，继续清理其他连接。"); }
     }
-    if (pumps.length > 0) {
+    this.streamClosers.clear();
+    this.listeners.clear();
+    const foreground = this.foreground;
+    if (foreground) {
       const timedOut = await Promise.race([
-        Promise.allSettled(pumps).then(() => false),
-        new Promise<boolean>((ok) => setTimeout(() => ok(true), timeoutMs)),
+        foreground.done.then(() => false),
+        new Promise<boolean>((ok) => setTimeout(() => ok(true), timeoutMs).unref()),
       ]);
       if (timedOut) {
-        console.warn(
-          `⚠️  ${pumps.length} 个 Run 在 ${timeoutMs}ms 内没有收尾完，仍然关库 —— ` +
-            `它们的终态可能没落盘，下次用 resume 接上（§18.2 会按未配对分支处置）。`,
-        );
+        console.warn(`⚠️  前台 Run 在 ${timeoutMs}ms 内没有收尾完，仍然关库，终态可能没落盘，下次用 resume 接上。`);
       }
     }
     for (const r of this.runs.values()) this.finishSegment(r);
     this.db.close();
+    if (this.publications.size) await Promise.race([
+      Promise.allSettled(this.publications),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref()),
+    ]);
   }
 
   // ────────────────────────────────────────────────────────────── 内部
@@ -625,56 +635,41 @@ export class RunHost {
   }
 
   /** 必须在第一个 await 之前占位。审批、提问与接管通道共用这个前台身份。 */
-  private claimForeground(runId: string): void {
+  private claimForeground(runId: string): AbortSignal {
+    if (this.closing) throw new ConversationConflict("工作区已切换或服务正在关闭，请刷新。");
     const holder = this.foregroundHolder;
     if (holder) {
       throw new ConversationConflict("已有一个 Run 在跑，请等待它结束或先停止该任务。");
     }
-    // 同步占位。resume 已知 runId 就用它；start 还不知道，先占一个哨兵，
-    // 等第一个事件到达再换成真的 runId（见 drive()）。
-    this.foregroundHolder = runId;
+    // 从首次预检起即可取消。关闭时等待整个前台生命周期，包括首个事件到来前的异步读取。
+    const aborter = new AbortController();
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    this.foreground = { id: runId, aborter, done, release };
+    return aborter.signal;
   }
 
-  /** 让出前台槽位。**只有占着的那个 Run 能让**，避免后来者把别人的位子放掉。 */
   private releaseForeground(runId: string): void {
-    if (this.foregroundHolder === runId) {
-      this.foregroundHolder = "";
-      this.revokeRunElevation(runId);
-      this.foregroundSpec = undefined;
-      const recent = this.runs.get(runId);
-      if (recent) this.remember(recent);
-      delete this.foregroundEnvironment;
-    }
+    if (this.foreground?.id !== runId) return;
+    const foreground = this.foreground;
+    this.foreground = undefined;
+    foreground.aborter.abort();
+    foreground.release();
+    this.revokeRunElevation(runId);
+    this.foregroundSpec = undefined;
+    const recent = this.runs.get(runId);
+    if (recent?.aborter === foreground.aborter) this.remember(recent);
+    delete this.foregroundEnvironment;
   }
 
   /** 至多保留八条最近记录。子任务先收尾时不能淘汰仍在运行的父任务或兄弟任务。 */
   private remember(recent: LiveRun): void {
-    delete recent.pump;
     this.runs.delete(recent.runId);
     this.runs.set(recent.runId, recent);
     for (const [id, record] of this.runs) {
       if (this.runs.size <= 8) break;
       if (!record.segmentActive) this.runs.delete(id);
     }
-  }
-
-  private aborterFor(runId: string): AbortController {
-    const existing = this.runs.get(runId);
-    if (existing) return existing.aborter;
-    const created: LiveRun = {
-      runId,
-      aborter: new AbortController(),
-      events: [],
-      // 【定】默认 `false`（不在跑）。
-      //
-      // 这个分支只服务两个**查询型**调用点（审批的 signalFor、事件入口），
-      // 它们拿到记录不等于「有循环在跑」。默认 true 的后果实测过：
-      // 对历史 Run 点一次取消 → 它在界面上变成「在跑」，且再也回不去。
-      // 真正的「在跑」只由 `beginSegment()` 置位。
-      segmentActive: false,
-    };
-    this.runs.set(runId, created);
-    return created.aborter;
   }
 
   /**
@@ -688,66 +683,32 @@ export class RunHost {
     gen: AsyncGenerator<RunEvent, DriveResult>,
     knownRunId?: string,
   ): Promise<{ runId: string }> {
-    let runId = knownRunId ?? "";
-    // resume 路径这里就知道 runId —— 必须换一个新的 AbortController（见 beginSegment）。
-    let record = runId ? this.beginSegment(runId) : undefined;
-
-    // 首个事件前 resume 可能拒绝本次装配。此时还没有后台 pump，必须手动释放前台。
-    let first: IteratorResult<RunEvent, DriveResult>;
-    try {
-      first = await gen.next();
-    } catch (err) {
-      const message = (err as Error).message;
-      if (record) {
-        record.segmentActive = false;
-        // 错误原文喂给已有的 `serviceError` 字段 —— 界面下一次刷新就能看到，
-        // 而不是只存在于那次 POST 的 500 响应里（决 6：如实转述，不翻译）。
-        record.error = message;
-      }
-      this.releaseForeground(runId);
-      throw err;
-    }
-
+    // 预检拒绝或取消不产生事件，不得覆盖上一段的状态、轨迹或诊断。
+    const first = await gen.next();
     if (first.done) {
-      /**
-       * resume 一个已经没事可做的 Run 会走到这里（没有任何事件）。
-       *
-       * 【定】这里**必须关段**。`beginSegment()` 刚把 `segmentActive` 置成
-       * true，而这条路径不经过 `pump` 的 finally —— 少了下面这一行，
-       * 一个「什么都没发生就返回」的 resume 会让记录**永远挂着「在跑」**，
-       * 界面上再也点不动它（与 codex 二次评审 P1-1 后半段指出的同一处；
-       * 旧极性下同样漏，是 pre-existing）。
-       */
       if (!knownRunId) throw new Error("启动失败：Run 在首个事件之前结束。");
-      if (record) {
-        this.settleRecord(record, first.value);
-        record.segmentActive = false;
-        this.finishSegment(record);
-      }
+      if (this.foreground?.aborter.signal.aborted) throw new ConversationConflict("已取消恢复，未提交决定。");
       this.releaseForeground(knownRunId);
       return { runId: knownRunId };
     }
-    if (!runId) runId = String(first.value.runId);
-    record = this.beginSegment(runId);
-    // start 路径此前占的是哨兵，这里换成真的 runId。
-    this.foregroundHolder = runId;
-    // 第一个事件已经经由 trace sink 进过缓冲了（compose 里注入的那个），
-    // 这里不重复 push —— 重复会让 SSE 的 since 游标看见两条同号事件。
-
-    // 【定】存下这个 Promise，`close()` 要 await 它（见 LiveRun.pump）。
-    record.pump = (async () => {
+    const runId = String(first.value.runId);
+    this.foreground!.id = runId;
+    // 首个事件已经经由 trace sink 开段并进过缓冲。若取消发生在认领之后，仍要终止新循环。
+    const record = this.runs.get(runId)!;
+    if (record.aborter.signal.aborted) this.foregroundEnvironment?.runtime.cancel(asId<RunId>(runId), "预检期间取消");
+    void (async () => {
       try {
         let r = await gen.next();
         while (!r.done) r = await gen.next();
-        this.settleRecord(record!, r.value);
+        this.settleRecord(record, r.value);
       } catch (err) {
-        record!.error = (err as Error).message;
+        record.error = (err as Error).message;
       } finally {
-        record!.segmentActive = false;
+        record.segmentActive = false;
         // 【定】收尾时 abort 等待源：Run 结束了还挂着的等待没有人会去应答它，
         // 留着会让界面上出现一个永远点不掉的卡片。
-        record!.aborter.abort();
-        this.finishSegment(record!);
+        record.aborter.abort();
+        this.finishSegment(record);
         this.releaseForeground(runId);
       }
     })();
@@ -772,23 +733,15 @@ export class RunHost {
     record.terminalReason = result.terminal.reason;
     record.outcome = result.outcome;
     const items = result.terminal.recoveryItems;
-    // LiveRun 跨段复用，CONTINUE 后已销账的项不能再次写进新段的 footer。
+    // CONTINUE 后已销账的项不能再次写进新段的 footer。
     record.recoveryItems = items?.length ? [...items] : undefined;
   }
 
-  private ensureRecord(runId: string): LiveRun {
-    this.aborterFor(runId);
-    return this.runs.get(runId)!;
-  }
-
-  /** 恢复必须换掉上一段取消的信号，否则新审批会立即中断。 */
-  private beginSegment(runId: string): LiveRun {
-    const rec = this.ensureRecord(runId);
-    if (rec.aborter.signal.aborted) rec.aborter = new AbortController();
-    rec.segmentActive = true;
-    delete rec.error;
-    delete rec.terminalReason;
-    return rec;
+  private beginSegment(runId: string, aborter = new AbortController()): LiveRun {
+    // 两次 Web 执行之间，CLI 可能已追加一整段。内存快路径只能覆盖本段连续的事件。
+    const record: LiveRun = { runId, aborter, events: [], segmentActive: true };
+    this.runs.set(runId, record);
+    return record;
   }
 
   /**
@@ -797,7 +750,9 @@ export class RunHost {
    */
   private onEvent(e: RunEvent, spec?: RunSpec): void {
     const runId = String(e.runId);
-    const rec = this.ensureRecord(runId);
+    const previous = this.runs.get(runId);
+    // 在 Runtime 认领成功后的首个事件开段，预算授权事件可能先于 ResumeStarted。
+    const rec = previous?.segmentActive ? previous : this.beginSegment(runId, this.foreground?.aborter);
     /**
      * 【定】`ModelStreamDelta` 不进缓冲区，只实时转发。
      *
@@ -806,12 +761,20 @@ export class RunHost {
      * 而缓冲区会被一堆几十字节的增量撑爆。
      */
     if (e.type !== "ModelStreamDelta") {
+      if (e.type === "RunStarted") rec.hasFullHistory = true;
+      if (e.type === "ResumeStarted") rec.hasFullHistory = false;
       rec.events.push(e);
-      if (rec.events.length > 4096) rec.events.splice(0, 1024);
+      if (rec.events.length > 4096) {
+        rec.events.splice(0, 1024);
+        rec.hasFullHistory = false;
+      }
     }
-    for (const fn of this.listeners.get(runId) ?? []) fn(e);
     // Trace 写失败只保留一次脱敏告警，执行与 SSE 仍按原流程继续。
     this.sinkFor(rec, spec).emit(e);
+    const listeners = this.listeners.get(runId);
+    for (const fn of listeners ?? []) {
+      try { fn(e); } catch { listeners?.delete(fn); }
+    }
   }
 
   /** 复用 CLI 的段编号、header 和 footer，使纯 Web 和跨入口轨迹可一起查询。 */
@@ -851,5 +814,11 @@ export class RunHost {
       ...(rec.recoveryItems ? { recoveryItems: rec.recoveryItems } : {}),
       finishedAt: new Date().toISOString(),
     });
+    if (sink.published) {
+      const pending = sink.published;
+      this.publications.add(pending);
+      const forget = () => this.publications.delete(pending);
+      void pending.then(forget, forget);
+    }
   }
 }

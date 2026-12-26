@@ -80,12 +80,14 @@ export interface DelegationPort {
 
 /** 父消息与子结果的领取记录原子提交。恢复时只认这一份记录，不依赖 Trace。 */
 export function delegationFacts(session: DelegationSession | undefined, usage: BudgetUsage) {
-  if (!session || (!session.outstanding().length && !session.collected().length)) {
+  const collected = session?.collected() ?? [];
+  if (!session || (!session.outstanding().length && !collected.length)) {
     return { budgetUsage: usage };
   }
+  const children = session.pool.childUsage();
   return {
-    budgetUsage: session.pool.total(usage),
-    delegation: { usage: session.pool.childUsage(), collected: session.collected() },
+    budgetUsage: session.pool.total(usage, children),
+    delegation: { usage: children, collected },
   };
 }
 
@@ -109,6 +111,8 @@ function addCharges(usage: Charges, child: Charges) {
 export class DelegationBudget {
   private readonly children = new Map<RunId, Charges>();
   private readonly inFlight = new Set<RunId>();
+  private readonly uncertain = new Set<RunId>();
+  private readonly waiters = new Set<() => void>();
   private parent: BudgetUsage;
   private activeNow: () => number;
 
@@ -131,7 +135,7 @@ export class DelegationBudget {
     if (this.budget.policy.mode === "UNLIMITED") return Infinity;
     return Math.max(0, Math.min(
       this.budget.budgets.maxActiveWallClockMs - this.activeNow(),
-      (this.budget.budgets.maxTotalWallClockMs ?? Infinity) - (now - this.parent.startedAt),
+      (this.budget.budgets.maxTotalWallClockMs ?? Infinity) - (Math.max(now, this.budget.totalClockFloorAt) - this.parent.startedAt),
     ));
   }
 
@@ -145,33 +149,54 @@ export class DelegationBudget {
     return sum;
   }
 
-  total(parent: BudgetUsage): BudgetUsage {
+  total(parent: BudgetUsage, children = this.childUsage()): BudgetUsage {
     const usage = { ...parent };
-    addCharges(usage, this.childUsage());
+    addCharges(usage, children);
     return usage;
   }
 
   record(runId: RunId, usage: BudgetUsage): void {
-    this.inFlight.delete(runId);
     if (runId === this.root) this.parent = usage;
     else this.children.set(runId, usage);
+    this.uncertain.delete(runId);
+    this.release(runId);
+  }
+
+  /** 先替换为已落账用量，再唤醒等待者。派发登记和回读都失败时不能假定有余额。 */
+  release(runId: RunId, uncertain = false): void {
+    if (!this.inFlight.delete(runId)) return;
+    if (uncertain) this.uncertain.add(runId);
+    for (const wake of this.waiters) wake();
+  }
+
+  /** 与返回 WAIT 的 reserve 同步衔接。任意一笔预占结算后重新竞争，不等待整次模型响应。 */
+  waitForRelease(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const wake = () => {
+        this.waiters.delete(wake);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      if (signal.aborted || !this.inFlight.size) return wake();
+      this.waiters.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
   }
 
   /** 同步检查并预占调用次数。Token 在供应商返回用量后才可知，已发出的请求无法预扣。 */
-  reserve(runId: RunId, now: number): Extract<BudgetVerdict, { kind: "HARD" }>[] {
+  reserve(runId: RunId, now: number): Extract<BudgetVerdict, { kind: "HARD" }>[] | "WAIT" {
+    if (this.uncertain.size) throw new Error("模型派发登记未确认，需恢复父任务后重新核对用量。");
     if (this.budget.policy.mode === "UNLIMITED") return [];
-    // 子任务可能还在首次计数，尚无用量记录。父请求也必须提前占位。
-    if (runId === this.root && !this.children.size && !this.inFlight.size) {
-      this.inFlight.add(runId);
-      return [];
-    }
+    // 即使尚未派生子任务，编帧也可能已消耗掉剩余墙钟。
     const usage = this.total(this.parent);
-    usage.modelCalls += this.inFlight.size;
     usage.activeWallClockMs = this.activeNow();
     const hits = budgetVerdicts({
-      usage, consecutiveFailures: 0, now, budgets: this.budget.budgets,
+      usage, consecutiveFailures: 0, now: Math.max(now, this.budget.totalClockFloorAt), budgets: this.budget.budgets,
     }).filter((v) => v.kind === "HARD").filter((v) => v.axis !== "turns");
-    if (!hits.length) this.inFlight.add(runId);
-    return hits;
+    if (hits.length) return hits;
+    // 预占还可能撤销，不能以它为由关闭执行段或写入预算检查点。
+    if (usage.modelCalls + this.inFlight.size >= (this.budget.budgets.maxModelCalls ?? Infinity)) return "WAIT";
+    this.inFlight.add(runId);
+    return [];
   }
 }

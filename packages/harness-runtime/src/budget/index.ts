@@ -32,9 +32,7 @@ export const DEFAULT_BUDGETS: RunBudgets = {
    * 两条 token 轴的档位锚在实测上，不是拍脑袋：题 1 那次失控是
    * billed 420,784 / output 46,563。取 3～4 倍留出正常长任务的余量，
    * 同时保证「一个 Run 烧到离谱」会被拦住而不是靠墙钟兜。
-   *
-   * 【验】这两个数要在前缀缓存断点前移之后复测再定档 —— 缓存修好后
-   * billed 会大幅下降，届时可以收紧。
+   * 计费输入包含缓存读取和缓存写入，不能只按未命中的输入量判断消耗。
    */
   maxBilledInputTokens: 1_500_000,
   maxOutputTokens: 200_000,

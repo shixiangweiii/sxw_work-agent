@@ -20,14 +20,17 @@ import {
   CollectingTraceSink,
   DEFAULT_CONTEXT_POLICY,
   asId,
+  assertProfileMatchesEndpoint,
   compileFrame,
   loadProfileFromFile,
   parseProfile,
   type ContextItem,
+  type ContextFrame,
   type EndpointCapabilityProfile,
   type RunId,
 } from "@workagent/harness-runtime";
 import {
+  assertCredentialGoesWhereIntended,
   createAnthropicModelPort,
   createAnthropicProtocol,
   emptyUsage,
@@ -37,6 +40,7 @@ import {
 import { fakeProfile, strictFakeProfile } from "@workagent/testkit";
 import { DEFAULT_TOOLS, compose } from "../compose.js";
 import { REPO_ROOT } from "../paths.js";
+import { SimpleRedaction } from "../redaction.js";
 import { readEndpointConfig, prepareEndpoint } from "../endpoints.js";
 import { ScriptedModelPort, banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 
@@ -118,6 +122,19 @@ async function main(): Promise<void> {
     "配置 qwen3.8-flash 会选中独立的 ASSUMED profile；不会覆盖或冒充 qwen3.7-plus 的 PROBED 声明",
   );
 
+  const configuredModel = process.env.deepseek_model;
+  try {
+    delete process.env.deepseek_model;
+    const defaultEndpoint = readEndpointConfig(false);
+    fact("默认端点和模型", [defaultEndpoint.choice, defaultEndpoint.modelId]);
+    // 注入 R1：把 DeepSeek fallbackModel 改回旧别名。
+    verdict(defaultEndpoint.choice === "deepseek" && defaultEndpoint.modelId === flash.modelId &&
+      loadProfileFromFile(defaultEndpoint.profilePath).id === flash.id && !("fieldEvidence" in real),
+    "R1 默认读取 DeepSeek Flash 的独立声明，百炼探针文字不进入运行时");
+  } finally {
+    if (configuredModel !== undefined) process.env.deepseek_model = configuredModel;
+  }
+
   section("A3. 文件声明与注入声明使用同一形状约束");
   const refused: string[] = [];
   for (const shape of [undefined, "OPENAI_CHAT"]) {
@@ -166,6 +183,63 @@ async function main(): Promise<void> {
   // 注入：传入显式声明时跳过模型一致性检查，错误模型会获准装配。
   verdict(rejectedConfigs === 2 && injected.profile.id === fake.id,
     "真实连接同样校验显式声明的模型与主机，脚本模型无需连接凭证");
+
+  const badFields = [
+    { tokens: { ...real.tokens, perRequestBaseTokens: undefined } },
+    { tokens: { ...real.tokens, billedInputFormula: "unsupported" } },
+    { context: { ...real.context, reasoningBlockRule: "unsupported" } },
+    { errors: { discriminators: ["unsupported"] } },
+  ];
+  const rejectedFields = badFields.filter((fields) => {
+    try { parseProfile({ ...real, ...fields }); return false; } catch { return true; }
+  });
+  fact("无效声明拒绝数", rejectedFields.length);
+  // 注入 R2：跳过 perRequestBaseTokens 非负整数校验。
+  verdict(rejectedFields.length === 4, "R2 缺失请求底数、非法计费、推理规则和错误分类在加载时拒绝");
+
+  let rejectedHosts = 0;
+  try {
+    prepareEndpoint({ ...connected, baseUrl: "https://maas.aliyuncs.com.example.test" }, { profileOverride: qwen37 });
+  } catch { rejectedHosts++; }
+  try {
+    assertCredentialGoesWhereIntended({
+      endpointId: "fixture", apiKey: "fixture-only", baseUrl: "https://api.anthropic.com:8443",
+    });
+  } catch { rejectedHosts++; }
+  // 注入 R3：凭证断言退回 .host 会把端口当作主机名的一部分。
+  verdict(rejectedHosts === 2 && prepareEndpoint(connected, { profileOverride: qwen37 }).profile.id === real.id,
+    "R3 校验域名边界和非默认端口，允许声明下的部署子域");
+
+  function matches(expectedBaseUrlHost: string, base: string) {
+    try { assertProfileMatchesEndpoint({ ...real, expectedBaseUrlHost }, base); return true; }
+    catch { return false; }
+  }
+  let badLimits = "";
+  try { parseProfile({ ...real, limits: null }); } catch (error) { badLimits = String(error); }
+  // R2-21 将显式端口判断改回 url.host === declared，默认端口和尾点用例会失败。
+  verdict(matches("example.test:443", "https://example.test/v1") &&
+    matches("localhost.:8080", "http://localhost:8080") && matches("::1", "http://[::1]/") &&
+    matches("localhost:80", "http://localhost.") && !matches("localhost:80", "http://localhost:8080") &&
+    !matches("example.test:443", "https://sub.example.test") && badLimits.includes("limits 必须是对象"),
+    "R2-21 主机按协议归一化，显式端口仍精确匹配，null 限额返回配置错误");
+
+  const redaction = new SimpleRedaction();
+  const prefix = "report-version.2026-12-26".repeat(4_096) + " ";
+  const redactionStart = performance.now();
+  const clean = redaction.redact(prefix + "review@example.test Bearer TEST+fixture/id==", { profile: "STRICTEST" });
+  const elapsed = performance.now() - redactionStart;
+  fact("长文本脱敏字节数及毫秒", [Buffer.byteLength(prefix), elapsed.toFixed(2)]);
+  // 注入 R4：Bearer 字符集删去 +，测试串会留下尾部。
+  verdict(clean.ok && clean.text === prefix + "[REDACTED:email] [REDACTED:bearer_token]" && elapsed < 250,
+    "R4 含邮箱的约 100 KiB 路径文本在 250ms 内保留正文、完整脱敏 Bearer");
+
+  const prose = "the bearer of bad news\nUses Bearer authentication for API calls.\n// Bearer\nconst x = 1;\nBearer abc.";
+  const literal = redaction.redact(prose, { profile: "STANDARD" });
+  const headers = redaction.redact("Authorization: Bearer abc\nbearer\tABCDEFGHIJKLMNOP.", { profile: "STANDARD" });
+  // V-03 移除普通文本的令牌长度门槛，会把第一句的 of 当作凭据。
+  verdict(literal.ok && literal.text === prose && headers.ok &&
+    headers.text === "Authorization: [REDACTED:bearer_token]\n[REDACTED:bearer_token].",
+    "V-03 Bearer 保留普通英文和跨行源码，认证头中的短值和独立长值仍脱敏");
 
   // ── B. protocolRoleOf 的判定必须随声明改变
   section("B. 同一个推理块，两个端点下的协议角色");
@@ -333,14 +407,14 @@ async function main(): Promise<void> {
   const frameWithoutReasoning = {
     toolSnapshots: DEFAULT_TOOLS,
     items: [
-      { kind: "SYSTEM_INSTRUCTION", content: { type: "text", text: "test" } },
+      { kind: "SYSTEM_INSTRUCTION", content: { type: "text", text: "test" }, estimatedTokens: 2 },
       {
-        kind: "MODEL_TOOL_CALL",
+        kind: "MODEL_TOOL_CALL", estimatedTokens: 5,
         content: { type: "tool_call", toolCallId: "t1", name: "list_dir", input: {} },
         protocolRole: "PROTOCOL_GROUP_MEMBER",
       },
       {
-        kind: "TOOL_RESULT",
+        kind: "TOOL_RESULT", estimatedTokens: 1,
         content: { type: "tool_result", toolCallId: "t1", content: "ok", isError: false },
         protocolRole: "PROTOCOL_GROUP_MEMBER",
       },
@@ -348,7 +422,7 @@ async function main(): Promise<void> {
     reservedOutputTokens: 1024,
     fixedOverheadTokens: 0,
     liveImages: {},
-  } as never;
+  } as unknown as ContextFrame;
 
   const vReal = mk(real).validateFrame(frameWithoutReasoning);
   const vFake = mk(fake).validateFrame(frameWithoutReasoning);
@@ -363,8 +437,34 @@ async function main(): Promise<void> {
     "同一个帧，真实端点放行、虚拟端点拒绝 —— 校验强度来自声明而非代码",
   );
 
-  const remote = await createAnthropicProtocol({ profile: flash, countTokensFn: async () => 99_121 })
-    .countTokens(frameWithoutReasoning);
+  const [system, call, result] = frameWithoutReasoning.items as [ContextItem, ContextItem, ContextItem];
+  const invalidPairs = [[call, call, result], [result, call], [call, { ...system, kind: "USER_MESSAGE" as const }, result]];
+  const pairing = mk(real);
+  const noTools = mk(fakeProfile({ protocol: { honorsDisableParallelToolCalls: true } }))
+    .buildRequest({ ...frameWithoutReasoning, toolSnapshots: [] }).body as Record<string, unknown>;
+  // 注入 R5：删除重复 tool_call_id 检查。
+  verdict(invalidPairs.every((items) => !pairing.validateFrame({ ...frameWithoutReasoning, items }).ok) &&
+    !("tool_choice" in noTools), "R5 重复、倒序和错位回执都被拒绝，无工具时不发送 tool_choice");
+
+  const controller = new AbortController();
+  const aborting = createAnthropicProtocol({ profile: flash, countTokensFn: async () => {
+    controller.abort();
+    throw new Error("计数已取消");
+  } });
+  const cancelled = await aborting.countTokens(frameWithoutReasoning, controller.signal)
+    .then(() => false, (error) => error === controller.signal.reason);
+  // 注入 R6：删除 countTokens 的 catch 中 throwIfAborted。
+  verdict(cancelled, "R6 主动取消的计数不降级为 REMOTE_ERROR");
+
+  let countedMessages: unknown;
+  const once = createAnthropicProtocol({ profile: flash, countTokensFn: async (body) => {
+    countedMessages = (body as { messages: unknown }).messages;
+    return 99_121;
+  } });
+  const remote = await once.countTokens(frameWithoutReasoning);
+  // 注入 R7：删除 counted.set，正式调用就会重新序列化消息。
+  verdict(!!countedMessages && (once.buildRequest(frameWithoutReasoning).body as { messages: unknown }).messages === countedMessages,
+    "R7 同一帧计数和调用复用已构造的消息数组");
   const fallback = await createAnthropicProtocol({
     profile: flash, countTokensFn: async () => { throw new Error("计数不可用"); },
   }).countTokens(frameWithoutReasoning);

@@ -32,6 +32,8 @@ export interface RunSegmentOptions {
   scriptOffset?: number;
   /** 关掉执行前指纹（决 6 的旋钮）。同一个工具会因此掉进第三条分支。 */
   disableObservation?: boolean;
+  /** 第二次 AttemptStarted 时替换临时工作区文件，模拟拍完指纹后发生的并发修改。 */
+  changeOnSecondAttempt?: string;
   /**
    * 把 `CompositeVerifier` 的路由改成**只路由 `verify`**（阶段 3 §2.4 的判别力旋钮）。
    *
@@ -95,6 +97,7 @@ export function runSegment(opts: RunSegmentOptions): SegmentResult {
   if (opts.recoveryDecision) args.push("--recovery-decision", opts.recoveryDecision);
   if (opts.recoveryCheckpointId) args.push("--recovery-checkpoint", opts.recoveryCheckpointId);
   if (opts.scriptOffset !== undefined) args.push("--script-offset", String(opts.scriptOffset));
+  if (opts.changeOnSecondAttempt) args.push("--change-on-second-attempt", opts.changeOnSecondAttempt);
   if (opts.disableObservation) args.push("--disable-observation");
   if (opts.breakVerifierRouting) args.push("--break-verifier-routing");
   if (opts.handoffMode) args.push("--handoff-mode", opts.handoffMode);

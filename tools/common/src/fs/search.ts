@@ -27,7 +27,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
-import { readFile, readdir, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, stat } from "node:fs/promises";
 import { extname, join, relative } from "node:path";
 import type {
   ToolDefinition,
@@ -37,7 +37,7 @@ import type {
 } from "@workagent/harness-runtime";
 import { asId, makeError } from "@workagent/harness-runtime";
 import { classifyFsError, resolveToolPath } from "./fs-common.js";
-import { isReadDeniedPath } from "./read-guard.js";
+import { isReadDeniedPath, resolveReadTarget } from "./read-guard.js";
 
 /** 单页匹配数上限。超出给 nextCursor。 */
 const PAGE = 50;
@@ -96,7 +96,7 @@ export const searchDefinition: ToolDefinition = {
     '还有下一页时带 "nextCursor"。' +
     'content 匹配的每一项是 {"path","line","before":[…],"match","after":[…]}，line 从 1 起，' +
     "可以直接拿去接 read_file 的 start_line 或 edit_file。" +
-    "自动跳过 .git/、node_modules/、编译产物与二进制文件。" +
+    "自动跳过符号链接、.git/、node_modules/、编译产物与二进制文件。" +
     "要在很多文件里定位内容时用本工具，不要逐个 read_file。",
   inputSchema: {
     type: "object",
@@ -123,13 +123,6 @@ export const searchDefinition: ToolDefinition = {
   redaction: { profile: "STANDARD" },
   idempotency: { isIdempotent: true, isReadOnly: true },
   timeoutPolicy: { timeoutMs: 60_000 },
-  /**
-   * 【定】MONOTONIC_PROGRESS —— 它是本批唯一**真的能回报**的场景工具。
-   *
-   * 阶段 3 这里声明的是 `HEARTBEAT 30s`，而本文件一次 `ctx.onProgress`
-   * 都没有。改成单调进度并真的接线（每 200 个目录一次）：遍历目录数是
-   * 单调的、与工作量成正比，而「30 秒一次」这个节奏这里根本产生不出来。
-   */
   progressReporting: { mode: "MONOTONIC_PROGRESS" },
   verification: { mode: "NONE", requiredForSuccess: false },
   recoveryObservation: { requiresPreFingerprint: false },
@@ -169,9 +162,17 @@ export async function executeSearch(
   const root = resolveToolPath(ctx.workspaceRoot, rootArg);
   const cursor = Math.max(0, Math.trunc(input.cursor ?? 0));
   const needle = pattern.toLowerCase();
+  // 只用字面量正则做整文件预判。长模式避开正则编译上限，逐行仍按原来的小写子串语义精确判定。
+  const candidate = kind === "content" && needle.length <= 1024
+    ? new RegExp(needle.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&"), "iu")
+    : undefined;
 
+  let actualRoot: string;
   try {
-    const s = await stat(root);
+    const checked = await resolveReadTarget(root);
+    if (typeof checked !== "string") return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: checked };
+    actualRoot = checked;
+    const s = await stat(actualRoot);
     if (!s.isDirectory()) {
       return {
         ok: false,
@@ -192,7 +193,10 @@ export async function executeSearch(
     };
   }
 
-  const matches: SearchMatch[] = [];
+  const page: SearchMatch[] = [];
+  let total = 0;
+  // 仍统计全部命中，只为当前页构造上下文。
+  const inPage = () => total++ >= cursor && page.length < PAGE;
   let scannedFiles = 0;
   let skippedDenied = 0;
   let dirsVisited = 0;
@@ -210,21 +214,8 @@ export async function executeSearch(
       return;
     }
 
-    /**
-     * 单调进度回报（`MONOTONIC_PROGRESS`）。
-     *
-     * 【定】这是全仓唯一有**真实遍历循环**的场景工具，也就是唯一能诚实
-     * 回报进展的那个 —— `read_file` 一次 `readFile()` 读完，`fetch_url`
-     * 卡在一个 await 上，两者都没有可回报的节点，所以它们声明 NONE。
-     *
-     * 频率按目录数而不是时间：这里拿不到时钟以外的东西，而目录数是
-     * 单调的、与工作量成正比的。取 200 是让一次几千目录的搜索报十几次，
-     * 既看得出在动、又不至于把 Trace 刷满。
-     *
-     * Runtime 在遍历期间就能发送进展，目录数并不能说明已覆盖的文件比例。
-     */
     if (dirsVisited % PROGRESS_EVERY_DIRS === 0) {
-      ctx.onProgress(`已扫描 ${dirsVisited} 个目录，命中 ${matches.length} 处`);
+      ctx.onProgress(`已扫描 ${dirsVisited} 个目录，命中 ${total} 处`);
     }
 
     let names: string[];
@@ -256,7 +247,7 @@ export async function executeSearch(
 
       let st;
       try {
-        st = await stat(full);
+        st = await lstat(full);
       } catch {
         continue; // 断链 / 无权限的单个条目跳过，不中断整次搜索
       }
@@ -268,10 +259,10 @@ export async function executeSearch(
       }
       if (!st.isFile()) continue;
 
-      const rel = relative(ctx.workspaceRoot, full) || name;
+      const rel = relative(ctx.workspaceRoot, join(root, relative(actualRoot, full))) || name;
 
       if (kind === "name") {
-        if (name.toLowerCase().includes(needle)) matches.push({ path: rel, match: name });
+        if (name.toLowerCase().includes(needle) && inPage()) page.push({ path: rel, match: name });
         continue;
       }
 
@@ -282,19 +273,22 @@ export async function executeSearch(
 
       let text: string;
       try {
-        text = await readFile(full, "utf8");
+        text = await readFile(full, { encoding: "utf8", signal: ctx.signal });
       } catch {
+        if (ctx.signal.aborted) cancelled = true;
         continue;
       }
       // 二进制探测的兜底：扩展名不认识但内容里有 NUL 的，跳过。
       if (text.includes("\u0000")) continue;
-      if (!text.toLowerCase().includes(needle)) continue;
+      // İ 转小写后变成两个字符，正则简单大小写折叠不能覆盖，须保留原有匹配。
+      const possible = candidate && !text.includes("\u0130") ? candidate.test(text) : text.toLowerCase().includes(needle);
+      if (!possible) continue;
 
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i++) {
-        if (!lines[i]!.toLowerCase().includes(needle)) continue;
+        if (!lines[i]!.toLowerCase().includes(needle) || !inPage()) continue;
         // 契约 ②：带前后文与行号。
-        matches.push({
+        page.push({
           path: rel,
           line: i + 1,
           before: lines.slice(Math.max(0, i - CONTEXT_LINES), i).map(clip),
@@ -305,10 +299,7 @@ export async function executeSearch(
     }
   };
 
-  await walk(root);
-
-  const total = matches.length;
-  const page = matches.slice(cursor, cursor + PAGE);
+  await walk(actualRoot);
   const nextCursor = cursor + page.length;
 
   return {

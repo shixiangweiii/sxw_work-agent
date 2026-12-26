@@ -1,8 +1,8 @@
 /** 保留用户约束、模型协议和近期进展，从最旧可移除单元开始压缩。重写点之后的缓存可能失效。 */
-import type { CompactionRecord, ModelContent } from "../types/context.js";
+import type { CompactionRecord, ContextFrame, ModelContent } from "../types/context.js";
 import type { ContextMessage } from "../types/transcript.js";
 import type { ModelProtocolPort } from "../ports/index.js";
-import { renderToolResultForModel } from "../types/resource.js";
+import { estimateContent } from "./estimate.js";
 
 export interface CompactDeps {
   protocol: ModelProtocolPort;
@@ -15,6 +15,7 @@ export interface CompactDeps {
    */
   targetTokens: number;
   now: number;
+  liveImages?: ContextFrame["liveImages"];
 }
 
 export interface CompactResult {
@@ -34,14 +35,12 @@ export interface CompactResult {
  * 错误恢复状态、以及**全部受协议约束的组**。
  *
  * 最后一条是硬约束：截断一个 tool_call 而留下它的 result（或反过来）
- * 会直接违反不变量 8，而选定端点会 200 放行 —— 没有任何东西会告诉你。
+ * 会直接违反不变量 8，不能依赖供应商是否校验配对。
  */
 export function compactMessages(
   messages: ContextMessage[],
   deps: CompactDeps,
 ): CompactResult {
-  const before = estimateAll(messages);
-
   // ══ ① 块级：先剥推理块，再考虑丢整条消息 ═══════════════════════
   //
   // 顺序是刻意的：剥推理块比丢消息便宜得多 —— 正文与 tool_call 都还在，
@@ -55,15 +54,19 @@ export function compactMessages(
   // 后果是每轮把全部历史推理块原样回传并付费：探针实测一段 229 字符的推理
   // 值 123 token，而 count_tokens 对它返回 0。声明允许丢、实现却在付钱。
   const droppableReasoning = deps.protocol.profile.context.reasoningBlockRule === "DROPPABLE";
-  let working = droppableReasoning ? stripReasoning(messages) : messages;
-  const reasoningFreed = before - estimateAll(working);
+  const working = droppableReasoning ? stripReasoning(messages) : messages;
+  const reasoningFreed = droppableReasoning ? messages.reduce((total, m) =>
+    total + m.content.reduce((sum, c) => sum + (c.type === "reasoning" ? estimateContent(c) : 0), 0), 0) : 0;
+  const costs = working.map((m) => estimate(m, deps.liveImages));
+  let total = costs.reduce((sum, n) => sum + n, 0);
+  const before = total + reasoningFreed;
 
   // ══ ② 消息级：还超标就从最旧的可丢**单元**开始逐个丢 ═══════════
   //
   // ── 为什么单位是「单元」而不是「消息」──────────────────────
   //
   // 原实现的保护规则是「任何一条消息只要含 tool_call 或 tool_result 就整条保护」。
-  // 理由正当（拆开配对会违反不变量 8，而选定端点 200 放行、无人报错），
+  // 理由正当（拆开配对会违反不变量 8，而部分端点 200 放行、无人报错），
   // 但在一个**工具调用循环**里，这条规则会保护住几乎所有东西：
   //
   //     user      任务           ← role=user，保护
@@ -116,7 +119,7 @@ export function compactMessages(
   const selfProtected = (m: ContextMessage, idx: number): boolean =>
     (idx === plan?.index && !plan.replacement) ||
     // 没有业务历史可移出时，不能单独拿提醒换一个更大的空索引。
-    m.contextWarning !== undefined ||
+    m.contextWarning !== undefined || !!m.recoveryIndexRefs?.length ||
     recentTurns.has(m.turn) ||
     isUserInput(m) ||
     (reasoningProtected && m.content.some((c) => c.type === "reasoning"));
@@ -131,7 +134,6 @@ export function compactMessages(
    * 用本地估算收敛就够了。精确值由调用方在 compileFrame 里用 countTokens 复核一次，
    * 这里多调几次网络反而更慢更贵。
    */
-  let total = estimateAll(working);
   const dropIdx = new Set<number>();
   for (const unit of units) {
     if (total <= deps.targetTokens) break;
@@ -140,10 +142,15 @@ export function compactMessages(
     if (unit.some((i) => selfProtected(working[i]!, i))) continue;
     for (const i of unit) {
       dropIdx.add(i);
-      total -= estimate(working[i]!);
+      total -= costs[i]!;
       if (plan?.index === i && plan.replacement) total += estimate(plan.replacement);
     }
   }
+
+  // 旧摘要由新摘要接替，不能单独靠移除它达标。只有实际移出业务历史才串联旧索引。
+  if (dropIdx.size) working.forEach((m, i) => {
+    if (m.recoveryIndexRefs?.length) dropIdx.add(i);
+  });
 
   // 整组移出时只保留检查点。若直接保护工具结果，会连带钉住同批的大文件和推理。
   const kept = working.flatMap((m, i) => {
@@ -151,7 +158,7 @@ export function compactMessages(
     return plan?.index === i && plan.replacement ? [plan.replacement] : [];
   });
   const droppedCount = dropIdx.size;
-  const freedTokens = before - estimateAll(kept);
+  const freedTokens = before - total;
 
   // 什么都没省下来 —— 如实返回，调用方据此不写 boundary、不动 state.messages。
   if (freedTokens <= 0) {
@@ -302,7 +309,7 @@ function isUserInput(m: ContextMessage): boolean {
  * 剥掉全部推理块。
  *
  * 【定】剥完变成空壳的消息要整条去掉 —— 一条 content 为空的消息是协议非法的，
- * 而选定端点会 200 放行，于是又是一个「模型看到失真世界」而无人报错的场景。
+ * 而部分端点会 200 放行，于是又是一个「模型看到失真世界」而无人报错的场景。
  * 这种消息只可能是「只有推理块的 assistant 回合」，本来也没有事实内容。
  */
 function stripReasoning(messages: ContextMessage[]): ContextMessage[] {
@@ -324,18 +331,15 @@ function countReasoning(messages: ContextMessage[]): number {
   return n;
 }
 
-function estimateAll(messages: ContextMessage[]): number {
-  return messages.reduce((n, m) => n + estimate(m), 0);
-}
-
-function estimate(m: ContextMessage): number {
-  let chars = 0;
+function estimate(m: ContextMessage, images?: ContextFrame["liveImages"]): number {
+  let tokens = 0;
   for (const c of m.content) {
-    if (c.type === "text" || c.type === "reasoning") chars += c.text.length;
-    else if (c.type === "tool_result") {
-      chars += renderToolResultForModel(c.content, c.resourceRefs).length;
+    tokens += estimateContent(c);
+    if (c.type === "tool_result" && images) {
+      for (const r of c.resourceRefs ?? []) {
+        if (r.kind === "image") tokens += images[r.ref]?.estimatedTokens ?? 0;
+      }
     }
-    else if (c.type === "tool_call") chars += JSON.stringify(c.input).length;
   }
-  return Math.ceil(chars / 2.5);
+  return tokens;
 }

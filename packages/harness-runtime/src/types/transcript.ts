@@ -19,7 +19,7 @@ import type { SkillActivation } from "./skill.js";
 import type { RunId, Timestamp } from "./ids.js";
 import type { ModelContent } from "./context.js";
 
-export type MessageRole = "user" | "assistant" | "system";
+export type MessageRole = "user" | "assistant";
 
 /**
  * 消息是谁产生的。role 是 Provider 协议载体，不能拿来冒充 provenance：

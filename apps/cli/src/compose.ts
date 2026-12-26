@@ -4,7 +4,7 @@ import { DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, SKILL_PR
 import { SubagentCoordinator, type ChildTrace } from "./subagents.js";
 import { SimpleRedaction } from "./redaction.js";
 import {
-  loadEnv, readEndpointConfig, prepareEndpoint, requireVision, selectEffort,
+  resolveEndpoint, requireVision, selectEffort,
   type EndpointChoice, type Notice, type PreparedEndpoint,
 } from "./endpoints.js";
 import type { NewRunBudget } from "./execution-budgets.js";
@@ -127,7 +127,7 @@ export interface ComposeOptions {
   /** 仅用于用户显式选择的历史实验工作区。 */
   captureFiles?: () => string;
   meeting?: boolean;
-  skillsCatalog?: ReturnType<typeof prepareSkills>;
+  skillsCatalog?: Awaited<ReturnType<typeof prepareSkills>>;
   /** Web 服务启动时解析的配置，各 workspace 共用同一份。 */
   preparedEndpoint?: PreparedEndpoint;
   /** 借用 workspace 的 SQLite 连接，由创建它的 RunHost 统一关闭。 */
@@ -215,7 +215,7 @@ export function prepareSkills(root: string) {
 }
 
 /** 仅在本次用户任务中接受独立的“使用技能”行。示例代码、普通文件引用和未知路径不触发。 */
-function* manifestSelections(task: string, catalog: ReturnType<typeof prepareSkills>) {
+function* manifestSelections(task: string, catalog: Awaited<ReturnType<typeof prepareSkills>>) {
   let fence = "";
   for (const line of task.split(/\r?\n/u)) {
     const marker = /^[ \t]*(`{3,}|~{3,})(.*)$/u.exec(line);
@@ -233,11 +233,10 @@ function* manifestSelections(task: string, catalog: ReturnType<typeof prepareSki
   }
 }
 
-function taskInput(task: string, catalog?: ReturnType<typeof prepareSkills>): RunSpec["input"] {
+function taskInput(task: string, catalog?: Awaited<ReturnType<typeof prepareSkills>>): RunSpec["input"] {
   if (!catalog) return { task };
   const explicitSkills: SkillActivation[] = [];
   try {
-    catalog.assertCurrent();
     const selected = new Set<string>();
     for (const word of task.trimStart().split(/\s+/u)) {
       if (!word.startsWith("$")) break;
@@ -250,8 +249,7 @@ function taskInput(task: string, catalog?: ReturnType<typeof prepareSkills>): Ru
     }
     for (const name of manifestSelections(task, catalog)) selected.add(name);
     let used = 0;
-    for (const name of selected) {
-      const skill = catalog.activate(name);
+    for (const skill of catalog.selected(selected)) {
       used += skill.text.length;
       if (used > MAX_ACTIVE_SKILL_CHARS) throw new SkillSelectionError("点名技能正文总量超限，请分开使用。");
       explicitSkills.push(skill);
@@ -291,10 +289,7 @@ export function openWorkspaceDb(path: string): Db {
 }
 
 export function compose(opts: ComposeOptions): Composed {
-  const endpoint = opts.preparedEndpoint ?? (() => {
-    loadEnv();
-    return prepareEndpoint(readEndpointConfig(false, opts.endpoint), opts);
-  })();
+  const endpoint = resolveEndpoint(opts);
   const { cfg, profile, contextPolicy } = endpoint;
   // 启动值在打开数据库前校验。展示预算与创建新 Run 共用这一份基准。
   const startupBudgets = Object.freeze(applyBudgetOverrides(DEFAULT_BUDGETS, opts.budgetOverrides ?? {}));
@@ -363,7 +358,9 @@ export function compose(opts: ComposeOptions): Composed {
 
   const storage = workspaceStorage(opts.workspaceRoot);
   const dbPath = opts.dbPath ?? storage.dbPath;
-  const db = opts.sharedDb ?? openWorkspaceDb(dbPath);
+  // 只有自建连接归本次装配所有。构造中途失败时先关库，SQLite 才能清理 WAL 与共享内存。
+  using pending = new DisposableStack();
+  const db = opts.sharedDb ?? pending.use(openWorkspaceDb(dbPath));
 
   const transcript = new SqliteTranscriptStore(db, opts.captureFiles);
   const runStore = new SqliteRunStore(db);
@@ -475,12 +472,17 @@ export function compose(opts: ComposeOptions): Composed {
     // 「当前端点是谁」是 Composition Root 的知识 —— 从这里往里传，
     // Runtime 自己没有任何途径去查它（那正是边界 2 要守的东西）。
     currentEndpointProfile: profile,
-    assertResumeTools({ toolSnapshots: frozen, agentSpecId: originalAgent, skillSnapshots: priorSkills }) {
+    assertStartTools: opts.skillsCatalog && (async () => {
+      try { await opts.skillsCatalog!.assertCurrent(); } catch {
+        throw new SkillSelectionError("技能目录已变化或无法读取，请核对内容后重新启动。");
+      }
+    }),
+    async assertResumeTools({ toolSnapshots: frozen, agentSpecId: originalAgent, skillSnapshots: priorSkills }) {
       // 在恢复事务、审批与幂等重试之前，同时核对持久化目录和常驻进程仍在使用的目录。
       if (!isDeepStrictEqual(priorSkills ?? [], skillSnapshots)) {
         throw new ResumeToolsetMismatchError("拒绝 resume：技能集合或包版本与冻结快照不一致，请恢复原目录或新建任务。");
       }
-      try { opts.skillsCatalog?.assertCurrent(); } catch {
+      try { await opts.skillsCatalog?.assertCurrent(); } catch {
         throw new ResumeToolsetMismatchError("拒绝 resume：技能目录发生变化或无法读取，请恢复原版本。");
       }
       if (originalAgent !== agentSpecId)
@@ -544,7 +546,7 @@ export function compose(opts: ComposeOptions): Composed {
     createdAt: clock.now(),
   });
 
-  return {
+  const composed: Composed = {
     runtime,
     ports,
     db,
@@ -558,4 +560,6 @@ export function compose(opts: ComposeOptions): Composed {
     ...(computer ? { computer } : {}),
     ...(cloudSandbox ? { cloudSandbox } : {}),
   };
+  pending.move(); // 成功后由调用方负责关闭。
+  return composed;
 }

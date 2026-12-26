@@ -86,6 +86,8 @@ export interface Observation {
  * 第 N 批之前所有批的结果都已经在它的上下文里 —— 所以「不是本批截的」就等于「看过的」。
  */
 interface RunObservations {
+  // 随截图一起淘汰。单独淘汰审批目标会让仍有截图的操作丢失审批约束。
+  approved?: { actionId: string; target: ApprovedTarget };
   /** 模型已经看过的最近一张（更早的批截的）。动作复核与审批描述只认它。 */
   seen?: Observation;
   /** 本批刚截、模型还没看到的那张。下一批的第一个调用到来时才升成 seen。 */
@@ -106,8 +108,6 @@ const MAX_TYPE_CHARS = 2_000;
 
 export class ComputerToolHandler implements ToolHandlerPort {
   private readonly observations = new Map<string, RunObservations>();
-  /** 每个 Run 至多一条：审批是逐个动作串行的（settle-batch ④ 审批之后紧接着执行）。 */
-  private readonly approvedTargets = new Map<string, { actionId: string; target: ApprovedTarget }>();
 
   constructor(private readonly opts: ComputerHandlerOptions) {}
 
@@ -145,14 +145,16 @@ export class ComputerToolHandler implements ToolHandlerPort {
    * 被拒绝的动作留下的那条会被同一 Run 的下一次执行清掉。
    */
   noteApprovedTarget(action: PreparedAction, target: ApprovedTarget): void {
-    this.approvedTargets.set(String(action.runId), { actionId: String(action.id), target });
+    const slot = this.observations.get(String(action.runId));
+    if (slot) slot.approved = { actionId: String(action.id), target };
   }
 
   private takeApprovedTarget(action: PreparedAction): ApprovedTarget | undefined {
     const runId = String(action.runId);
-    const slot = this.approvedTargets.get(runId);
-    this.approvedTargets.delete(runId);
-    return slot && slot.actionId === String(action.id) ? slot.target : undefined;
+    const slot = this.observations.get(runId);
+    const approved = slot?.approved;
+    if (slot) slot.approved = undefined;
+    return approved?.actionId === String(action.id) ? approved.target : undefined;
   }
 
   async execute(action: PreparedAction, ctx: ToolExecutionContext): Promise<ToolExecutionOutcome> {
@@ -195,7 +197,10 @@ export class ComputerToolHandler implements ToolHandlerPort {
     this.baselineFor(action);
     const slot = this.observations.get(String(action.runId)) ?? {};
     slot.fresh = { batchId: String(action.batchId), obs };
+    this.observations.delete(String(action.runId));
     this.observations.set(String(action.runId), slot);
+    // 常驻服务限制保留最近 64 个截图会话，旧会话再次操作必须先重新截图。
+    if (this.observations.size > 64) this.observations.delete(this.observations.keys().next().value!);
 
     const captured = shot.capturedApps.map((a) => a.name);
     const notes: string[] = [];
@@ -249,6 +254,9 @@ export class ComputerToolHandler implements ToolHandlerPort {
         return refuseInput("wait 需要 seconds，取值 (0, 10]");
       }
       await sleep(seconds * 1000, ctx.signal);
+      if (ctx.signal.aborted) {
+        return fail("TOOL_CANCELLED", "CANCELLED", "SAME_INPUT_IMMEDIATE", "NO_EFFECT", "等待已取消");
+      }
       return { ok: true, sideEffectState: "NO_EFFECT", output: JSON.stringify({ status: "OK", action: name, waitedSeconds: seconds }) };
     }
 

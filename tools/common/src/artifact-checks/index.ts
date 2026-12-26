@@ -16,7 +16,7 @@
  *
  * ── 【定】检查器必须有判别力 ──────────────────────────────────────────
  *
- * 首批只做四项：JSON 可解析、ZIP 可解开、文本编码合法、hash 与登记一致。
+ * 按类型检查 JSON 语法、ZIP 结构、文本编码、二进制文件头，有路径时另核对磁盘哈希。
  *
  * **「Markdown 可解析」不做。** 任何文本都是合法 Markdown ——
  * 它是一个永远绿灯的闸门，正是本项目反复警告的那种形态。要做就得给出
@@ -42,7 +42,6 @@
  * ── 【定】不得写任何任务级规则（不得绕过 #8）──────────────────────────
  *
  * 产物**类型**的静态结构约束属通用，进这里；**任务业务规则属 Case**。
- * 本阶段没有 Case 包可写，因此一条都不写。
  *
  * 反面教材是现成的：回归评测的 grader 硬查一个 `20223` 的字节合计，
  * 而任务原文里从来没要求过全局合计 —— 那次「模型遗漏」实际是 grader 误判。
@@ -144,8 +143,8 @@ const BINARY_MAGIC: Record<string, MagicRule[]> = {
   ttf: [{ bytes: [0x00, 0x01, 0x00, 0x00] }, { bytes: "true" }],
   otf: [{ bytes: "OTTO" }],
   wasm: [{ bytes: [0x00, 0x61, 0x73, 0x6d] }],
-  sqlite: [{ bytes: "SQLite format 3 " }],
-  db: [{ bytes: "SQLite format 3 " }],
+  sqlite: [{ bytes: "SQLite format 3\x00" }],
+  db: [{ bytes: "SQLite format 3\x00" }],
   // 可执行 / 动态库：三个平台各自的头
   so: [{ bytes: [0x7f, 0x45, 0x4c, 0x46] }],
   exe: [{ bytes: "MZ" }],
@@ -248,7 +247,7 @@ export class CommonArtifactChecker implements ArtifactCheckerPort {
       }
     }
 
-    // ── ④ ZIP 可解开
+    // ── ④ ZIP 基本结构
     if (record.kind === "zip") {
       checksRun.push("zip-opens");
       const bad = zipStructureReason(content);
@@ -355,7 +354,8 @@ function magicReason(path: string, content: ArtifactContent): string | undefined
   // 理论上到不了（kind 就是由这张表推的），留着是为了这条判定自洽而不是靠调用顺序。
   if (!rules) return undefined;
 
-  const buf = typeof content === "string" ? Buffer.from(content, "binary") : Buffer.from(content);
+  const buf = typeof content === "string" ? Buffer.from(content, "binary")
+    : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
   for (const rule of rules) {
     const at = rule.at ?? 0;
     const want = typeof rule.bytes === "string" ? Buffer.from(rule.bytes, "latin1") : Buffer.from(rule.bytes);
@@ -378,15 +378,14 @@ function magicReason(path: string, content: ArtifactContent): string | undefined
 }
 
 /**
- * ZIP 结构是否可解开。
+ * ZIP 文件头和中央目录结束标记的基本检查。
  *
  * 【定】只做**结构**判定，不真的解压。
- * 判 local file header 魔数 `PK\x03\x04` 与 End of Central Directory
+ * 判文件起始的 `PK` 与 End of Central Directory
  * `PK\x05\x06` —— 一个被截断的 ZIP（下载中断、写到一半崩了）恰好会缺
  * 后者，而那是最常见的坏 ZIP 形态。
  *
- * 不引入解压库是刻意的：运行期依赖只有四个（§工程基线），
- * 为一条首批检查加一个依赖不划算，而魔数判定已经能抓住主要失败形态。
+ * 不能由结构检查推断每个压缩条目都能无损解开。
  *
  * 【定】强度就到这里，**不许把「像」说成「能」**（二次评审 codex P1-5）：
  * `run_shell` 的 `artifact_path` description 曾经写「zip 能不能解开」，
@@ -403,7 +402,8 @@ function zipStructureReason(content: ArtifactContent): string | undefined {
    * 它是唯一能让一个字符串按字节往返的编码。而真正的二进制现在走
    * `Uint8Array`，一个字节都不会变。
    */
-  const buf = typeof content === "string" ? Buffer.from(content, "binary") : Buffer.from(content);
+  const buf = typeof content === "string" ? Buffer.from(content, "binary")
+    : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
   if (buf.byteLength < 22) return "ZIP 太短（不足 22 字节），不可能是一个完整归档";
   if (!(buf[0] === 0x50 && buf[1] === 0x4b)) {
     return "ZIP 缺少 PK 魔数 —— 这不是一个 ZIP 文件";

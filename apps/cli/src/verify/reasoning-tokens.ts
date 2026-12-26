@@ -77,7 +77,7 @@ async function main(): Promise<void> {
   );
 
   loadEnv();
-  const cfg = readEndpointConfig();
+  const cfg = readEndpointConfig(true, "bailian");
   const profileArg = process.argv.indexOf("--profile");
   const profilePath =
     profileArg >= 0 && process.argv[profileArg + 1]

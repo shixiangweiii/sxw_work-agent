@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArchiveRestore, ArrowDown, ArrowUpRight, Check, ChevronDown, CircleAlert, Folder, FolderPlus,
@@ -44,11 +44,12 @@ function AtlasMark() {
 
 type Connection = ReturnType<typeof useWorkspace>;
 type Ready = Connection & { state: UiStateResponse };
+const noPending: UiStateResponse["pending"] = [];
 
 function Workbench({ session, warnings, setWarnings }: {
   session: Ready; warnings: string[]; setWarnings: (warnings: string[]) => void;
 }) {
-  const { state, conversation: task, active, navigate, refresh, stream, disconnected, error } = session;
+  const { state, conversation: task, active, navigate, refresh, disconnected, error } = session;
   const { service, activeWorkspaceId } = state;
   const currentProject = state.workspaces.find((p) => p.id === activeWorkspaceId)!;
   const [dialog, setDialog] = useState<Dialog>();
@@ -110,13 +111,14 @@ function Workbench({ session, warnings, setWarnings }: {
     return () => window.removeEventListener("keydown", key);
   }, [choose, dialog]);
 
-  function inspect(runId = latest) {
+  const taskId = task?.id;
+  const inspect = useCallback((runId = latest) => {
     const url = new URL("/inspector.html", location.origin);
     if (runId) url.searchParams.set("run", runId);
-    if (task) url.searchParams.set("conversation", task.id);
+    if (taskId) url.searchParams.set("conversation", taskId);
     url.searchParams.set("project", activeWorkspaceId);
     location.assign(url);
-  }
+  }, [activeWorkspaceId, taskId, latest]);
 
   async function switchTo(project: UiWorkspace) {
     if (busy) return;
@@ -143,7 +145,7 @@ function Workbench({ session, warnings, setWarnings }: {
     }
   }
 
-  async function act(path: string, body: unknown) {
+  const act = useCallback(async (path: string, body: unknown) => {
     try {
       await api(path, { method: "POST", body: { ...(body as Record<string, unknown>), activeWorkspaceId, expectedApprovalMode: service.approvalModeId } });
     } catch (e) {
@@ -152,7 +154,7 @@ function Workbench({ session, warnings, setWarnings }: {
     } finally {
       await refresh();
     }
-  }
+  }, [activeWorkspaceId, service.approvalModeId, toast, refresh]);
 
   const unrestricted = service.executionPrivilege === "UNRESTRICTED";
   const canSwitch = !active && !busy;
@@ -216,7 +218,6 @@ function Workbench({ session, warnings, setWarnings }: {
       </button>}
       <Thread key={task?.id || "new"} session={session} drawer={drawer} setDrawer={setDrawer}
         choose={choose} inspect={inspect} act={act} toast={toast} busy={busy} lock={setBusy}
-        delta={stream.runId === active && active === latest ? stream.text : ""}
         restore={() => task && void editTask(task, { archived: false })} />
     </div>
     {dialog && <Dialogs dialog={dialog} close={() => setDialog(undefined)} state={state} choose={choose}
@@ -227,15 +228,20 @@ function Workbench({ session, warnings, setWarnings }: {
   </div>;
 }
 
-function Thread({ session, drawer, setDrawer, choose, inspect, act, toast, busy, lock, delta, restore }: {
+function Thread({ session, drawer, setDrawer, choose, inspect, act, toast, busy, lock, restore }: {
   session: Ready; drawer: string; setDrawer: (id: string) => void; choose: (task?: UiConversation) => void;
   inspect: (id: string) => void; act: (path: string, body: unknown) => Promise<void>; toast: (text: string) => void;
-  busy: boolean; lock: (value: boolean) => void; delta: string; restore: () => void;
+  busy: boolean; lock: (value: boolean) => void; restore: () => void;
 }) {
   const { state, conversation: task, active, refresh } = session;
+  // 每次轮询都会拿到新对象。历史消息只依赖恢复操作实际使用的两个服务字段。
+  const { approvalModeId, executionPrivilege } = state.service;
+  const service = useMemo(() => ({ approvalModeId, executionPrivilege }), [approvalModeId, executionPrivilege]);
   const { loaded, revision, loadError, more, current, loadMore, loadSteps, expanding } = useRunDetails(state, task);
   const last = loaded.find((r) => r.runId === current);
   const inspecting = loaded.find((r) => r.runId === drawer);
+  const stream = useSyncExternalStore(session.stream.subscribe, session.stream.snapshot);
+  const delta = stream.runId === active && active === current ? stream.text : "";
   const { ref, away, onScroll, scrollDown } = useFollowScroll(revision, delta);
   const composer = <Composer state={state} task={task} active={active} last={last} choose={choose}
     toast={toast} busy={busy} lock={lock} refresh={refresh} scrollDown={scrollDown} />;
@@ -253,10 +259,10 @@ function Thread({ session, drawer, setDrawer, choose, inspect, act, toast, busy,
           {more && <button className="secondary load-more" onClick={loadMore}>加载更早的对话</button>}
           {loadError && <button className="notice" onClick={() => void refresh()}>{loadError} · 点击重试</button>}
           {loaded.map((d) =>
-            <RunView detail={d} key={d.runId} service={state.service} developerMode={state.preferences.developerMode}
+            <RunView detail={d} key={d.runId} service={service} developerMode={state.preferences.developerMode}
               history={d.runId !== current || task.archived || (!!active && active !== d.runId)}
-              stream={d.runId === active ? delta : ""} pending={state.pending}
-              expand={() => loadSteps(d.runId)} expanding={expanding.has(d.runId)}
+              stream={d.runId === active ? delta : ""} pending={d.runId === current && state.pending.length ? state.pending : noPending}
+              expand={loadSteps} expanding={expanding.has(d.runId)}
               act={act} inspect={inspect} openDetails={setDrawer} />)}
           {!last && state.pending.filter((p) => p.runId === current).map((p) =>
             <PendingAction key={p.pendingId} item={p} privilege={state.service.executionPrivilege} act={act} />)}

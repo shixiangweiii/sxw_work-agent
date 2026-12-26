@@ -4,7 +4,7 @@
  * 不做它会怎样？复用普通文件或资源读取工具会把父对话、审计和其他 Run 的资料暴露给子任务。
  */
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import {
   asId, makeError, type PreparedAction, type ToolDefinition, type ToolExecutionContext,
   type ToolExecutionOutcome, type ToolHandlerPort, type ToolSnapshot,
@@ -45,10 +45,27 @@ export async function snapshotAttachment(
     if (!file.trim() || isAbsolute(file) || file.split(sep).includes("..") || /[\x00-\x1f]/u.test(file)) {
       throw new Error();
     }
-    const target = resolve(realpathSync(root), file);
+    const workspace = realpathSync.native(root);
+    const target = resolve(workspace, file);
+    if (target === workspace) throw new Error();
+    // 文件系统可能返回磁盘上的大小写。逐级检查目录项，不能从字符串差异推断是否有链接。
+    const checkPath = () => {
+      for (let dir = dirname(target); ; dir = dirname(dir)) {
+        if (!lstatSync(dir).isDirectory()) throw new Error();
+        if (dir === workspace) break;
+        if (dir === dirname(dir)) throw new Error();
+      }
+      const actual = realpathSync.native(target);
+      if (!actual.startsWith(workspace.endsWith(sep) ? workspace : workspace + sep)) throw new Error();
+      if (actual !== target) {
+        assertPath?.(actual);
+        if (excluded(actual, excludedPaths)) throw new Error();
+      }
+    };
     // 装配可进一步收窄读取范围。对实际打开的绝对路径校验，不能取代附件本身的检查。
     assertPath?.(target);
-    if (excluded(target, excludedPaths) || realpathSync(target) !== target) throw new Error();
+    if (excluded(target, excludedPaths)) throw new Error();
+    checkPath();
     const before = lstatSync(target);
     if (!before.isFile() || before.nlink !== 1 || before.size > MAX_BYTES) throw new Error();
 
@@ -56,7 +73,8 @@ export async function snapshotAttachment(
     const handle = await openSingleLinkFile(target);
     try {
       const opened = await handle.stat();
-      if (opened.dev !== before.dev || opened.ino !== before.ino || realpathSync(target) !== target) throw new Error();
+      if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error();
+      checkPath();
       // 不用 readFile，避免并发追加突破内存上限。多读一字节以识别文件变长。
       const bytes = Buffer.alloc(before.size + 1);
       let length = 0;
@@ -138,19 +156,32 @@ export class AttachmentHandler implements ToolHandlerPort {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length || /[\uDC00-\uDFFF]/u.test(text.charAt(offset))) {
       return invalid("offset 必须是有效的字符偏移，请从 0 开始或原样传回 nextOffset。");
     }
-    // 子任务没有全库资源读取权限，按 JSON 转义后的大小收紧页面，避免回执外置后无法取回。
-    for (let size = PAGE_CHARS; size > 0; size = Math.floor(size / 2)) {
-      let end = Math.min(offset + size, text.length);
+    // 先试整页（末页不带游标），超限时按 JSON 转义后的大小寻找最长可读前缀。
+    const limit = (ctx.inlineResultLimitTokens ?? Infinity) * 2.5;
+    let low = offset + Number(offset < text.length);
+    let high = Math.min(offset + PAGE_CHARS, text.length);
+    let best: string | undefined;
+    for (let candidate = high; low <= high; candidate = Math.floor((low + high) / 2)) {
+      let end = candidate;
       if (/[\uDC00-\uDFFF]/u.test(text.charAt(end))) end--;
-      if (end === offset && offset < text.length) break;
+      if (end === offset && offset < text.length) {
+        low = candidate + 1;
+        continue;
+      }
       const output = JSON.stringify({
         name, offset, content: text.slice(offset, end), totalChars: text.length,
         ...(end < text.length ? { nextOffset: end } : {}),
       });
-      if (ctx.inlineResultLimitTokens === undefined || output.length <= ctx.inlineResultLimitTokens * 2.5) {
-        return { ok: true, output, sideEffectState: "NO_EFFECT" };
+      if (output.length <= limit) {
+        best = output;
+        low = candidate + 1;
+      } else {
+        high = end - 1;
       }
     }
-    return invalid("本轮上下文无法容纳附件页，请单独调用或说明缺少的材料。");
+    return {
+      ok: true, sideEffectState: "NO_EFFECT",
+      output: best ?? JSON.stringify({ offset, truncated: true, note: "本轮空间不足，请保留偏移并单独调用。" }),
+    };
   }
 }

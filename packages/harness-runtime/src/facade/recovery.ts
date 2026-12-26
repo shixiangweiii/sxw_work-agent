@@ -10,7 +10,7 @@ import type { Terminal } from "../types/loop.js";
 import { executionPrivilegeOf, type AppliedRecoveryDecision, type ExecutionPrivilege,
   type ResumableRunFacts, type RunStatus } from "../types/run.js";
 import type { TranscriptEntry } from "../types/transcript.js";
-import { recheckDeliverables } from "../verification/recheck-deliverables.js";
+import { prepareDeliveryWithdrawals } from "../verification/recheck-deliverables.js";
 import { settleWallOutcome } from "../verification/settle-outcome.js";
 import { assertResumeExecutionPrivilegeMatches, assertResumeWorkspaceMatches } from "../workspace/index.js";
 import type { ResumeOptions, StartResult } from "./index.js";
@@ -64,6 +64,7 @@ interface LocalStopDeps {
 export async function* stopPausedRun(
   deps: LocalStopDeps, runId: RunId, opts: ResumeOptions,
 ): AsyncGenerator<RunEvent, StartResult> {
+  if (opts.signal?.aborted) return { terminal: { reason: "ABORTED_TOOLS" } };
   const { runs, transcript, trace, clock } = deps.ports;
   const spec = await runs.getRunSpec(runId);
   const current = await runs.getStatus(runId);
@@ -87,8 +88,10 @@ export async function* stopPausedRun(
     throw new BudgetDecisionConflict("请先核实未确认的外部操作。");
   }
   const abort = !stop ? recoveryDecisionFor(facts, opts, at) : undefined;
-  const artifactChecks = [...(facts.artifactChecks ?? [])];
-  await recheckDeliverables(runId, deps.ports, artifactChecks);
+  if (opts.signal?.aborted) return { terminal: { reason: "ABORTED_TOOLS" } };
+  const priorChecks = facts.artifactChecks ?? [];
+  const withdrawals = await prepareDeliveryWithdrawals(runId, deps.ports, priorChecks);
+  const artifactChecks = priorChecks.concat(withdrawals);
   const terminal: Terminal = stop ? { reason: "BUDGET_EXHAUSTED" } : { reason: "ABORTED_TOOLS" };
   const lastNote = lastVisibleNote(entries.flatMap((e) =>
     e.kind === "MESSAGE" && e.message?.origin === "MODEL" ? [e.message] : []));
@@ -98,10 +101,13 @@ export async function* stopPausedRun(
     ...facts, artifactChecks, summary: stop ? ["用户选择结束本次执行。", lastNote].filter(Boolean).join("\n")
       : "用户选择 ABORT，外部副作用仍待核实。",
   });
+  // 回读文件或子任务期间取消，原检查点及其决定权仍归用户。
+  if (opts.signal?.aborted) return { terminal: { reason: "ABORTED_TOOLS" } };
   const segment = await transcript.beginBudgetSegment({
     runId, kind: "RUN_META", createdAt: at,
     meta: { metaKind: stop ? "BUDGET_DECISION" : "RECOVERY_DECISION", decision: stop ?? abort },
     pairedFacts: { ...facts, artifactChecks, recoveryCheckpointId: undefined, finalOutcome: outcome },
+    withdrawArtifacts: withdrawals,
     budgetTransition: { from: current, to: stop ? "FAILED" : "CANCELLED", expectedSequence: entries.at(-1)!.sequence },
     cancelPendingChildren: true,
   });

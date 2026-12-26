@@ -34,6 +34,8 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import { realpath } from "node:fs/promises";
+import { makeError, type RuntimeErrorRecord } from "@workagent/harness-runtime";
 import { basename, sep } from "node:path";
 
 /**
@@ -96,6 +98,10 @@ interface ReadDenial {
  * 只有 resolve 之后才对得上。调用方一律先过 `resolveToolPath()`。
  */
 export function checkReadAllowed(absolutePath: string): ReadDenial | undefined {
+  return matchRule(absolutePath) ?? matchRule(absolutePath.normalize("NFKC").toLowerCase());
+}
+
+function matchRule(absolutePath: string): ReadDenial | undefined {
   const name = basename(absolutePath);
 
   for (const p of DENIED_BASENAME_PREFIXES) {
@@ -136,4 +142,18 @@ export function checkReadAllowed(absolutePath: string): ReadDenial | undefined {
  */
 export function isReadDeniedPath(absolutePath: string): boolean {
   return checkReadAllowed(absolutePath) !== undefined;
+}
+
+/** 先检查请求路径，再检查实际目标。后续操作使用解析出的路径，避免再次跟随原始别名。
+ * 文件不存在等系统错误由各工具按原有分类处理。 */
+export async function resolveReadTarget(path: string): Promise<string | RuntimeErrorRecord> {
+  const denied = checkReadAllowed(path);
+  const actual = denied ? path : await realpath(path);
+  const reason = denied ?? checkReadAllowed(actual);
+  if (!reason) return actual;
+  return makeError({
+    code: "TOOL_READ_DENIED", source: "POLICY", category: "AUTHORIZATION",
+    retryability: "NEVER", sideEffectState: "NO_EFFECT",
+    safeMessage: `拒绝读取：${reason.rule}。这类文件含凭证或 Runtime 内部状态。`,
+  });
 }

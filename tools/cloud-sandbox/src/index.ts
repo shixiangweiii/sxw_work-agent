@@ -7,7 +7,7 @@
  *
  * 一台断网 ＋ 没有输入 ＋ 用完即销毁的云 VM，对用户拥有的任何东西，
  * durable effect 与「往 workspace 写那几个文件」等价 —— 而后者按决 3
- * 本来就自动放行。**v1 照常逐次问**；这里只把前提建起来：
+ * 可在 DEFAULT 模式下自动放行。上传另需明确配置为信任该池（ADR-0017/0018）。
  * per-call 让审批面是**完备的** —— 命令能看到什么，inputs 上全列着。
  *
  * ── 三层，各管一件事 ─────────────────────────────────────────────────
@@ -46,14 +46,12 @@ import { CloudShellEffectResolver } from "./resolver.js";
 import { CloudSandboxVerifier } from "./verifier.js";
 
 export * from "./config.js";
-export { PoolClient, PoolError } from "./client.js";
-export type { EgressEcho, EgressRequest, ExecResult, Lease, PoolClientOptions } from "./client.js";
-export { cloudShellDefinition, cloudShellSnapshot, SANDBOX_WORKDIR } from "./definitions.js";
+export { PoolClient } from "./client.js";
+export { cloudShellDefinition } from "./definitions.js";
 export { CloudShellHandler, egressRequest, verifyEgress } from "./handler.js";
-export { CloudShellEffectResolver, isProvablyContained, CLOUD_SCOPE_PREFIX } from "./resolver.js";
+export { CloudShellEffectResolver, isProvablyContained } from "./resolver.js";
 export { CloudSandboxVerifier } from "./verifier.js";
-export { parseInput, parseLines, parseNetwork } from "./input.js";
-export type { CloudShellInput, NetworkSpec } from "./input.js";
+export { parseNetwork } from "./input.js";
 export {
   describeCloudShellForApproval,
   renderCloudShellApproval,

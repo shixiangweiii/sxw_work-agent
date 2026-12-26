@@ -295,6 +295,9 @@ function unmetRequired(verifications: VerificationResult[]): IncompleteItem[] {
     }));
 }
 
+type WallOutcomeKind = Extract<RunOutcome["kind"],
+  "BUDGET_EXHAUSTED" | "CONTEXT_EXHAUSTED" | "QUOTA_EXHAUSTED" | "CANCELLED" | "FAILED">;
+
 /**
  * 撞墙路径的 outcome。
  *
@@ -302,10 +305,7 @@ function unmetRequired(verifications: VerificationResult[]): IncompleteItem[] {
  * outcome 由墙决定，DETERMINISTIC handoff 负责把「做到哪了」讲清楚。
  */
 export function settleWallOutcome(
-  kind: Extract<
-    RunOutcome["kind"],
-    "BUDGET_EXHAUSTED" | "CONTEXT_EXHAUSTED" | "QUOTA_EXHAUSTED" | "CANCELLED" | "FAILED"
-  >,
+  kind: WallOutcomeKind,
   input: SettleInput,
 ): RunOutcome {
   const art = splitArtifactChecks(input.artifactChecks ?? []);
@@ -340,15 +340,12 @@ export function settleWallOutcome(
  * 排列成 handoff：墙的种类、通过的验证、交付物、未完成项与停止前已落盘的摘要。
  */
 function deterministicWallHandoff(
-  kind: RunOutcome["kind"],
+  kind: WallOutcomeKind,
   input: SettleInput,
   deliveredArtifactIds: string[],
   incompleteItems: IncompleteItem[],
 ): string {
-  const wall: Record<RunOutcome["kind"], string> = {
-    SUCCESS: "正常完成",
-    COMPLETED_WITH_LIMITS: "带限制完成",
-    USER_REJECTED: "用户拒绝",
+  const wall: Record<WallOutcomeKind, string> = {
     BUDGET_EXHAUSTED: "预算硬限制",
     CONTEXT_EXHAUSTED: "上下文硬限制",
     QUOTA_EXHAUSTED: "端点配额耗尽",

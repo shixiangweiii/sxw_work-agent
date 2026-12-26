@@ -12,6 +12,7 @@ import type {
   ToolExecutionOutcome,
   ToolHandlerPort,
 } from "@workagent/harness-runtime";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { makeError } from "@workagent/harness-runtime";
 import { callTool, type McpConnection } from "./client.js";
 import type { BridgedTool } from "./tool-bridge.js";
@@ -137,7 +138,7 @@ export class McpToolHandler implements ToolHandlerPort {
         sideEffectState: tool.tier === "read" ? "NO_EFFECT" : "APPLIED",
       };
     } catch (err) {
-      return classify(err, tool);
+      return classify(err, tool, ctx.signal.aborted);
     }
   }
 }
@@ -152,7 +153,7 @@ export class McpToolHandler implements ToolHandlerPort {
  * 只是结果没回来。`fetch_url` 在重定向终点被拒时把 `sideEffectState` 从
  * `NO_EFFECT` 改成 `UNKNOWN`，理由一字不差：请求已经发出去过了。
  */
-function classify(err: unknown, tool: BridgedTool): ToolExecutionOutcome {
+function classify(err: unknown, tool: BridgedTool, cancelled: boolean): ToolExecutionOutcome {
   const e = err as { name?: string; message?: string; code?: number };
   /**
    * 【定】异常正文同样走 `output`，不进 `safeMessage`。
@@ -164,7 +165,8 @@ function classify(err: unknown, tool: BridgedTool): ToolExecutionOutcome {
   const detail = String(e?.message ?? err).slice(0, 2000);
   const where = `${tool.serverName}/${tool.mcpToolName}`;
 
-  if (e?.name === "AbortError") {
+  // SDK 把外部取消也包装成 RequestTimeout，优先看调用方自己的信号。
+  if (cancelled || e?.name === "AbortError") {
     return fail(
       "MCP_CALL_ABORTED",
       "CANCELLED",
@@ -173,6 +175,10 @@ function classify(err: unknown, tool: BridgedTool): ToolExecutionOutcome {
       `调用 ${where} 被取消。**请求可能已经在外部生效** —— 副作用状态无法判定。`,
       detail,
     );
+  }
+  if (e?.code === ErrorCode.RequestTimeout || e?.name === "TimeoutError") {
+    return fail("MCP_CALL_TIMEOUT", "TIMEOUT", "SAME_INPUT_BACKOFF", "UNKNOWN",
+      `调用 ${where} 超时，副作用状态无法判定。`, detail);
   }
   return fail(
     "MCP_CALL_FAILED",
@@ -186,7 +192,7 @@ function classify(err: unknown, tool: BridgedTool): ToolExecutionOutcome {
 
 function fail(
   code: string,
-  category: "NOT_FOUND" | "CANCELLED" | "UNAVAILABLE",
+  category: "NOT_FOUND" | "CANCELLED" | "UNAVAILABLE" | "TIMEOUT",
   retryability: "AFTER_MODEL_CORRECTION" | "SAME_INPUT_IMMEDIATE" | "SAME_INPUT_BACKOFF",
   sideEffectState: "NOT_STARTED" | "UNKNOWN",
   safeMessage: string,

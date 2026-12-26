@@ -26,7 +26,7 @@
  */
 
 import { isUtf8 } from "node:buffer";
-import { readFile, writeFile } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import type {
   ToolDefinition,
   ToolExecutionContext,
@@ -34,16 +34,18 @@ import type {
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId, makeError } from "@workagent/harness-runtime";
-import { cancelledError, classifyFsError, resolveToolPath, textFileInputRefusal, writeBoundaryRefusal } from "./fs-common.js";
+import {
+  cancelledError, classifyFsError, openTextSource, resolveToolPath, textFileInputRefusal, textSizeRefusal, writeBoundaryRefusal,
+} from "./fs-common.js";
 
 export const editFileDefinition: ToolDefinition = {
   id: asId("tool_edit_file"),
-  version: "1.1.0",
+  version: "1.2.0",
   name: "edit_file",
   description:
     "把文件里的一段文本替换成另一段。old_string 必须在文件中**恰好出现一次**，" +
     "否则不做任何修改并返回诊断（零匹配给出最接近的候选行，多重匹配给出全部命中行号）。" +
-    "路径必须落在 workspace 内。" +
+    "路径必须落在 workspace 内。源文件必须是有效的 UTF-8 文本，编辑前后均不超过 32 MiB。" +
     "多带几行上下文让 old_string 唯一，比反复重试同一个短串有效得多；" +
     "整份文件重写用 write_file，不要用本工具。",
   inputSchema: {
@@ -95,8 +97,10 @@ export function planEdit(bytes: Buffer, oldText: string, newText: string) {
   return { original, hits, updated: original.slice(0, at) + newText + original.slice(at + oldText.length) };
 }
 
+type EditInput = { path: string; old_string: string; new_string: string };
+
 export async function executeEditFile(
-  input: { path: string; old_string: string; new_string: string },
+  input: EditInput,
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionOutcome> {
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
@@ -123,18 +127,26 @@ export async function executeEditFile(
     };
   }
 
-  let bytes: Buffer;
+  let opened;
   try {
-    bytes = await readFile(target);
+    opened = await openTextSource(input.path, ctx, "edit");
   } catch (err) {
-    return {
-      ok: false,
-      output: "",
-      sideEffectState: "NO_EFFECT",
-      error: classifyFsError(err, `编辑 "${input.path}"`),
-    };
+    if (ctx.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+      return { ok: false, output: "", sideEffectState: "NOT_STARTED", error: cancelledError("edit_file") };
+    }
+    return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: classifyFsError(err, `编辑 "${input.path}"`) };
   }
+  if ("error" in opened) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: opened.error };
+  try {
+    return await applyEdit(input, ctx, opened.handle, opened.bytes);
+  } finally {
+    await opened.handle.close().catch(() => {});
+  }
+}
 
+async function applyEdit(
+  input: EditInput, ctx: ToolExecutionContext, handle: FileHandle, bytes: Buffer,
+): Promise<ToolExecutionOutcome> {
   const plan = planEdit(bytes, input.old_string, input.new_string);
   if (!plan) {
     return {
@@ -191,16 +203,19 @@ export async function executeEditFile(
   }
 
   const at = hits[0]!;
-
+  const bytesAfter = Buffer.byteLength(updated, "utf8");
+  const large = textSizeRefusal(input.path, bytesAfter);
+  if (large) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: large };
   try {
-    await writeFile(target, updated, "utf8");
+    await handle.writeFile(updated, "utf8");
+    if (bytesAfter < bytes.length) await handle.truncate(bytesAfter);
     return {
       ok: true,
       output: JSON.stringify({
         path: input.path,
         replacedAtLine: lineOf(original, at),
         bytesBefore: bytes.length,
-        bytesAfter: Buffer.byteLength(updated, "utf8"),
+        bytesAfter,
       }),
       sideEffectState: "APPLIED",
     };

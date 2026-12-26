@@ -14,7 +14,6 @@ import type {
   WorkspaceId,
 } from "./ids.js";
 import type { EndpointCapabilityProfileSnapshot } from "./endpoint.js";
-import type { RuntimeErrorRecord } from "./error.js";
 import type { ToolSnapshot, VerificationResult } from "./tool.js";
 import type { ContextBudgetPolicy } from "./context.js";
 import type { RunBudgetPolicy, RunBudgetSnapshot } from "../budget/policy.js";
@@ -249,9 +248,7 @@ export interface ResumableRunFacts {
   /**
    * 工具陈述过的完成信号（ADR-0019 B），按发生顺序。
    *
-   * 【定】必须进 RUN_META —— `persistFacts()` 每轮**整体重写**，漏写这个字段的后果
-   * 不是「这条没有」，而是跨进程 resume 之后整个 Run 的完成缺口被抹掉、
-   * 结算回到那个没有事实撑着的 SUCCESS（`lastSequence` / `resumeBranchCounts` 都在这里栽过）。
+   * 与工具结算一起持久化，恢复时继承所有尚未解决的缺口。
    */
   completionSignals?: CompletionSignalFact[];
 }
@@ -374,7 +371,7 @@ export interface RunSpec {
 
 /**
  * PAUSED 表示已释放活执行段，保留同一任务的检查点。子任务只能通过父任务接续。
- * 也没有 CREATED：`createRun()` 一律以 RUNNING 落库，没有第二个起点。
+ * 日常创建从 RUNNING 开始，历史分支以 PAUSED 创建，显式恢复后才会运行。
  *
  * WAITING_FOR_* 不是「循环停下来等一个 durable request」，而是循环阻塞在一个 await 上。
  * 状态值保留是给 Layer 2 与 UI 用的，不驱动调度。
@@ -434,7 +431,6 @@ export interface RunOutcome {
   deliveredArtifactIds: string[];
   incompleteItems: IncompleteItem[];
   recoveryItems: RecoveryItem[];
-  error?: RuntimeErrorRecord;
 }
 
 /** 只读投影，不是恢复来源。恢复走 transcript。 */
@@ -444,31 +440,13 @@ export interface RunSnapshot {
   recoveryDecisions: AppliedRecoveryDecision[];
   jobs: import("../ports/index.js").ToolJobSnapshot[];
   runId: RunId;
-  runSpecId: RunSpecId;
   status: RunStatus;
   turnCount: number;
   consecutiveFailures: number;
   budgetUsage: BudgetUsage;
   budget: RunBudgetSnapshot;
   messageCount: number;
-  /**
-   * 【定】它是**这次 inspect 的时刻**，不是 Run 最近一次状态更新的时刻。
-   * 此前叫 `updatedAt`，而值是 `clock.now()` —— 名字承诺的是一个持久化事实，
-   * 给的是一个每次读都不同的数。要「最近更新时刻」请读 `RunListItem.updatedAt`，
-   * 那个才来自 `runs.updated_at`。
-   */
-  inspectedAt: Timestamp;
-  /**
-   * §18.2 三条分支各命中过多少次。**阶段 2 测量装置的对外出口。**
-   *
-   * 它在 `ResumableRunFacts` 里落了盘（那条注释还写着「可以被 Eval 导出」），
-   * 但一直没有出口 —— Eval 全目录零命中，而阶段 2 的退出门槛
-   * 「分支分布测量装置可用」写的是「分支计数落 transcript **＋ Eval 能导出分布**」。
-   * 后半句当时没做到，门槛却标了绿（P1-2）。
-   *
-   * 【定】出口必须在 Facade 上。§24.1 要求 Eval 只经 Facade、不碰 Runtime 私有类 ——
-   * 让 Eval 自己去读 transcript 的 RUN_META，等于把测量装置和被测对象焊在一起。
-   */
+  /** 已配对调用按恢复分支累计，供审计与评测使用。 */
   resumeBranchCounts: Record<string, number>;
   /**
    * 未达成的必需项按**成因**聚合（`USER_REJECTED` / `TOOL_FAILED` / …）。

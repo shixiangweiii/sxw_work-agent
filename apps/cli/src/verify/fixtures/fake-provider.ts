@@ -11,6 +11,7 @@ export interface FakeProvider {
   streamErrorNextMessage(): void;
   transportFailNextMessage(): void;
   slowNextMessage(): void;
+  omitBlockStops(): void;
   /** 接下来 n 次回复都是「工具调用写到一半撞上输出上限」（I 段）。 */
   truncateNextMessages(n: number): void;
 }
@@ -29,6 +30,7 @@ export async function startFakeProvider(
   let streamErrorNext = false;
   let transportFailNext = false;
   let slowNext = false;
+  let implicitClose = false;
   let truncateRemaining = 0;
   const server = createServer(async (req, res) => {
     const body = await readJson(req);
@@ -81,7 +83,7 @@ export async function startFakeProvider(
     const truncateThis = truncateRemaining > 0;
     if (truncateThis) truncateRemaining -= 1;
     const tool = script[ordinal - 1];
-    const events = truncateThis
+    let events = truncateThis
       ? truncatedToolUseEvents(ordinal)
       : tool
         ? toolUseEvents(tool, ordinal)
@@ -93,6 +95,7 @@ export async function startFakeProvider(
         if (event.index !== undefined) event.index--;
       }
     }
+    if (implicitClose) events = events.filter((event) => (event as { type?: string }).type !== "content_block_stop");
     eventsByMessage.push(events);
     const slowThisResponse = slowNext;
     slowNext = false;
@@ -132,6 +135,7 @@ export async function startFakeProvider(
     transportFailNextMessage: () => {
       transportFailNext = true;
     },
+    omitBlockStops: () => { implicitClose = true; },
     slowNextMessage: () => {
       slowNext = true;
     },

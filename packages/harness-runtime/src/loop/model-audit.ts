@@ -82,6 +82,11 @@ export class FailOpenModelInvocationAudit {
         message: error instanceof Error ? error.message : String(error),
       };
     }
+    this.closeIncomplete();
+  }
+
+  /** 派发登记未能确认时也要关闭文件，但不能伪造一次模型调用结束。 */
+  closeIncomplete(): void {
     const writer = this.writer;
     this.writer = undefined;
     if (!writer) return;
@@ -126,11 +131,23 @@ export function omitLiveImageBytes(body: unknown, liveImages: Record<string, Mod
             `${img.mediaType} ${img.width}x${img.height} base64Chars=${img.data.length}]`
         : v;
     }
-    if (Array.isArray(v)) return v.map(walk);
+    // 保留按值替换。仅复制实际包含活图的路径，工具 schema 等未改分支共享原引用。
+    if (Array.isArray(v)) {
+      let out: unknown[] | undefined;
+      for (let i = 0; i < v.length; i++) {
+        const next = walk(v[i]);
+        if (next !== v[i]) (out ??= v.slice())[i] = next;
+      }
+      return out ?? v;
+    }
     if (v !== null && typeof v === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = walk(x);
-      return out;
+      const record = v as Record<string, unknown>;
+      let out: Record<string, unknown> | undefined;
+      for (const key of Object.keys(record)) {
+        const next = walk(record[key]);
+        if (next !== record[key]) (out ??= { ...record })[key] = next;
+      }
+      return out ?? v;
     }
     return v;
   };

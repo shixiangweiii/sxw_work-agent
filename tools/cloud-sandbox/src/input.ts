@@ -1,5 +1,7 @@
 /** 【场景工具】办公文件转换、代码执行、聊天分析共用输入，审批、判定和投递必须读取同一规则。 */
-import type { JsonValue } from "@workagent/harness-runtime";
+import { posix } from "node:path";
+import { artifactKindOf } from "@workagent/tools-common";
+import type { JsonValue, ProducedArtifact } from "@workagent/harness-runtime";
 
 /** 出网档位。`label` 进 digest 与审批面，必须是规范化后的。 */
 export type NetworkSpec =
@@ -14,6 +16,17 @@ export function parseLines(raw: JsonValue | undefined): string[] {
     .split("\n")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+}
+
+/** 云端与本地都把输出当作文件。统一去掉冗余路径段、重复分隔符和尾部分隔符，
+ * 保留绝对路径与越界的 ..，交给执行边界拒绝。 */
+function outputPath(path: string): string {
+  const normalized = posix.normalize(path);
+  return normalized === "/" ? normalized : normalized.replace(/\/$/, "");
+}
+
+export function parseOutputs(raw: JsonValue | undefined): string[] {
+  return [...new Set(parseLines(raw).map(outputPath))];
 }
 
 /** 未传网络参数时断网。除显式档位外，字符串按以逗号分隔的白名单交池端校验。 */
@@ -57,12 +70,25 @@ export function parseInput(
     command: typeof raw.command === "string" ? raw.command : "",
     ...(typeof raw.description === "string" ? { description: raw.description } : {}),
     inputs: parseLines(raw.inputs as JsonValue),
-    outputs: parseLines(raw.outputs as JsonValue),
+    outputs: parseOutputs(raw.outputs as JsonValue),
     network: parseNetwork(raw.network as JsonValue),
     timeoutMs: Math.min(Math.max(1_000, Math.trunc(t)), maxTimeoutMs),
     ...(typeof raw.artifact_path === "string" && raw.artifact_path.trim()
-      ? { artifactPath: raw.artifact_path.trim() }
+      ? { artifactPath: outputPath(raw.artifact_path.trim()) }
       : {}),
     ...(typeof raw.artifact_role === "string" ? { artifactRole: raw.artifact_role } : {}),
+  };
+}
+
+export function validArtifactRole(input: CloudShellInput): boolean {
+  return input.artifactRole === undefined || input.artifactRole === "DELIVERABLE" || input.artifactRole === "INTERMEDIATE";
+}
+
+/** 执行与恢复共用同一个交付物契约，非法角色不能默认为最终交付物。 */
+export function outputArtifact(input: CloudShellInput, rel: string, bytes: Uint8Array): ProducedArtifact | undefined {
+  if (rel !== input.artifactPath || !validArtifactRole(input)) return undefined;
+  return {
+    logicalId: rel, role: input.artifactRole === "INTERMEDIATE" ? "INTERMEDIATE" : "DELIVERABLE",
+    kind: artifactKindOf(rel), path: rel, content: bytes,
   };
 }

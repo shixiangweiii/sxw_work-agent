@@ -43,7 +43,7 @@ async function hold(signal: AbortSignal) {
   });
 }
 
-function fixture(root: string, decide: Decide, skills = false) {
+function fixture(root: string, decide: Decide, skillsCatalog?: Awaited<ReturnType<typeof prepareSkills>>) {
   const requests = new Map<string, Body[]>();
   const counts: Body[] = [];
   const trace = new CollectingTraceSink();
@@ -70,7 +70,7 @@ function fixture(root: string, decide: Decide, skills = false) {
     workspaceRoot: root, trace, modelPortOverride: model,
     preparedEndpoint: loopbackModelCatalog(root, "deepseek", { bailian: url, deepseek: url }).get("deepseek"),
     approvalDecider: async () => ({ approved: false, decidedBy: "HUMAN" }),
-    skillsCatalog: skills ? prepareSkills(join(root, "skills")) : undefined,
+    skillsCatalog,
   });
   async function run(spec: RunSpec, event?: (e: RunEvent) => Promise<void> | void) {
     let id: RunId | undefined;
@@ -122,7 +122,7 @@ async function isolated(root: string, historySize: number) {
       return batch(call("next", "read_attachment", { offset: receipt(body, "page")?.nextOffset }));
     }
     return answer(task + "独立答案");
-  }, true);
+  }, await prepareSkills(join(root, "skills")));
   try {
     const spec = c.makeRunSpec("$brief TEST-parent", { entry: "WEB" });
     spec.origin = { kind: "WEB", invokedAt: spec.createdAt, conversationId: "父会话编号" };

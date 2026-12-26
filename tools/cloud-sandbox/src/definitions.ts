@@ -19,13 +19,14 @@ import { asId } from "@workagent/harness-runtime";
 export const CLOUD_SHELL_RESOLVER_ID = "cloud_shell_effect";
 
 // 命令失败分类、归还回执和声明输出的核验语义参与恢复契约。
-const IMPL_VERSION = "1.1.1";
+const IMPL_VERSION = "1.2.0";
 
 /** 命令在沙箱里的工作目录；inputs / outputs 的相对路径都相对它。 */
 export const SANDBOX_WORKDIR = "/home/user/workspace";
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const MAX_TIMEOUT_MS = 600_000;
+export const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 /**
  * 步级超时 = 工具上限 ＋ 余量，理由与 `run_shell` 一字不差：
  * 取相等的话两个 timer 同刻到期，谁先触发是竞态，而输给 Runtime 那一侧
@@ -102,8 +103,8 @@ export const cloudShellDefinition: ToolDefinition = {
     "跑 Linux 专有的工具链、跑不信任的代码、以及本机做不了的事 → 用 cloud_shell。" +
     `沙箱里命令的工作目录固定是 ${SANDBOX_WORKDIR}。` +
     "默认**完全断网**（见 network 参数）；常用 Python 包已预装，直接 import 即可。" +
-    '返回 JSON：{"exitCode","stdout","stderr","truncated","durationMs","outputs","cleanup","note"}。' +
-    "命令返回非零退出码不算工具故障，看 exitCode 字段判断。",
+    '返回 JSON：{"exitCode","stdout","stderr","truncated","durationMs","outputs","missing","cleanup","note"}。' +
+    "非零退出可取回诊断文件，但不写回声明的交付物。看 exitCode 字段判断命令结果。",
   inputSchema: {
     type: "object",
     // 【定】显式严格：未声明的键丢弃（B4b 要求自家工具必须写这一行）

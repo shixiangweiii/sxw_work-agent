@@ -19,7 +19,7 @@ const secret = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{24}|
 const fold = (s: string) => s.normalize("NFKC").toLowerCase();
 const stat = (path: string) => lstatSync(path, { bigint: true });
 const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
-const unchanged = (a: BigIntStats, b: BigIntStats) => same(a, b) && a.ctimeNs === b.ctimeNs && a.size === b.size;
+const unchanged = (a: BigIntStats, b: BigIntStats) => same(a, b) && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size;
 const regular = (s: BigIntStats) => s.isFile() && s.nlink === 1n;
 const inside = (base: string, path: string) => path === base || path.startsWith(base + sep);
 const internal = (path: string) => fold(path).split(sep).some((s) => ignored.has(s));
@@ -164,9 +164,13 @@ function digestFile(path: string, copy?: (chunk: Buffer) => void, expected?: Big
 
 /** 仅清理本次创建且身份仍一致的条目。不得递归删除其他进程后来放入的内容。 */
 function removeOwn(path: string, info: BigIntStats) {
-  if (realpathSync.native(path) !== path || !same(stat(path), info)) return;
-  if (info.isDirectory()) rmdirSync(path);
-  else unlinkSync(path);
+  try {
+    if (realpathSync.native(path) !== path || !same(stat(path), info)) return;
+    if (info.isDirectory()) rmdirSync(path);
+    else unlinkSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 type Writer = (write: (chunk: Buffer) => void) => void;
@@ -199,10 +203,25 @@ function writeNew(parent: Directory, name: string, executable: boolean, produce:
   }
 }
 
+// 仅在同一进程、同一路径且文件身份与纳秒时间均不变时复用摘要。
+const digests = new Map<string, { info: BigIntStats; hash: string }>();
+function captureDigest(path: string, info: BigIntStats) {
+  const old = digests.get(path);
+  if (old && regular(info) && unchanged(old.info, info) && realpathSync.native(path) === path) return old.hash;
+  // 必须在首次计算时排除同一时间刻度的文件。等到下次读取再检查年龄，旧摘要可能已经失真。
+  const safeBefore = BigInt(Date.now() - 1_000) * 1_000_000n;
+  const hash = digestFile(path, undefined, info);
+  if (info.mtimeNs >= safeBefore || info.ctimeNs >= safeBefore) return hash;
+  if (digests.size >= 4096) digests.delete(digests.keys().next().value!);
+  digests.set(path, { info, hash });
+  return hash;
+}
+
 function publish(parent: Directory, hash: string, produce: Writer) {
   const path = join(parent.path, hash);
-  if (lstatSync(path, { throwIfNoEntry: false })) {
-    requireSafe(digestFile(path) === hash, "已有快照对象损坏");
+  const present = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (present) {
+    requireSafe(captureDigest(path, present) === hash, "已有快照对象损坏");
     return;
   }
   const temp = writeNew(parent, "." + randomUUID(), false, produce);
@@ -242,7 +261,7 @@ export function captureFiles(root: string): string {
         walk(target, key + "/");
       } else {
         before.set(target, info);
-        entries.push({ path: key, hash: digestFile(target, undefined, info), executable: !!(info.mode & 0o100n) });
+        entries.push({ path: key, hash: captureDigest(target, info), executable: !!(info.mode & 0o100n) });
       }
     }
   }
@@ -272,14 +291,14 @@ function branchTarget(source: Directory, destination: string) {
 }
 
 /** 未采集文件的历史决策点也必须在独立的新目录起步。 */
-export function createExperimentDirectory(root: string, destination: string): void {
+export function createExperimentDirectory(root: string, destination: string) {
   const { parent, target } = branchTarget(workspace(root), destination);
   directory(parent.path, parent.info);
   mkdirSync(target, { mode: 0o700 });
-  directory(target);
+  return [directory(target)];
 }
 
-export function restoreFiles(root: string, id: string, destination: string): void {
+export function restoreFiles(root: string, id: string, destination: string) {
   requireSafe(typeof id === "string" && hashPattern.test(id), "清单 ID 无效");
   const source = workspace(root);
   const { parent, target } = branchTarget(source, destination);
@@ -318,10 +337,26 @@ export function restoreFiles(root: string, id: string, destination: string): voi
         }));
       }
     }
+    return created;
   } catch (error) {
-    for (const item of created.reverse()) {
-      try { removeOwn(item.path, item.info); } catch { /* 目录中出现了其他文件或被更换，保留现场。 */ }
-    }
+    rollbackBranch(created);
     throw error;
+  }
+}
+
+/** 预先独占运行库的文件名，保证回滚时只删除本次创建的文件。 */
+export function prepareBranchStore(created: Directory[]) {
+  const root = created[0]!;
+  directory(root.path, root.info);
+  const state = join(root.path, ".workagent");
+  mkdirSync(state, { mode: 0o700 });
+  const parent = directory(state);
+  created.push(parent);
+  created.push(writeNew(parent, "runs.db", false, () => {}));
+}
+
+export function rollbackBranch(created: Directory[]) {
+  for (const item of created.reverse()) {
+    try { removeOwn(item.path, item.info); } catch { /* 保留其他进程后来放入的内容。 */ }
   }
 }

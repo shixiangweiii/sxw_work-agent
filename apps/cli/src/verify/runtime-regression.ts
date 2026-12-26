@@ -1,11 +1,12 @@
 /** 用内存 SQLite、脚本化模型及 SDK 进程内 SSE 重放评审反例，全程不连接真实服务。 */
-import { writeFileSync } from "node:fs";
+import { utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunHistory } from "../../../workagent-service/src/run-history.js";
 import { makeFakePool } from "./fixtures/fake-sandbox-pool.js";
 import {
   CollectingTraceSink, DEFAULT_CONTEXT_POLICY, asId, findUnpairedToolUses, makeError, readRunFacts, settleOutcome,
-  type ActionId, type ApprovalDecider, type ArtifactCheckFact, type RunEvent, type RunId, type StartResult,
+  type ActionId, type ApprovalDecider, type ArtifactCheckFact, type DelegationBudget, type ResumableRunFacts,
+  type RunEvent, type RunId, type StartResult,
   type ToolSnapshot, type VerificationResult,
 } from "@workagent/harness-runtime";
 import { fakeProfile } from "@workagent/testkit";
@@ -89,6 +90,8 @@ async function streams() {
         prefix: result.outcome?.summary?.includes("前缀") ?? false, gaps: result.outcome?.incompleteItems.length,
         input: usage.inputTokens, output: usage.outputTokens, unconfirmed: usage.unconfirmedModelCalls,
         drift: c.trace.byType("EndpointBehaviorDrift").length,
+        recoveries: c.trace.byType("LoopContinued").filter((e) => e.payload.transition.reason === "OUTPUT_LIMIT_RECOVERY").length,
+        requests,
       };
     }
     type Result = Awaited<ReturnType<typeof replay>>;
@@ -133,12 +136,18 @@ async function streams() {
     verdict(rejected(empty) && abnormal.every((r) => rejected(r) && r.prefix) && rejected(paused) && stopped.kind === "SUCCESS",
       "A01c 传输闭合不能替代正文或完成原因，拒答和暂停保留原文，停止序列仍可正常收尾");
 
-    const conflict = [await replay(toolEnd("end_turn")), await replay(toolEnd("max_tokens"))];
+    const conflict = await replay(toolEnd("end_turn"));
+    const cut = await replay(toolEnd("max_tokens"));
+    const partialBatch = await replay([...partial.slice(0, -1),
+      { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "t2", name: "list_dir" } },
+      { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{" } },
+      ...complete("max_tokens").slice(-2)]);
     const valid = await replay(toolEnd("tool_use"));
-    fact("结束 / 截断 / 合法工具的投递次数", [...conflict, valid].map((r) => r.attempts));
-    // 去掉 stopReason 与工具块的交叉校验，结束或截断的响应仍能投递工具。
-    verdict(conflict.every(rejected) && valid.kind === "SUCCESS" && valid.attempts === 1,
-      "A01d 只有工具停止原因能授权完整的工具块");
+    fact("结束 / 闭合后截断 / 第二项截断 / 合法工具的投递次数", [conflict, cut, partialBatch, valid].map((r) => r.attempts));
+    // A01d 删除 run-loop 的 max_tokens && !complete，已闭合的单项会被错误投递。
+    verdict(rejected(conflict) && [cut, partialBatch].every((r) =>
+      r.kind === "SUCCESS" && r.attempts === 0 && r.recoveries === 1 && r.requests === 2) &&
+      valid.kind === "SUCCESS" && valid.attempts === 1, "A01d 截断工具批整批丢弃、扩限一次，只有 tool_use 投递工具");
 
     const misplaced = [start, ...complete("end_turn").slice(-2), ...prefix.slice(1), { type: "content_block_stop", index: 0 }];
     const invalidId = [start, { type: "content_block_start", index: 0, content_block: { type: "tool_use", name: "list_dir" } },
@@ -165,6 +174,297 @@ async function streams() {
       "A09d 非法用量不能污染累计预算，保留已知有效字段且不执行本批工具");
   } finally {
     globalThis.fetch = original;
+  }
+}
+
+async function interrupts() {
+  section("A11 · 计数、审计、流结束边界的取消与超时");
+  const counting = fixture();
+  let clock = 10_000;
+  counting.ports.clock.now = () => clock;
+  counting.ports.protocol.countTokens = async (frame, signal) => {
+    clock += 250;
+    counting.runtime.cancel(frame.runId);
+    signal?.throwIfAborted();
+    throw new Error("未传播取消信号");
+  };
+  const stopped = await drive(counting.runtime.start(counting.makeRunSpec("取消计数"))).catch((error) => {
+    if (error?.name !== "AbortError") throw error;
+    return undefined;
+  });
+  const entries = await counting.ports.transcript.readAll(counting.trace.events[0]!.runId);
+  const elapsed = readRunFacts(entries)?.budgetUsage.activeWallClockMs;
+  fact("计数中断后的终态 / 帧 / 请求数 / 活跃毫秒", [stopped?.outcome?.kind, counting.trace.byType("ContextFrameCompiled").length,
+    counting.model.turnsConsumed, elapsed]);
+  // A11a 去掉 compileFrame 的 catch 分流，取消结算丢失。finish 不刷新 activeNow 则活跃时长变成 0。
+  verdict(stopped?.outcome?.kind === "CANCELLED" && !counting.model.turnsConsumed && elapsed === 250 &&
+    !entries.some((e) => e.meta?.metaKind === "MODEL_PREPARED" || e.kind === "COMPACT_BOUNDARY"),
+  "A11a 计数取消时保留取消结算，不提交编帧或压缩边界");
+
+  const cancelled = fixture();
+  cancelled.ports.model.invoke = async function* () {
+    yield { type: "text_delta", text: "前缀" };
+    throw new DOMException("aborted", "AbortError");
+  };
+  cancelled.ports.modelAudit.open = () => ({
+    responseMetadata() {}, providerEvent() {}, providerFailure() {}, closeIncomplete() {},
+    finish() { throw new Error("模拟审计尾写失败"); },
+  });
+  let id!: RunId;
+  for await (const e of cancelled.runtime.start(cancelled.makeRunSpec("流式取消"))) {
+    id = e.runId;
+    if (e.type === "ModelStreamDelta") cancelled.runtime.cancel(id);
+  }
+  const snapshot = (await cancelled.runtime.inspect(id))!;
+  const warnings = cancelled.trace.byType("ModelInvocationAuditFailed");
+  fact("抛 AbortError 后的终态 / 审计失败", [snapshot.status, ...warnings.map((e) => e.payload.stage)]);
+  // A11b 把 expired || interrupts.aborted 改回仅检查 expired，父请求取消会误入模型错误。
+  verdict(snapshot.status === "CANCELLED" && snapshot.budgetUsage.modelCalls === 1 && warnings.length === 1 &&
+    warnings[0]?.payload.stage === "END" && !cancelled.trace.byType("RuntimeErrorOccurred").length,
+  "A11b 父模型抛取消异常不重试，同时保留尾写失败通知");
+
+  for (const phase of ["count", "solo", "stream", "missing-usage"]) {
+    let now = 10_000;
+    let opened = 0;
+    const duringCall = phase === "stream" || phase === "missing-usage";
+    const c = fixture([{ toolCalls: [list] }, done], phase === "solo" ? {} : { tools: selected("list_dir", "agenttool") });
+    c.ports.clock.now = () => now;
+    const count = c.ports.protocol.countTokens.bind(c.ports.protocol);
+    const invoke = c.ports.model.invoke.bind(c.ports.model);
+    const open = c.ports.modelAudit.open.bind(c.ports.modelAudit);
+    c.ports.modelAudit.open = (args) => { opened++; return open(args); };
+    c.ports.protocol.countTokens = (frame, signal) => {
+      if (!duringCall) now += 5_000;
+      return count(frame, signal);
+    };
+    c.ports.model.invoke = async function* (request, signal, observer) {
+      if (!c.model.turnsConsumed) now += 5_000;
+      const result = yield* invoke(request, signal, observer);
+      if (phase === "missing-usage" && c.model.turnsConsumed === 1) {
+        result.usageIncomplete = { input: false, output: true };
+        result.usage = makeUsage(100, 0);
+      }
+      return result;
+    };
+    const spec = c.makeRunSpec("墙钟触顶", { budgetOverrides: { activeWallClockMs: 5_000 } });
+    spec.budgetPolicy.onExhausted = duringCall ? "ASK_USER" : "STOP";
+    const r = await drive(c.runtime.start(spec));
+    const before = (await c.runtime.inspect(r.id))!;
+    const usage = before.budgetUsage;
+    fact("触顶窗口 / 审计打开 / 模型 / 工具", [phase, opened, usage.modelCalls, usage.toolCalls]);
+    // A11c 删除预占前 window.remainingMs 检查，solo 会打开空审计。去掉回复采纳条件中的 expired 会提交工具批次。
+    const history = await c.ports.transcript.rebuildMessages(r.id);
+    const safe = verdict(r.terminal.reason === (duringCall ? "BUDGET_REQUIRED" : "BUDGET_EXHAUSTED") &&
+      !c.trace.byType("AttemptStarted").length &&
+      !history.some((m) => m.origin === "MODEL") &&
+      !usage.toolCalls && usage.modelCalls === Number(duringCall) && opened === usage.modelCalls,
+    "A11c " + phase + " 预算耗尽后不派发新请求、不执行工具");
+    if (!duringCall || !safe) continue;
+    if (before.budget.checkpoint) await drive(c.runtime.resume(r.id, { budgetDecision: {
+      checkpointId: before.budget.checkpoint.checkpointId, decision: "EXTEND", increments: { activeWallClockMs: 5_000 },
+    } }));
+    const after = (await c.runtime.inspect(r.id))!;
+    const missing = phase === "missing-usage";
+    fact("触顶时派发阶段 / 未确认 / 恢复关联原请求", [before.modelAttempt?.phase, usage.unconfirmedModelCalls, !!after.modelAttempt?.retryOf]);
+    // A11e 流尾把 expired 强制视为 interrupted 会虚增未确认。移除阶段选择中的 expired 则缺用量时丢失 retryOf。
+    verdict(before.modelAttempt?.phase === (missing ? "INTERRUPTED_UNKNOWN_USAGE" : "COMPLETED") &&
+      usage.unconfirmedModelCalls === Number(missing) && usage.inputTokens === 100 && usage.outputTokens === (missing ? 0 : 20) &&
+      after.status === "COMPLETED" && after.modelAttempt?.retryOf === (missing ? before.modelAttempt.invocationId : undefined) &&
+      !c.trace.byType("AttemptStarted").length && c.model.turnsConsumed === 2,
+    "A11e " + phase + " 墙钟阻止执行，按最终用量决定是否关联重试");
+  }
+
+  for (const issue of ["MODEL_STREAM_INCOMPLETE", "MODEL_INVALID_USAGE", "duplicate", "summary"] as const) {
+    const summary = issue === "summary";
+    const damaged = { text: "不应入账的残句", toolCalls: issue === "duplicate" ? [list, list] : [list] };
+    const c = fixture([...(summary ? [{ toolCalls: [{ ...list, toolCallId: "first" }] }] : []), damaged, done]);
+    const invoke = c.ports.model.invoke.bind(c.ports.model);
+    c.ports.model.invoke = async function* (request, signal, observer) {
+      const result = yield* invoke(request, signal, observer);
+      if (issue === "MODEL_STREAM_INCOMPLETE" || issue === "MODEL_INVALID_USAGE") result.replyIssue = issue;
+      return result;
+    };
+    const spec = c.makeRunSpec("取消与无效回复同时到达", { budgetOverrides: summary ? { turns: 1 } : {} });
+    spec.budgetPolicy.onExhausted = "ASK_USER";
+    let events = c.runtime.start(spec);
+    if (summary) {
+      const first = await drive(events);
+      const { checkpointId } = (await c.runtime.inspect(first.id))!.budget.checkpoint!;
+      events = c.runtime.resume(first.id, { budgetDecision: { checkpointId, decision: "SUMMARY" } });
+    }
+    let run!: RunId;
+    for await (const event of events) {
+      run = event.runId;
+      if (event.type === "ModelStreamDelta") c.runtime.cancel(run);
+    }
+    const stopped = (await c.runtime.inspect(run))!;
+    const parts = (await c.ports.transcript.rebuildMessages(run)).flatMap((m) => m.content);
+    const paired = parts.some((p) => (p.type === "tool_call" || p.type === "tool_result") && p.toolCallId === list.toolCallId);
+    fact("取消冲突 / 状态 / 无效配对", [issue, stopped.status, paired]);
+    // A11f 删除取消优先分支的 invalidReply，协议错误、重复 ID 或总结越权会覆盖用户取消。
+    verdict(stopped.status === "CANCELLED" && !paired && !JSON.stringify(parts).includes(damaged.text) &&
+      stopped.budgetUsage.modelCalls === 1 + Number(summary) && !c.trace.byType("RuntimeErrorOccurred").length &&
+      c.trace.byType("AttemptStarted").length === Number(summary),
+    "A11f " + issue + " 用户取消保留结算，不写无效调用和回执");
+  }
+
+  const partial = fixture([{ toolCalls: [list], interrupted: true }, done]);
+  const first = await drive(partial.runtime.start(partial.makeRunSpec("中断后继续")));
+  await drive(partial.runtime.resume(first.id));
+  const turns = (await partial.ports.transcript.rebuildMessages(first.id)).filter((m) => m.origin === "MODEL").map((m) => m.turn);
+  const usage = (await partial.runtime.inspect(first.id))!.budgetUsage;
+  fact("保留取消配对后续跑的轮次 / 工具计数", [turns, usage.toolCalls]);
+  // A11d 删除合成配对前的 state.turnCount 更新，恢复会再次使用第 1 轮。
+  verdict(turns.join() === "1,2" && usage.turns === 2 && !usage.toolCalls && !partial.trace.byType("AttemptStarted").length,
+    "A11d 取消后保留的工具配对独占一轮，不消耗工具次数");
+}
+
+/** 固定时钟，手持最后一笔预占。等待必须能被真实定时器或用户取消打断。 */
+async function reservationGate() {
+  section("A12 · 预占等待与释放");
+  for (const mode of ["cancel", "deadline", "total", "build"]) {
+    const c = fixture([done], { tools: selected("agenttool") });
+    let now = 10_000;
+    c.ports.clock.now = () => now;
+    let pool!: DelegationBudget;
+    const holder = asId<RunId>("run_holder");
+    const delegation = c.ports.delegation!;
+    const open = delegation.open.bind(delegation);
+    delegation.open = async (input) => {
+      const family = await open(input);
+      pool = family.pool;
+      if (!input.resume && mode !== "build") pool.reserve(holder, now);
+      return family;
+    };
+    const spec = c.makeRunSpec("争用最后一次调用", { budgetOverrides: {
+      modelCalls: 1, ...(mode === "total" ? { totalWallClockMs: 100 } : { activeWallClockMs: 100 }),
+    } });
+    spec.budgetPolicy.onExhausted = "ASK_USER";
+    if (mode === "build") {
+      c.ports.protocol.buildRequest = () => { throw new Error("模拟请求构造失败"); };
+      const failed = await drive(c.runtime.start(spec)).then(() => false, (e) => String(e).includes("模拟请求构造失败"));
+      const next = pool.reserve(holder, now);
+      fact("请求构造失败 / 后续预占结果", [failed, JSON.stringify(next)]);
+      // A12a 删除 run-loop 的 finally 释放行，未送出的请求将占住最后一次额度。
+      verdict(failed && Array.isArray(next) && !next.length && !c.model.turnsConsumed, "A12a 请求构造异常也归还预占");
+      continue;
+    }
+    let fallback = false;
+    const timer = setTimeout(() => { fallback = true; pool.release(holder); }, 1_500);
+    try {
+      let id!: RunId;
+      for await (const event of c.runtime.start(spec)) {
+        id = event.runId;
+        if (mode === "cancel" && event.type === "ContextFrameCompiled") setImmediate(() => c.runtime.cancel(id));
+      }
+      const snap = (await c.runtime.inspect(id))!;
+      fact("打断方式 / 等待兜底 / 状态 / 触顶轴", [mode, fallback, snap.status, snap.budget.checkpoint?.blocked]);
+      if (mode === "total") {
+        // 定时器已触发，墙钟仍停在起点。追加前再回拨，授权不能把新上限也算成已用。
+        const checkpoint = snap.budget.checkpoint;
+        now -= 500;
+        if (checkpoint) await drive(c.runtime.resume(id, { budgetDecision: {
+          checkpointId: checkpoint.checkpointId, decision: "EXTEND", increments: { totalWallClockMs: 5_000 },
+        } }));
+        const after = (await c.runtime.inspect(id))!;
+        const decision = after.budget.decisions[0];
+        const axis = (axes = snap.budget.axes) => axes.find((a) => a.axis === "totalWallClockMs");
+        fact("总时长 暂停 / 授权前 / 授权后 / 新限额 / 续跑", [axis()?.used, axis(decision?.before)?.used,
+          axis(decision?.after)?.used, axis(after.budget.axes)?.limit, after.status]);
+        // A12c 删除 readBudgetState 中按检查点当期限额设置下限的一行，回读即丢失触顶轴。
+        verdict(!fallback && checkpoint?.blocked.join() === "totalWallClockMs" && !snap.modelAttempt &&
+          axis()?.used === 100 && !!decision && axis(decision.before)?.used === 100 && axis(decision.after)?.used === 100 &&
+          axis(after.budget.axes)?.used === 100 && axis(after.budget.axes)?.limit === 5_100 &&
+          after.status === "COMPLETED" && c.model.turnsConsumed === 1,
+        "A12c 总墙钟触发后回读保留触顶量，回拨时追加只解除原上限");
+        continue;
+      }
+      // A12b 删除 waitForRelease 的 abort 监听，必须等到兜底释放才会退出。
+      verdict(!fallback && c.model.turnsConsumed === 0 && !snap.modelAttempt &&
+        (mode === "cancel" ? snap.status === "CANCELLED" :
+          snap.status === "BUDGET_REQUIRED" && snap.budget.checkpoint?.blocked.join() === "activeWallClockMs"),
+      "A12b " + mode + " 可打断额度等待，不把预占写成调用次数硬限");
+    } finally { clearTimeout(timer); }
+  }
+}
+
+/** 真实 SQLite 已提交 DISPATCHED，但写回执交还主循环之前，墙钟耗尽或用户取消。 */
+async function dispatchBoundary() {
+  section("A13 · 派发登记与实际请求之间的中断");
+  for (const mode of ["deadline", "cancel", "reject", "lost"] as const) {
+    // 取消组先留一笔真实中断，检查未发出的第二次登记不会抹掉首笔挂账或重试归属。
+    const retry = mode === "cancel";
+    const c = fixture(retry ? [{ ...done, interrupted: true }, done] : [done], { tools: selected("agenttool") });
+    let now = 10_000;
+    c.ports.clock.now = () => now;
+    const delegation = c.ports.delegation!;
+    const open = delegation.open.bind(delegation);
+    let pool!: DelegationBudget;
+    delegation.open = async (input) => {
+      const family = await open(input);
+      pool = family.pool;
+      return family;
+    };
+    const spec = c.makeRunSpec("登记后中断", { budgetOverrides: { modelCalls: retry ? 2 : 1, activeWallClockMs: 5_000 } });
+    spec.budgetPolicy.onExhausted = "ASK_USER";
+    const prior = retry ? await drive(c.runtime.start(spec)) : undefined;
+    const previous = prior && (await c.runtime.inspect(prior.id))!.modelAttempt;
+    const transcript = c.ports.transcript;
+    const append = transcript.append.bind(transcript);
+    let id!: RunId, dispatch = "", held = false, failed = false;
+    transcript.append = async (entry) => {
+      if (entry.meta?.undispatchedInvocationId) {
+        if (mode === "reject") throw new Error("模拟更正失败");
+        const seq = await append(entry);
+        if (mode === "lost") throw new Error("模拟更正失败");
+        if (retry) held = pool.reserve(asId<RunId>("run_competitor"), now) === "WAIT";
+        return seq;
+      }
+      const seq = await append(entry);
+      const attempt = (entry.meta?.facts as ResumableRunFacts | undefined)?.modelAttempt;
+      if (!dispatch && attempt?.phase === "DISPATCHED") {
+        id = entry.runId;
+        dispatch = attempt.invocationId;
+        if (mode === "deadline") now += 5_000;
+        else c.runtime.cancel(id);
+      }
+      return seq;
+    };
+    try {
+      await drive(prior ? c.runtime.resume(prior.id) : c.runtime.start(spec));
+    } catch (error) {
+      if (!String(error).includes("模拟更正失败")) throw error;
+      failed = true;
+    }
+    transcript.append = append;
+    const entries = await transcript.readAll(id);
+    const original = entries.some(({ meta }) => {
+      const attempt = (meta?.facts as ResumableRunFacts | undefined)?.modelAttempt;
+      return attempt?.phase === "DISPATCHED" && attempt.invocationId === dispatch;
+    });
+    const corrected = entries.some(({ meta }) => meta?.undispatchedInvocationId === dispatch);
+    const before = (await c.runtime.inspect(id))!;
+    const sent = c.model.turnsConsumed;
+    const cp = before.budget.checkpoint;
+    if (cp?.blocked.join() === "activeWallClockMs") {
+      await drive(c.runtime.resume(id, { budgetDecision: {
+        checkpointId: cp.checkpointId, decision: "EXTEND", increments: { activeWallClockMs: 5_000 },
+      } }));
+    } else if (before.status === "RUNNING" || before.status === "CANCELLED") await drive(c.runtime.resume(id));
+    const after = (await c.runtime.inspect(id))!;
+    fact("中断 / 原登记 / 更正 / 预占等待 / 已发 / 已计 / 续跑", [mode, original, corrected, held, sent,
+      before.budgetUsage.modelCalls, after.status]);
+    // A13 删掉派发登记后的中断检查，四组都会发出请求。把 pool.record 提前到更正写入前则取消组丢失预占。
+    const rejected = mode === "reject";
+    const kept = Number(rejected || retry);
+    verdict(original && corrected === !rejected && failed === (rejected || mode === "lost") && sent === Number(retry) &&
+      before.budgetUsage.modelCalls === kept && (before.budgetUsage.unconfirmedModelCalls ?? 0) === kept &&
+      before.modelAttempt?.invocationId === (rejected ? dispatch : previous?.invocationId) &&
+      (retry ? held && before.status === "CANCELLED" && after.modelAttempt?.retryOf === previous?.invocationId : true) &&
+      (mode !== "deadline" || cp?.blocked.join() === "activeWallClockMs") &&
+      (rejected ? after.budget.checkpoint?.blocked.join() === "modelCalls" : after.status === "COMPLETED") &&
+      c.model.turnsConsumed === Number(retry) + Number(!rejected),
+    "A13 " + mode + " 登记后未投递的请求按更正是否提交恢复额度，保留原登记和重试关系");
   }
 }
 
@@ -325,6 +625,37 @@ async function crashWindows() {
   // observePost 返回 undefined 后改用普通 verify 会把“未知”错当成“未执行”。
   verdict(rows.every((row) => row.join() === "RECOVERY_REQUIRED,0,0,0"),
     "X04b 云命令只写回一部分时保持未知，补齐结果并阻止后续操作");
+
+  const results = [];
+  for (const mode of ["verified", "changed", "offline", "touch", "missing"]) {
+    const name = "proof-" + mode + ".json";
+    const path = join(ws.root, name);
+    const input = { command: "fixture", outputs: name, artifact_path: name };
+    const pool = makeFakePool();
+    if (mode === "touch") writeFileSync(path, "{}");
+    pool.files.set("/home/user/workspace/" + name, Buffer.from('{"n":1}'));
+    const c = fixture([{ toolCalls: [{ name: "cloud_shell", input, toolCallId: "proof" }] }, done], {
+      approvalDecider: async () => ({ approved: true }),
+      cloudSandbox: {
+        config: { baseUrl: "http://pool.invalid", requestTimeoutMs: 1000, waitTimeoutMs: 1000, trustUploadsToPool: false },
+        fetchImpl: pool.fetchImpl,
+      },
+    });
+    const completed = mode === "verified" || mode === "changed";
+    const id = await stopAt(c.runtime.start(c.makeRunSpec("断网输出核验")), completed ? "AttemptCompleted" : "AttemptStarted");
+    if (mode === "offline" || mode === "changed") writeFileSync(path, '{"n":2}');
+    if (mode === "touch") utimesSync(path, 0, 0);
+    const requests = pool.calls.length;
+    const resumed = await drive(c.runtime.resume(id));
+    const registered = await c.ports.artifacts.listByRun(id);
+    results.push([mode, resumed.outcome?.kind ?? resumed.terminal.reason, registered.length, pool.calls.length - requests].join());
+  }
+  fact("云恢复 / 结算 / 登记数 / 重放请求", results);
+  // X04c 去掉写回回执的持久化，真实写回将无法认领。仅按文件时间或大小认领则会接收离线改动。
+  verdict(results[0] === "verified,SUCCESS,1,0" && results.slice(1, 4).every((r) => r.endsWith(",RECOVERY_REQUIRED,0,0")),
+    "X04c 只认领有完整回执且内容相符的输出，不重放，不把离线新建或仅改时间当成交付");
+  // X04d observe 忽略按调用增加的核验义务会得到 SUCCESS。
+  verdict(results[4] === "missing,COMPLETED_WITH_LIMITS,0,0", "X04d 声明交付却没有写回时，恢复保留必需缺口");
 }
 
 async function recovery() {
@@ -550,6 +881,9 @@ async function boundaries() {
 await runVerify(async () => {
   banner("Runtime 回归", "首轮、恢复和失败的可见事实是否一致");
   await streams();
+  await interrupts();
+  await reservationGate();
+  await dispatchBoundary();
   await frozen();
   await invocationBoundary();
   await crashWindows();

@@ -84,7 +84,7 @@ export class Conversations {
     if (patch.archived && !["COMPLETED", "FAILED", "CANCELLED"].includes(item.status)) {
       throw new ConversationConflict("请先处理进行中或待核实的任务，再归档对话。");
     }
-    const { title, archived } = { ...item, ...patch };
+    const { title, archived } = { ...item, ...this.edits.get(id), ...patch };
     const next = new Map(this.edits).set(id, { title, archived });
     if (this.file) {
       const temp = this.file + "." + randomUUID();

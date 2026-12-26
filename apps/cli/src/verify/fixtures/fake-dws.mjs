@@ -58,7 +58,7 @@ else {
     if (!argv.includes("--all") || arg("--status") !== "false") process.exit(3);
     if (control.mode === "retry-read" && !state.retried) {
       writeFileSync(join(root, "state"), JSON.stringify({ ...state, retried: true }));
-      console.error(JSON.stringify({ error: { retryable: true, retry_after_seconds: 0.2 } }));
+      console.error(JSON.stringify({ error: { retryable: true, retry_after_seconds: 0.2, next_retry_at: null } }));
       process.exit(1);
     }
     const todos = state.todos ?? [];

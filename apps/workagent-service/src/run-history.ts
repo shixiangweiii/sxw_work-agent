@@ -15,7 +15,7 @@ import { projectTimeline, projectTurns } from "./projection.js";
 import { loadTraceEvents, loadTraceOutcome } from "./trace-window.js";
 import type { LiveRun, RunHostOptions } from "./run-host.js";
 
-type Recent = Pick<LiveRun, "events" | "segmentActive" | "outcome" | "recoveryItems" | "error" | "traceWarning">;
+type Recent = Pick<LiveRun, "events" | "hasFullHistory" | "segmentActive" | "outcome" | "recoveryItems" | "error" | "traceWarning">;
 
 export class RunHistory {
   constructor(
@@ -110,10 +110,8 @@ export class RunHistory {
       jobs: snapshot.jobs,
       snapshot: {
         turnCount: snapshot.turnCount,
-        consecutiveFailures: snapshot.consecutiveFailures,
         messageCount: snapshot.messageCount,
         budgetUsage: snapshot.budgetUsage,
-        resumeBranchCounts: snapshot.resumeBranchCounts,
         unmetCauseCounts: snapshot.unmetCauseCounts,
       },
       // 限额已含批准的追加，不得用原始 RunSpec 覆盖。冻结值另列用于审计。
@@ -190,8 +188,7 @@ export class RunHistory {
     for (const row of await this.source.runtime.children(parentId)) {
       if (row.workspaceId !== workspaceId) continue;
       const { runId } = row;
-      const entries = await (transcript.readForInspection?.(runId) ?? transcript.readAll(runId));
-      const facts = readRunFacts(entries);
+      const facts = await transcript.readRunSummary(runId);
       if (!facts) continue;
       const preview = row.task.trim().replace(/\s+/gu, " ");
       const item = collected.find((entry) => entry.agentId === runId);
@@ -376,12 +373,15 @@ export class RunHistory {
 
   eventsFor(runId: string, since = 0, tail?: number): RunEvent[] {
     const merged = new Map<number, RunEvent>();
-    const live = this.runs.get(runId)?.events ?? [];
-    // 内存窗口足够覆盖游标时，实时 UI 可直接取尾段。重启后或更早的请求回到 JSONL。
-    if (!this.runs.get(runId)?.segmentActive || !live.length || !since || live[0]!.sequence > since) {
-      const events = this.readTrace(runId, (path) => loadTraceEvents(path, since, tail), []);
-      for (const e of events) merged.set(e.sequence, e);
+    const record = this.runs.get(runId);
+    const live = record?.events ?? [];
+    if (record?.segmentActive && (record.hasFullHistory || (live.length && since >= live[0]!.sequence))) {
+      const events = live.filter((event) => event.sequence > since);
+      return tail ? events.slice(-tail) : events;
     }
+    // 内存窗口足够覆盖游标时，实时 UI 可直接取尾段。重启后或更早的请求回到 JSONL。
+    const events = this.readTrace(runId, (path) => loadTraceEvents(path, since, tail), []);
+    for (const e of events) merged.set(e.sequence, e);
     for (const e of live) if (e.sequence > since) merged.set(e.sequence, e);
     const result = [...merged.values()].sort((a, b) => a.sequence - b.sequence);
     return tail ? result.slice(-tail) : result;

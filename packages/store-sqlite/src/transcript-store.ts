@@ -23,7 +23,7 @@ import {
   type TranscriptEntryKind,
   type TranscriptStorePort,
 } from "@workagent/harness-runtime";
-import { inTransaction, type Db } from "./db.js";
+import { inTransaction, WorkspaceDb, type Db } from "./db.js";
 import { FactsWriter, restoreFacts } from "./facts-codec.js";
 
 interface Row {
@@ -36,10 +36,11 @@ interface Row {
 
 // 一个进程可能重建 Web 服务但不退出，同 PID 的旧连接若已关闭，不再占有执行权。
 const localOwners = new Map<string, Db>();
-type SegmentOwner = { pid: number; token: string; released?: true };
+type SegmentOwner = { pid: number; token: string; released?: true; fileLock?: boolean };
 
-function ownerAlive(owner: SegmentOwner): boolean {
+function ownerAlive(db: Db, owner: SegmentOwner): boolean {
   if (owner.released) return false;
+  if (owner.fileLock && db instanceof WorkspaceDb) return db.held(owner.token);
   if (owner.pid === process.pid) return localOwners.get(owner.token)?.isOpen === true;
   try {
     // 信号 0 只查进程是否存在；永不因审批耗时长而抢走仍在使用的执行权。
@@ -51,6 +52,7 @@ function ownerAlive(owner: SegmentOwner): boolean {
 }
 
 export class SqliteTranscriptStore implements TranscriptStorePort {
+  private readonly ranges = new Map<RunId, { next: number; end: number }>();
   private readonly factsWriter = new FactsWriter();
   constructor(private readonly db: Db, private readonly captureFiles?: () => string) {}
 
@@ -74,12 +76,20 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
    *   - `MAX(transcript_entries.sequence)`：库被外部改过时的兜底；
    *   - `atLeast`：调用方（resume）拿到的更高的已知下界。
    */
-  async nextSequence(runId: RunId, atLeast = 0): Promise<number> {
-    return inTransaction(this.db, () => this.allocate(runId, atLeast));
+  async nextSequence(runId: RunId, atLeast = 0, streaming = false): Promise<number> {
+    // 同一执行段独占 Run。流式增量先预留整段，重启只会跳号。插话、写消息或切段立即废弃余号。
+    const range = this.ranges.get(runId);
+    if (streaming && range && atLeast === range.next - 1 && range.next <= range.end) return range.next++;
+    const count = streaming ? 64 : 1;
+    const first = inTransaction(this.db, () => this.allocate(runId, atLeast, count));
+    if (streaming) this.ranges.set(runId, { next: first + 1, end: first + count - 1 });
+    return first;
   }
 
   /** 调用方已打开事务，一次为整组记录预留连续序号。 */
   private allocate(runId: RunId, atLeast = 0, count = 1): number {
+    const range = this.ranges.get(runId);
+    this.ranges.delete(runId);
     const key = String(runId);
     const cur = this.db
       .prepare("SELECT high_water FROM sequence_counters WHERE run_id = ?")
@@ -87,7 +97,9 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
     const onDisk = this.db
       .prepare("SELECT MAX(sequence) AS m FROM transcript_entries WHERE run_id = ?")
       .get(key) as { m: number | null } | undefined;
-    const next = Math.max(Number(cur?.high_water ?? 0), Number(onDisk?.m ?? 0), atLeast) + 1;
+    // 同一持有者正常结束流时可归还未发出的尾号。崩溃或高水位已变化则只向前跳。
+    const used = range && cur?.high_water === range.end ? range.next - 1 : cur?.high_water ?? 0;
+    const next = Math.max(used, Number(onDisk?.m ?? 0), atLeast) + 1;
 
     this.db
       .prepare(
@@ -118,19 +130,34 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
     insertRun?: () => void,
   ) {
     const owner: SegmentOwner = { pid: process.pid, token: randomUUID() };
-    const sequence = this.writeEntry({ ...entry, meta: { ...entry.meta, budgetOwner: owner } }, true, insertRun);
-    localOwners.set(owner.token, this.db);
+    const lockDb = this.db instanceof WorkspaceDb && this.db.location() ? this.db : undefined;
+    if (lockDb) {
+      lockDb.hold(owner.token);
+      owner.fileLock = true;
+    }
+    let sequence: number;
+    try {
+      sequence = this.writeEntry({ ...entry, meta: { ...entry.meta, budgetOwner: owner } }, true, insertRun);
+    } catch (error) {
+      lockDb?.release(owner.token);
+      throw error;
+    }
+    if (!lockDb) localOwners.set(owner.token, this.db);
+    let released = false;
     return {
       sequence,
       release: async (now: number) => {
+        if (released) return;
+        released = true;
         try {
-          if (this.db.isOpen && localOwners.has(owner.token)) {
+          if (this.db.isOpen) {
             this.writeEntry({
               runId: entry.runId, kind: "RUN_META", createdAt: now,
               meta: { metaKind: "BUDGET_SEGMENT_RELEASED", budgetOwner: { ...owner, released: true } },
             });
           }
         } finally {
+          lockDb?.release(owner.token);
           localOwners.delete(owner.token);
         }
       },
@@ -173,6 +200,11 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
       }
       const lastSequence = sequence + count - 1;
       if (!pairedFacts) return lastSequence;
+      if (entry.withdrawArtifacts?.length) {
+        // 只有成功认领者可以更新本 Run 的登记。后续写入事实失败时，旧登记和检查点同时保留。
+        const withdraw = this.db.prepare("UPDATE artifacts SET verified = 0, verify_detail = ? WHERE run_id = ? AND artifact_id = ?");
+        for (const { artifactId, detail } of entry.withdrawArtifacts) withdraw.run(detail, runId, artifactId);
+      }
       committed = this.insert(makeRunFactsEntry(runId, { ...pairedFacts, lastSequence }, createdAt), lastSequence);
       return lastSequence;
     };
@@ -184,10 +216,10 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
   private assertIdle(runId: RunId) {
     const row = this.db.prepare(
       `SELECT json_extract(payload_json, '$.meta.budgetOwner') AS owner
-         FROM transcript_entries WHERE run_id = ? AND json_type(payload_json, '$.meta.budgetOwner') = 'object'
+         FROM transcript_entries WHERE run_id = ? AND kind IN ('MESSAGE','RUN_META') AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.meta.budgetOwner') END = 'object'
          ORDER BY sequence DESC LIMIT 1`,
     ).get(runId) as { owner: string } | undefined;
-    if (row && ownerAlive(JSON.parse(row.owner))) {
+    if (row && ownerAlive(this.db, JSON.parse(row.owner))) {
       throw new BudgetDecisionConflict("任务仍有执行者，请勿重复恢复");
     }
   }
@@ -230,6 +262,19 @@ export class SqliteTranscriptStore implements TranscriptStorePort {
 
   async rebuildMessages(runId: RunId): Promise<ContextMessage[]> {
     return rebuildFromEntries(await this.readAll(runId));
+  }
+
+  async readRunSummary(runId: RunId) {
+    // facts-codec 只增量编码核验数组。用量和终态完整保留，倒读最新一行即可。
+    const row = this.db.prepare(
+      `SELECT run_id, sequence, kind, payload_json, created_at FROM transcript_entries
+       WHERE run_id = ? AND kind = 'RUN_META' AND json_extract(payload_json, '$.meta.metaKind') = 'RUN_FACTS'
+       ORDER BY sequence DESC LIMIT 1`,
+    ).get(runId) as unknown as Row | undefined;
+    if (!row) return;
+    const facts = readRunFacts([toEntry(row)]);
+    if (!facts?.budgetUsage) throw new Error("任务缺少已提交的用量。");
+    return { budgetUsage: facts.budgetUsage, finalOutcome: facts.finalOutcome };
   }
 
   async readAll(runId: RunId): Promise<TranscriptEntry[]> {
