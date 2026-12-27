@@ -102,17 +102,21 @@ API 将 `thinkingEffort` 放在 `modelSelection` 内。端点能力声明中的 
 
 ### 原生 Agent Skills
 
-CLI 和 Web 共用 [Agent Skills 标准格式](https://agentskills.io/specification)。先审阅准备启用的目录，然后用 `--skills-dir` 指定一个包含技能子目录的目录。相对路径从启动进程的当前目录解析。默认关闭，不自动信任新打开的项目。以下示例使用仓库里的[周报技能](examples/skills/weekly-brief/SKILL.md)。
+CLI 和 Web 共用 [Agent Skills 标准格式](https://agentskills.io/specification)。技能默认关闭。先审阅技能包，再用 `--skills-dir` 指定包含它们的目录。相对路径从启动进程的当前目录解析。仓库提供[周报](examples/skills/weekly-brief/SKILL.md)和[日志排查](examples/skills/log-investigation/SKILL.md)两个示例。
 
 ```bash
 npm run ui -- --skills-dir ./examples/skills
-npm run dev -- --skills-dir ./examples/skills --task '$weekly-brief 本周完成了导入功能，性能测试还在进行，周一复测。'
+npm run dev -- --skills-dir ./examples/skills --task '/weekly-brief 本周完成了导入功能，性能测试还在进行，周一复测。'
+npm run dev -- --skills-dir ./examples/skills --task '/log-investigation /weekly-brief 分析本周日志，把查证的异常和待确认事项写进周报。'
 npm run dev -- --skills-dir ./examples/skills --task '请写周报。本周交付了首版月度报表，下周收集反馈。'
 ```
 
-- **自己指定**。在任务或追问开头用空白分隔的 `$名称`，可连续指定多个。终端用单引号保护 `$`。工作台选择「＋ → 选择技能」，白盒可从下拉列表插入。未知名称会提示错误。执行中的插话只补充任务，不解析点名语法。
+- **自己指定**。在新任务或追问开头写 `/技能名`，多个名称用空格或换行分隔。同一次执行在首轮按点名顺序加载所有技能，重复名称只取第一次。仍可混用 `$名称`，终端中用单引号保护 `$`。未启用技能目录或有名称找不到时，斜杠命令会在调用模型前报错。
+- **工作台补全**。输入 `/` 后继续输入名称筛选，用鼠标点击，或用 ↑ ↓ 选择、Enter 或 Tab 补全、Esc 收起。再输入 `/` 可继续选。也可用「＋ → 选择技能」或白盒下拉列表。
+- **与目标组合**。把 `/goal` 放在最前面，例如 `/goal /log-investigation /weekly-brief 核对日志中的失败次数，生成周报并逐条标注来源`。技能名计入目标的 4000 字符上限，后面仍需写明目标。同名技能用 `$goal`。
+- **正文与路径**。从第一个非点名词开始，后面的斜杠都属于正文。多段路径如 `/tmp/report.md` 不触发命令，单段路径如 `/tmp` 请写成「检查 /tmp」。运行中的插话不解析点名语法。
 - **用已授权路径点名**。在任务正文中顶格单独写一行 `使用技能：/绝对路径/技能名/SKILL.md`。只有与 `--skills-dir` 所加载有效包精确匹配时才会激活。普通正文引用、围栏内示例和未登记路径仍按文本处理。检查界面“已激活技能”或 Trace 的 `ContextFrameCompiled.skills` 确认，避免把读文件误作技能激活。
-- **日志排查**。运行 `npm run ui -- --skills-dir ./examples/skills`，在任务开头指定 `$log-investigation`。示例包含[覆盖范围与计数下界的离线统计](examples/skills/log-investigation/SKILL.md)。它不提供生产账户或 SLS 接入。要配合自己的查询技能，将两个已审阅的干净包放在同一个专用技能根目录。查询输出写到工作区，避免污染版本摘要或将历史数据带入技能目录。
+- **日志排查**。在任务开头指定 `/log-investigation`。示例包含[覆盖范围与计数下界的离线统计](examples/skills/log-investigation/SKILL.md)。它不提供生产账户或 SLS 接入。要配合自己的查询技能，将两个已审阅的干净包放在同一个专用技能根目录。查询输出写到工作区，避免污染版本摘要或将历史数据带入技能目录。
 - **让模型选择**。模型先看到名称、描述和工具签名，匹配时调用 `activate_skill`。显式点名在第一帧就加载正文。配套文件按清单通过 `read_skill_resource` 读取。脚本只作为资源提供，执行前要检查内容，物化与执行沿用现有工具、审批模式和沙箱。实验字段 `allowed-tools` 不授予权限。
 - **查看记录**。工作台显示已激活技能和来源。白盒逐轮模型调用可查版本摘要，Trace 的 `ContextFrameCompiled.skills` 记录可用及已激活版本。任务内去重，压缩后保留已激活指导，追问新开 Run 后重新选择。切换项目不会把技能带到其他项目，会后跟进预设不提供技能。
 - **恢复执行**。沿用启动工作区和同一个 `--skills-dir`。恢复前核对完整目录快照，包括未激活技能、脚本和资源。发生变化时恢复原文件或重启并新建任务。编辑技能后需重启常驻服务。
@@ -533,7 +537,7 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:tools` | 边界破了，或工具声明与实现对不上 |
 | `verify:subagents` | 子任务阻塞父流程、上下文串线、材料越权、取消失效、成本漏记或强杀后重复派生 |
 | `verify:subagent-ui` | 子任务挤占前台、混入续聊、跨任务读取审计或无法查看独立记录 |
-| `verify:skills` | 技能目录、披露层次、激活轨迹、资源边界或恢复版本不一致 |
+| `verify:skills` | 单技能或多技能点名、技能目录、披露层次、激活轨迹、资源边界或恢复版本不一致 |
 | `verify:shell` | `run_shell` 的两道闸门破了（只读判定放宽 / 沙箱失效） |
 | `verify:artifact` | 大结果外置取不回来，或产物验不出真假 |
 | `verify:progress` | 在途进展延迟到结算、长任务被误杀、原地打转叫不停、人机通道不通 |

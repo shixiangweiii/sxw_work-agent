@@ -119,7 +119,7 @@ async function until<T>(check: () => Promise<T | undefined>): Promise<T> {
 async function verifyEntrypoints(canary: string) {
   const root = ws.root;
   const repo = fileURLToPath(new URL("../../../../", import.meta.url));
-  for (const dir of ["apps/cli/src", "apps/workagent-service/src", "cases/meeting-actions/src"]) {
+  for (const dir of ["apps/cli/src", "apps/skill-commands.ts", "apps/workagent-service/src", "cases/meeting-actions/src"]) {
     cpSync(join(repo, dir), join(root, dir), { recursive: true });
   }
   symlinkSync(join(repo, "node_modules"), join(root, "node_modules"));

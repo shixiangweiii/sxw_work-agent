@@ -187,6 +187,25 @@ h1 {
   min-height: 38px; max-height: min(29dvh, 225px); caret-color: var(--accent);
 }
 .composer textarea::placeholder { color: var(--faint); }
+.skill-options {
+  max-height: min(26dvh, 204px); overflow-y: auto; overscroll-behavior: contain;
+  border-bottom: 1px solid var(--line); padding-bottom: 7px; margin: -6px 0 9px;
+}
+/* 首页居中布局。候选独立浮在输入框上方，失焦收起时按钮不会在按下和松开之间移位。 */
+.home .composer { position: relative; }
+.home .skill-options {
+  position: absolute; bottom: calc(100% + 6px); inset-inline: 0; z-index: 1;
+  max-height: 144px; margin: 0; padding: 5px; border: 1px solid var(--line); border-radius: 13px;
+  background: var(--surface); box-shadow: var(--shadow);
+}
+.skill-options button {
+  display: flex; align-items: center; gap: 12px; width: 100%; border-radius: 9px;
+  padding: 9px; font-size: 13px; text-align: left; color: var(--muted);
+}
+.skill-options strong { max-width: 55%; flex-shrink: 0; font-weight: 500; color: var(--text); }
+.skill-options button:hover { background: var(--soft); }
+.skill-options [aria-selected="true"] { background: var(--tint); }
+.skill-options [aria-selected="true"] strong { color: var(--accent); }
 .goal-hint {
   display: flex; gap: 9px; align-items: center; margin: -4px 0 10px;
   border-radius: 11px; padding: 6px 8px 6px 12px; font-size: 13px;
@@ -318,6 +337,7 @@ h1 {
   .atlas-mark { width: 135px; margin-bottom: 4px; }
   h1 { font-size: 24px; margin-bottom: 16px; }
   .home { padding-block: 12px; }
+  .home .skill-options { max-height: min(26dvh, 100px); }
   .suggestions { padding-top: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {

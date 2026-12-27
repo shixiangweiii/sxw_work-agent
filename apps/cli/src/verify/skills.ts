@@ -181,6 +181,42 @@ async function web() {
     verdict(ordinary.task === examples && !ordinary.turns[0]?.frame?.skills?.active.length &&
       !ordinaryRequest.includes(body) && ordinaryRequest.includes(manifest),
     "B5 示例代码、普通路径引用、同名外部包、穿越路径和资源文件均不激活，任务原文保留");
+
+    const single = await submit("/brief 汇总周报，正文里提到 /edit");
+    const singleWire = JSON.stringify(provider.messageBodies.at(-1));
+    const multi = "/edit\t$brief\n$edit /edit 汇总并复核";
+    const combined = await submit(multi, single.conversationId);
+    const combinedWire = JSON.stringify(provider.messageBodies.at(-1));
+    const activeNames = [single, combined].map((run) =>
+      run.turns[0]?.frame?.skills?.active.map((s) => s.name + "/" + s.source));
+    fact("斜杠点名 / 追问首帧", JSON.stringify(activeNames));
+    // B7 将 skillPrefix 的 $ 分支加上 !names.length，第二个仅用 $ 点名的技能就会丢失。
+    verdict(isDeepStrictEqual(activeNames, [["brief/user"], ["edit/user", "brief/user"]]) &&
+      once(singleWire, body) && !singleWire.includes(second) && combined.task === multi &&
+      once(combinedWire, second) && once(combinedWire, body) && combinedWire.indexOf(second) < combinedWire.indexOf(body) &&
+      !combinedWire.includes(secret) && !combinedWire.includes(data),
+    "B7 单技能只认任务开头，多技能追问按首次点名顺序加载，混用 $ 和 / 也仅注入一次");
+    const path = "/brief/notes.md /edit 请核对这段示例";
+    const fileTask = await submit(path);
+    const before = provider.messageBodies.length;
+    const invalid = await http("/api/runs", { task: "/brief /missing 汇总" });
+    fact("路径任务的激活数 / 混入未知技能的提交状态", [fileTask.turns[0]?.frame?.skills?.active.length, invalid.status]);
+    // B8 将 skillPrefix 的 while 改为只识别 $，混入未知名称的命令会被当作普通任务接受。
+    verdict(fileTask.task === path && fileTask.turns[0]?.frame?.skills?.active.length === 0 &&
+      invalid.status === 400 && provider.messageBodies.length === before,
+    "B8 文件路径不触发命令，多个点名中有未知技能时整次拒绝，不调用模型");
+    const noGoal = await http("/api/runs", { task: "/goal /brief /edit" });
+    const reserved = await http("/api/runs", { task: "/goal /brief status" });
+    fact("仅点名 / 点名后管理命令", [noGoal.status, reserved.status]);
+    // B9 将 goalObjective 中的 rest 改回未解析的 objective，点名就会被误作有效目标。
+    verdict(noGoal.status === 400 && reserved.status === 400 && provider.messageBodies.length === before,
+    "B9 在 /goal 后点名仍需填写实际目标，不能用技能前缀绕过管理命令检查");
+    const sample = await submit(`/edit ~~~text\n使用技能：${manifest}\n~~~\n解释示例`);
+    const sampleActive = sample.turns[0]?.frame?.skills?.active.map((s) => s.name);
+    fact("紧接点名的围栏示例 / 已激活", sampleActive);
+    // B11 把 manifestSelections 的输入改回整段 task，首行围栏就会被 /edit 遮住。
+    verdict(sampleActive?.join() === "edit" && !JSON.stringify(provider.messageBodies.at(-1)).includes(body),
+      "B11 点名后紧接的代码围栏仍能隔离路径示例，不额外加载技能");
     const other = await http<{ workspace: UiWorkspace }>("/api/workspaces", { path: join(ws.root, "other") });
     const moved = await http("/api/workspaces/" + other.data.workspace.id + "/activate", {});
     await submit(task);
@@ -188,6 +224,16 @@ async function web() {
     verdict(moved.status === 200 && !service.host.info().skills &&
       !/activate_skill|read_skill_resource|选择标记/.test(JSON.stringify(provider.messageBodies.at(-1))),
     "B6 其他工作区没有继承目录、技能工具或模型提示");
+    const disabled = await http<{ error?: string }>("/api/runs", { task: "/brief 在新项目继续" });
+    fact("未启用目录时的点名", [disabled.status, disabled.data.error]);
+    // B10 删除 taskInput 对无目录时 names.length 的拒绝，服务会在新工作区创建第二次执行。
+    verdict(disabled.status === 400 && !!disabled.data.error?.includes("--skills-dir") &&
+      (await service.host.listRuns()).length === 1, "B10 未启用技能目录时提示启动参数，不静默执行无技能任务");
+    const literal = await submit("/goal $100");
+    fact("未启用技能时的金额目标", literal.goal?.objective);
+    // B12 让 goalObjective 无条件剥离 $ 前缀，$100 就会被拒为空目标。
+    verdict(literal.goal?.objective === "$100" && !literal.turns[0]?.frame?.skills,
+      "B12 未启用技能时保留以美元符号开头的目标原文");
   } finally {
     await service.close();
     await closeServer(provider.server);

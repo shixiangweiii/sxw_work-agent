@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium, type Page } from "playwright";
 import { startService, type RunningService } from "../../../workagent-service/src/server.js";
+import { prepareSkills } from "../compose.js";
+import { REPO_ROOT } from "../paths.js";
 import { webCommand } from "./fixtures/web-command.js";
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
 import { banner, fact, runVerify, ScriptedModelPort, section, tempWorkspace, verdict, type ScriptedTurn } from "./harness.js";
@@ -20,14 +22,14 @@ const answer = (text: string): ScriptedTurn => ({ text, toolCalls: [] });
 type Body = { tools: { name: string }[]; messages: { content: { type: string; content?: string; tool_use_id?: string }[] }[] };
 const hasGoalTool = (body: Body) => body.tools.some((t) => t.name === "update_goal");
 
-function boot(model: ScriptedModelPort) {
+async function boot(model: ScriptedModelPort) {
   return startService({
     workspaceRoot: root, registryFile: join(workspace.root, "workspaces.json"),
     endpoint: "bailian", approvalMode: "DEFAULT",
     modelCatalog: loopbackModelCatalog(workspace.root, "bailian", {
       bailian: "http://127.0.0.1:1", deepseek: "http://127.0.0.1:1",
     }),
-    composeOverrides: { modelPortOverride: model },
+    composeOverrides: { modelPortOverride: model, skillsCatalog: await prepareSkills(join(REPO_ROOT, "examples/skills")) },
   });
 }
 
@@ -87,6 +89,17 @@ async function exercise(page: Page) {
     if (!verdict(empty && reserved && restored === "resume" && rejected.join() === "400,400" &&
       (await service.host.listRuns()).length === 0 && first.turnsConsumed === 0,
       "空目标与管理命令禁发，取消保留正文，绕过界面直接提交空或超长目标均不产生执行")) return;
+
+    const manifest = "使用技能：" + join(REPO_ROOT, "examples/skills/log-investigation/SKILL.md");
+    await input.fill("/goal " + manifest + "\n" + objective);
+    await button("快捷任务和执行预算").click();
+    await button("选择技能").click();
+    await page.getByRole("dialog").getByRole("button", { name: /weekly-brief/ }).click();
+    const draft = await input.inputValue();
+    fact("插入技能后草稿的首行", draft.split("\n")[0]);
+    // A2 去掉插入时对独立路径行的换行保护，清单会变成行内文字。
+    verdict(draft === "/goal /weekly-brief\n" + manifest + "\n" + objective,
+      "A2 从菜单添加技能保留原有顶格路径点名、目标和多行正文");
 
     section("B. 计划未完成时连续三次早停");
     await input.fill(objective);
@@ -174,8 +187,15 @@ async function exercise(page: Page) {
       !hasGoalTool(next.requestBodies.at(-1) as Body) && await article.getByTestId("run-goal").count() === 0 &&
       await card.count() === 1, "普通追问保留前次结果，不继承目标、专用工具或自动续跑");
 
-    section("F. 未达成目标的追问");
-    await input.fill("/goal 取得附件并核实内容");
+    section("F. 用多个技能追问，核对未达成目标的历史");
+    await input.fill("/goal /");
+    const skills = page.getByRole("listbox", { name: "技能" });
+    await skills.getByRole("option", { name: /\/weekly-brief/ }).click();
+    await page.keyboard.type("/lo");
+    await skills.getByRole("option", { name: /\/log-investigation/ }).waitFor();
+    await input.press("Enter");
+    const tail = "/weekly-brief 取得附件并核实内容";
+    await page.keyboard.insertText(tail);
     const attempt = await send();
     const unmet = await settled(service, attempt.runId);
     await page.locator('[data-testid="run-goal"][data-status="UNMET"]').waitFor();
@@ -187,6 +207,12 @@ async function exercise(page: Page) {
     verdict(unmet.goal?.status === "UNMET" && !!excerpt?.startsWith("目标未达成") &&
       excerpt.includes("取得附件") && JSON.stringify(next.requestBodies.at(-1)).includes("目标未达成"),
     "F1 即使上次模型自称完成，追问仍能看到目标未达成和实际缺口");
+    const active = unmet.turns[0]?.frame?.skills?.active;
+    fact("追问目标 / 首帧激活", [unmet.goal?.objective, active?.map((s) => s.name + "/" + s.source)]);
+    // F2 将 compose.ts 的 new Set(names) 改为只取第一项，仍有未达成回执，但首帧少了第二个技能。
+    verdict(unmet.goal?.objective === "/weekly-brief /log-investigation " + tail &&
+      active?.map((s) => s.name).join() === "weekly-brief,log-investigation" && active.every((s) => s.source === "user"),
+    "F2 目标追问中鼠标和键盘可连续补全，手写重复名称后仍按点名顺序各激活一次");
   } finally {
     await service.close();
   }

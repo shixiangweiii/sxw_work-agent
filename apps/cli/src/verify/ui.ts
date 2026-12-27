@@ -743,9 +743,15 @@ async function main(): Promise<void> {
     "8", "apps/workagent-ui/src/__coupling_canary.tsx",
     'import type { RunHost } from "../../workagent-service/src/run-host.js";\n',
   );
-  fact("工作台注入", [reactInjection.hit, relativeImport.hit].join(" / "));
+  const adjacentImport = injectionTest(
+    "8", "apps/workagent-ui/src/__coupling_canary.tsx",
+    'import { compose } from "./cli/src/compose.js";\n',
+  );
+  fact("工作台注入", [reactInjection.hit, relativeImport.hit, adjacentImport.hit].join(" / "));
   // 反例：从第 10 条扫描范围去掉 src，检查器仍受保护但 TSX 注入会漏报。
-  verdict(!!reactInjection.hit && !!relativeImport.hit, "工作台源码的 HTML 直写和相对路径引入 Service 均会翻红");
+  // 第 8 条若只允许匹配 ../，共享模块以 ./cli/ 引入后端会漏报。
+  verdict(!!reactInjection.hit && !!relativeImport.hit && !!adjacentImport.hit,
+    "工作台源码的 HTML 直写以及跨级或同级相对路径引入后端均会翻红");
 
   const inj9 = injectionTest(
     "9",

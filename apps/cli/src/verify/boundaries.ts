@@ -117,8 +117,8 @@ export const BOUNDARIES: Boundary[] = [
     // 所以要连同原始 TSX、依赖清单和共享线上契约一起检查。
     id: "8",
     desc: "★阶段 4：UI 不得依赖任何后端模块",
-    pattern: "@workagent/|[.][.]/([.][.]/)*(workagent-service|cli|packages|adapters|tools|cases)/",
-    paths: ["apps/workagent-ui", "apps/web-api.ts"],
+    pattern: "@workagent/|[.][.]?/([.][.]/)*(workagent-service|cli|packages|adapters|tools|cases)/",
+    paths: ["apps/workagent-ui", "apps/web-api.ts", "apps/skill-commands.ts"],
     allowed: [],
     // 【定】只放行本包自己的包名声明**那一行**，不是整个 package.json ——
     // 往同一个文件里加一个依赖仍然要翻红（用 allowed 就做不到这件事）。

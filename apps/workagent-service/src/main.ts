@@ -11,6 +11,7 @@
  */
 
 import { resolve } from "node:path";
+import { skillCommand } from "../../skill-commands.js";
 import { parseApprovalMode, parseBudgetFlags, parseSandboxArg } from "../../cli/src/execution-policy.js";
 import { parseEndpointArg } from "../../cli/src/endpoints.js";
 import {
@@ -40,7 +41,7 @@ const serviceFlags = {
     "Web 入口不接受 --computer-allow-browsers：审批卡显示在浏览器里。需要 GUI 操作浏览器请用 CLI 入口（npm run dev），见 ADR-0015。",
   ]]),
   help: "  --approval confirm|default|auto   审批档位（默认 default，界面上可随时改）\n" +
-    "  --skills-dir <目录>               仅在启动工作区使用已审阅的技能\n" +
+    "  --skills-dir <目录>               仅在启动工作区使用已审阅的技能，任务开头可写 /名称1 /名称2\n" +
     "  --sandbox  on|off                 执行特权（默认 on，运行中不可改）\n" +
     "  --computer off|view|control       本机屏幕（默认 off；ADR-0013）\n" +
     "  --computer-apps A,B               允许截图 / 操作的应用（名字或 bundle id）\n" +
@@ -182,7 +183,7 @@ async function main(): Promise<void> {
       console.log(`profile   : ${info.profileId}`);
       console.log(`model     : ${info.modelId}`);
       console.log(`工具      : ${info.toolNames.length} 个，固定开销起步价 ≈ ${info.fixedOverheadTokens} token`);
-      if (info.skills) console.log("技能      : " + info.skills.map((s) => "$" + s.name).join(" "));
+      if (info.skills) console.log("技能      : " + info.skills.map((s) => skillCommand(s.name)).join(" "));
       // 【定】档位与 CLI 一样要打出来，且用同一个 `describeModes()`。
       // 一次对用户可见的边界让渡而不打印，等于没通知。
       console.log(`modes     : ${info.approvalMode}`);

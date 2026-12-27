@@ -4,6 +4,7 @@ import {
   BookOpen, NotebookPen, Plus, Search, ShieldCheck, ShieldQuestion, Square, Target, X, Zap,
 } from "lucide-react";
 import type { UiThinkingEffort, UiConversation, UiRunDetail, UiServiceInfo, UiStateResponse } from "../../web-api.js";
+import { skillCommand, skillPrefix } from "../../skill-commands.js";
 import { Menu, Modal } from "./controls.js";
 import { BudgetForm, BudgetMenu, LongWarning, type BudgetChoice } from "./BudgetControls.js";
 import { api, errorText, runPath } from "./api.js";
@@ -17,10 +18,11 @@ const suggestions = [
 
 const effortLabels = { off: "关闭", low: "低", high: "高", max: "最大" };
 
-function goalHint(objective: string, live: boolean) {
+function goalHint(objective: string, live: boolean, skillsEnabled: boolean) {
   if (live) return "无法通过插话设置目标，请在新任务或下一次追问中使用 /goal。";
-  if (!objective) return "请写下目标和验收条件，例如「整理待办并核对每一条的来源」。";
-  if (/^(?:pause|resume|clear|status|edit(?:\s.*)?)$/isu.test(objective)) {
+  const { rest } = skillPrefix(objective, skillsEnabled);
+  if (!rest) return "请写下目标和验收条件，例如「整理待办并核对每一条的来源」。";
+  if (/^(?:pause|resume|clear|status|edit(?:\s.*)?)$/isu.test(rest)) {
     return "请在 /goal 后填写具体目标，在对话中查看进度、停止或恢复执行。";
   }
   if (Array.from(objective).length > 4000) return "目标最多 4000 个字符，请把详细要求放在文件里。";
@@ -32,13 +34,25 @@ const modes = {
   AUTO: { name: "自动批准", Icon: Zap, help: "自动放行一般操作，要求逐次确认的操作仍需批准。" },
 };
 interface QueueItem { text: string; interjectionId: string; runId: string }
+type Skills = NonNullable<UiServiceInfo["skills"]>;
+
+function slashMatches(beforeCaret: string, afterCaret: string, skills: Skills) {
+  const token = /(?:^|\s)\/([^\s/]*)$/u.exec(beforeCaret);
+  if (!token || /^[^\s/]+\//u.test(afterCaret)) return [];
+  const query = token[1]!.normalize("NFKC");
+  // 完整命令可直接回车发送。紧挨已写好的正文时，仍需补全名称后的分隔空格。
+  if (query === "goal" || (!/^\S/u.test(afterCaret) && skills.some((s) => s.name === query))) return [];
+  const { names, rest } = skillPrefix(beforeCaret.slice(0, token.index));
+  if (rest) return [];
+  return skills.filter((s) => !names.includes(s.name) && s.name.startsWith(query.toLowerCase()));
+}
 
 function SkillPicker({ skills, insert, close }: {
-  skills: NonNullable<UiServiceInfo["skills"]>; insert: (name: string) => void; close: () => void;
+  skills: Skills; insert: (name: string) => void; close: () => void;
 }) {
   const [query, setQuery] = useState("");
   const match = query.trim().toLowerCase();
-  const results = skills.filter((s) => ("$" + s.name + " " + s.description).toLowerCase().includes(match));
+  const results = skills.filter((s) => (skillCommand(s.name) + " " + s.description).toLowerCase().includes(match));
   return <Modal title="选择技能" close={close}>
     <div className="dlg-body dlg-search">
       <label className="dlg-filter">
@@ -49,11 +63,11 @@ function SkillPicker({ skills, insert, close }: {
             if (!e.nativeEvent.isComposing && e.key === "Enter" && results.length) insert(results[0]!.name);
           }} />
       </label>
-      <p className="dlg-scope">点击将技能名插入任务开头。未指定时，模型会根据任务自行选择。</p>
+      <p className="dlg-scope">点击插入技能，继续输入 / 可再选一个。未指定时由模型选择。</p>
       <div className="dlg-results">
         {results.map(({ name, description, digest }) => <div key={name} className="dlg-row">
           <button className="dlg-hit" title={digest} onClick={() => insert(name)}>
-            <div><strong>${name}</strong><div className="dlg-scope">{description}</div></div>
+            <div><strong>{skillCommand(name)}</strong><div className="dlg-scope">{description}</div></div>
           </button>
         </div>)}
         {!results.length && <p className="dlg-empty">没有匹配的技能</p>}
@@ -79,9 +93,12 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   const [budget, setBudget] = useState<BudgetChoice>({});
   const [showBudget, setShowBudget] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
+  const [caret, setCaret] = useState<number>();
+  const [highlight, setHighlight] = useState(0);
   const [meeting, setMeeting] = useState(false);
   const [sending, setSending] = useState(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const nextCaret = useRef<number | undefined>(undefined);
   const mounted = useRef(true);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -95,7 +112,15 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   // 草稿只存一份文本。菜单、手输、取消和切换项目后恢复草稿都从同一前缀判定。
   const goal = !meetingMode && /^\/goal(?:\s|$)/u.test(text.trimStart());
   const objective = goal ? text.trimStart().slice("/goal".length).trimStart() : text;
-  const goalIssue = goal && goalHint(objective.trimEnd(), live);
+  const goalIssue = goal && goalHint(objective.trimEnd(), live, !!service.skills);
+  const skills = !live && !meetingMode && !sending ? service.skills : undefined;
+  const start = text.length - objective.length;
+  const choices = skills && caret !== undefined && caret > start
+    ? slashMatches(text.slice(start, caret), text.slice(caret), skills) : [];
+  const highlighted = choices[highlight];
+  useLayoutEffect(() => {
+    if (highlighted) document.getElementById("skill-option-" + highlight)?.scrollIntoView({ block: "nearest" });
+  }, [highlighted?.name, highlight]);
   const elevated = live && active === service.elevatedRunId;
   const mode = elevated ? modes.AUTO : modes[service.approvalModeId];
   const selected = service.modelOptions.find((option) => option.endpoint === modelChoice)!;
@@ -106,7 +131,9 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   const long = (budget.mode ?? service.budgetMode) === "UNLIMITED";
   const guard = budget.guardFailures ?? service.longGuardFailures;
 
-  function updateDraft(value: string) {
+  function updateDraft(value: string, cursor?: number) {
+    setCaret(cursor);
+    setHighlight(0);
     if (value) sessionStorage.setItem(key, value);
     else sessionStorage.removeItem(key);
     setText(value);
@@ -128,7 +155,13 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
     if (!input) return;
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
-  }, [content, live, resumable]);
+    // 必须在下一次键入前完成定位，否则连续点名会把光标拉回上一个技能后。
+    if (nextCaret.current !== undefined) {
+      input.focus();
+      input.setSelectionRange(nextCaret.current, nextCaret.current);
+      nextCaret.current = undefined;
+    }
+  }, [content, live, resumable, showSkills]);
   useEffect(() => {
     if (matchMedia("(pointer:fine)").matches && !document.querySelector("dialog[open]")) textarea.current?.focus();
   }, []);
@@ -142,6 +175,22 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   function toggleGoal() {
     updateDraft(goal ? objective : "/goal " + text.trimStart());
     textarea.current?.focus();
+  }
+
+  function insertSkill(name: string) {
+    const { names, rest } = skillPrefix(objective);
+    setShowSkills(false);
+    // 弹窗追加到已选技能末尾。输入时只替换光标前的斜杠片段，保留后面的正文。
+    const end = showSkills ? text.slice(0, text.length - rest.length).trimEnd().length : caret!;
+    const before = text.slice(0, showSkills ? end : text.lastIndexOf("/", end - 1));
+    const after = showSkills && rest.trimEnd() === "/" ? "" : text.slice(end);
+    const prefix = showSkills && names.includes(name) ? before
+      : before + (/\S$/u.test(before) ? " " : "") + skillCommand(name);
+    // 让首行清单点名和代码围栏继续独占一行，避免插入操作改变原有技能选择。
+    const tail = /^[ \t]*(?:使用技能[：:]|`{3,}|~{3,})/u.test(after) ? "\n" + after.trimStart()
+      : /^\s/u.test(after) ? after : " " + after;
+    nextCaret.current = prefix.length + 1;
+    updateDraft(prefix + tail);
   }
 
   function clearSentDraft() {
@@ -259,13 +308,40 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
         {!live && <button className="icon" aria-label="取消设为目标" title="保留文字，改为普通任务"
           disabled={sending} onClick={toggleGoal}><X size={15} /></button>}
       </div>}
+      {highlighted && <div className="skill-options" id="skill-options" role="listbox" aria-label="技能"
+        onMouseDown={(e) => e.preventDefault()}>
+        {choices.map(({ name, description }, index) =>
+          <button key={name} role="option" tabIndex={-1} id={"skill-option-" + index}
+            aria-selected={index === highlight} title={description} onClick={() => insertSkill(name)}>
+            <strong className="ellipsis">{skillCommand(name)}</strong><span className="ellipsis">{description}</span>
+          </button>)}
+      </div>}
       <textarea ref={textarea} rows={1} data-testid="composer" aria-label="任务内容"
         aria-describedby={goal ? "goal-help" : undefined}
+        aria-autocomplete={skills ? "list" : undefined} aria-controls={highlighted ? "skill-options" : undefined}
+        aria-activedescendant={highlighted ? "skill-option-" + highlight : undefined}
         value={content} readOnly={meetingMode || sending}
-        placeholder={live ? "补充说明，下一轮送达。可唤醒进程等待，命令继续运行…" : task ? "继续对话…" : "描述任务，或输入 /goal 设定目标…"}
-        onChange={(e) => updateDraft(e.target.value)}
+        placeholder={live ? "补充说明，下一轮送达。可唤醒进程等待，命令继续运行…" : skills
+          ? "输入 / 选择技能，或用 /goal 设定目标…" : task ? "继续对话…" : "描述任务，或输入 /goal 设定目标…"}
+        onChange={(e) => updateDraft(e.target.value, e.target.selectionEnd)}
+        onBlur={() => setCaret(undefined)}
+        onSelect={({ currentTarget }) => {
+          if (currentTarget.selectionStart !== caret || currentTarget.selectionEnd !== caret) setCaret(undefined);
+        }}
         onKeyDown={(e) => {
-          if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (highlighted) {
+            if (e.key === "Escape") return setCaret(undefined);
+            if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+              e.preventDefault();
+              return setHighlight((highlight + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length);
+            }
+            if (e.key === "Enter" || e.key === "Tab") {
+              e.preventDefault();
+              return insertSkill(highlighted.name);
+            }
+          }
+          if (e.key !== "Enter") return;
           e.preventDefault();
           void send();
         }} />
@@ -328,13 +404,6 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
         <button key={label} onClick={() => insert(prompt)}><Icon />{label}</button>)}
     </div>}
     {showBudget && <BudgetForm service={service} limits={budget.limits} close={() => setShowBudget(false)} save={setBudget} />}
-    {showSkills && !live && !meetingMode && service.skills && <SkillPicker skills={service.skills}
-      close={() => setShowSkills(false)} insert={(name) => {
-        const prefix = "$" + name;
-        const current = objective.trimStart();
-        if (!current.startsWith(prefix + " ") && current !== prefix) updateDraft((goal ? "/goal " : "") + prefix + " " + current);
-        setShowSkills(false);
-        requestAnimationFrame(() => textarea.current?.focus());
-      }} />}
+    {showSkills && skills && <SkillPicker skills={skills} close={() => setShowSkills(false)} insert={insertSkill} />}
   </div>;
 }

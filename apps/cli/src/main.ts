@@ -15,6 +15,7 @@
  */
 
 import { meetingTask } from "../../../cases/meeting-actions/src/task.js";
+import { skillCommand } from "../../skill-commands.js";
 import { mkdirSync, lstatSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,7 +183,7 @@ const cliFlags = {
   help: "  --goal <验收目标>                 同 --task '/goal <验收目标>'，沿用所选预算\n" +
     "  --approval confirm|default|auto   审批档位（默认 default）\n" +
     "  --thinking-effort off|low|high|max  新任务思考档位（支持时默认 high）\n" +
-    "  --skills-dir <目录>               使用已审阅的技能，任务开头可用 $名称 指定\n" +
+    "  --skills-dir <目录>               任务开头用 /名称 或 /名称1 /名称2 点名已审阅的技能，也支持 $名称\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
 };
 
@@ -266,11 +267,12 @@ function parseArgs(argv: string[]): Args {
    * 调的是同一个函数 —— 抄一份的话，两个入口的枚举迟早会不一致。
    */
   const endpoint = parseEndpointArg(argv);
+  const skillsDir = parseSkillsDir(argv);
   const goal = get("goal");
   const task = meeting ? meetingTask : goal !== undefined ? "/goal " + goal :
     get("task") ?? "看看 workspace 根目录里有什么，然后写一份 summary.txt 说明你看到了什么。";
   // 非法目标在开启 MCP 等宿主进程之前就拒绝。装配新 Run 时与 Web 共用同一解析入口。
-  if (mode === "start") goalObjective(task);
+  if (mode === "start") goalObjective(task, !!skillsDir);
 
   return {
     mode,
@@ -296,7 +298,7 @@ function parseArgs(argv: string[]): Args {
     endpoint,
     thinkingEffort: get("thinking-effort"),
     dwsConfig: get("dws-config"),
-    skillsDir: parseSkillsDir(argv),
+    skillsDir,
     mcpConfig: get("mcp-config") ?? defaultMcpConfigPath(),
     cloudSandboxConfig: get("cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
     budgets: parseBudgetFlags(argv),
@@ -1137,7 +1139,7 @@ async function main(): Promise<void> {
     console.log(`profile  : ${composed.profile.id}`);
     console.log(`model    : ${composed.profile.modelId}`);
     if (composed.skillSnapshots.length) {
-      console.log("skills   : " + composed.skillSnapshots.map((s) => "$" + s.name).join(" "));
+      console.log("skills   : " + composed.skillSnapshots.map((s) => skillCommand(s.name)).join(" "));
     }
     if (!stdin.isInteractive) {
       console.log(`stdin    : 非交互环境，插话与审批应答不可用（审批按拒绝处置）`);

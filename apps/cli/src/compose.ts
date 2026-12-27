@@ -1,5 +1,6 @@
 /** 唯一装配入口。工具由调用者完成异步预检，这里组装端口并冻结每次 Run 的执行契约。 */
 import { DEFAULT_STATE_DIR, REPO_ROOT, workspaceStorage } from "./paths.js";
+import { skillPrefix } from "../../skill-commands.js";
 import {
   DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, goalSystemPrompt, SKILL_PROMPT, PROCESS_PROMPT,
 } from "./system-prompts.js";
@@ -220,13 +221,15 @@ export function isGoalCommand(text: string): boolean {
 }
 
 /** 只解析新任务首部。模型、历史、工具结果和运行中插话都不能切换目标模式。 */
-export function goalObjective(text: string): string | undefined {
+export function goalObjective(text: string, skillsEnabled: boolean): string | undefined {
   if (!isGoalCommand(text)) return;
   const objective = text.trimStart().slice("/goal".length).trim();
-  if (!objective || [...objective].length > 4_000) {
+  // 点名本身不能充当验收目标，但在任务原文和长度预算里仍保留。
+  const { rest } = skillPrefix(objective, skillsEnabled);
+  if (!rest || [...objective].length > 4_000) {
     throw new GoalInputError("请在 /goal 后填写 1 至 4000 字的目标和验收条件。");
   }
-  if (/^(?:pause|resume|clear|status|edit|edit\s+.*)$/isu.test(objective)) {
+  if (/^(?:pause|resume|clear|status|edit|edit\s+.*)$/isu.test(rest)) {
     throw new GoalInputError("请使用 /goal 加具体目标启动新任务。查看、停止和恢复请使用原任务的操作入口。");
   }
   return objective;
@@ -256,20 +259,22 @@ function* manifestSelections(task: string, catalog: Awaited<ReturnType<typeof pr
 }
 
 function taskInput(task: string, catalog?: Awaited<ReturnType<typeof prepareSkills>>): RunSpec["input"] {
-  if (!catalog) return { task };
+  const { names, rest } = skillPrefix(task, !!catalog);
+  if (!catalog) {
+    if (names.length) throw new SkillSelectionError("当前工作区未启用技能，请在启动时用 --skills-dir 指定已审阅的技能目录。");
+    return { task };
+  }
   const explicitSkills: SkillActivation[] = [];
   try {
-    const selected = new Set<string>();
-    for (const word of task.trimStart().split(/\s+/u)) {
-      if (!word.startsWith("$")) break;
-      const name = word.slice(1).normalize("NFKC");
-      if (!/^[\p{L}\p{N}-]+$/u.test(name)) break;
+    for (const [index, name] of names.entries()) {
       if (!catalog.snapshots.some((s) => s.name === name)) {
-        throw new SkillSelectionError("未找到点名的技能，请核对当前工作区的技能列表。");
+        throw new SkillSelectionError("未找到第 " + (index + 1) + " 个点名的技能，请核对当前工作区的技能列表。");
       }
-      selected.add(name);
     }
-    for (const name of manifestSelections(task, catalog)) selected.add(name);
+    const selected = new Set(names);
+    // 点名前缀可能和围栏起始符同一行。只对围栏去前缀，行内的路径引用仍不能触发激活。
+    const manifestText = names.length && /^(?:`{3,}|~{3,})/u.test(rest) ? rest : task;
+    for (const name of manifestSelections(manifestText, catalog)) selected.add(name);
     let used = 0;
     for (const skill of catalog.selected(selected)) {
       used += skill.text.length;
@@ -581,7 +586,7 @@ export function compose(opts: ComposeOptions): Composed {
     skillSnapshots,
     endpointBaseUrl: cfg.baseUrl,
     makeRunSpec(task, options) {
-      const objective = options?.entry === "EVAL" ? undefined : goalObjective(task);
+      const objective = options?.entry === "EVAL" ? undefined : goalObjective(task, !!opts.skillsCatalog);
       if (objective && opts.meeting) throw new GoalInputError("会后跟进使用固定任务，不能设置目标。");
       // 先去掉命令，再识别用户开头点名的技能。目标只复用这条用户消息，严禁升为系统提示。
       const input = taskInput(objective ?? task, opts.skillsCatalog);

@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { skillCommand } from "../../skill-commands.js";
 import type { UiBudgetAxis, UiBudgetDecision, UiGoal, UiPending, UiRunDetail, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
 import { PendingAction, RecoveryAction, RecoveryHistory, toolTitle, type ResumeService, type RunAction } from "./RunActions.js";
 import { LiveExecution } from "./LiveExecution.js";
@@ -158,7 +159,7 @@ function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expa
     <div key="atlas" className="rv-brand"><img src="/atlas.svg" alt="" width="18" height="18" />Atlas</div>,
     !!active?.length && <div key="skills" className="rv-muted">
       已激活技能 · {active.map(({ name, digest, source }) =>
-        <span key={name} title={digest}>${name}（{source === "user" ? "你指定" : "模型选择"}）</span>)}
+        <span key={name} title={digest}>{skillCommand(name)}（{source === "user" ? "你指定" : "模型选择"}）</span>)}
     </div>,
   ];
   let steps: UiTranscriptEntry[] = [];

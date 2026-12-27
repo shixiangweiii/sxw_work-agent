@@ -169,6 +169,23 @@ function renderModelInfo() {
     : model?.reason || "";
 }
 
+const skillCommand = (name) => name === "goal" ? "$goal" : "/" + name;
+
+// 白盒只定位草稿里的点名区，名称和权限由服务端在启动时统一校验。
+function skillPrefix(task) {
+  const names = new Set();
+  let end = 0;
+  for (const match of task.matchAll(/\S+/gu)) {
+    const word = match[0];
+    if (word === "/goal" || !(word.startsWith("/") || (S.service?.skills && word.startsWith("$")))) break;
+    const name = word.slice(1).normalize("NFKC");
+    if (!/^[\p{L}\p{N}-]+$/u.test(name)) break;
+    names.add(name);
+    end = match.index + word.length;
+  }
+  return { names, end };
+}
+
 function renderSkillOptions() {
   const picker = document.getElementById("skill-insert");
   const skills = S.service?.skills;
@@ -177,7 +194,7 @@ function renderSkillOptions() {
   if (!skills?.length) return clear(picker);
   if (picker.options.length) return;
   picker.add(new Option("插入技能名 · 不指定时由模型选择", ""));
-  for (const skill of skills) picker.add(new Option("$" + skill.name + " · " + truncate(skill.description, 80), skill.name));
+  for (const skill of skills) picker.add(new Option(skillCommand(skill.name) + " · " + truncate(skill.description, 80), skill.name));
 }
 
 function renderService() {
@@ -852,7 +869,7 @@ function modelCallSummary(call) {
     const { active, availableCount } = call.frame.skills;
     parts.push("可用技能 " + availableCount + " 个");
     for (const { name, digest, source } of active) {
-      parts.push("$" + name + " · " + (source === "user" ? "用户指定" : "模型选择") + " · " + digest.slice(0, 12));
+      parts.push(skillCommand(name) + " · " + (source === "user" ? "用户指定" : "模型选择") + " · " + digest.slice(0, 12));
     }
   }
   if (call.durationMs !== undefined) parts.push(call.durationMs + "ms");
@@ -2554,9 +2571,10 @@ function syncGoal() {
   draft.setCustomValidity("");
   if (!goal) return;
   const body = objective().trimEnd();
-  if (!body || Array.from(body).length > 4000) {
+  const rest = body.slice(skillPrefix(body).end).trimStart();
+  if (!rest || Array.from(body).length > 4000) {
     draft.setCustomValidity("请在 /goal 后填写 1 至 4000 字的目标和验收条件。");
-  } else if (/^(?:pause|resume|clear|status|edit(?:\s.*)?)$/isu.test(body)) {
+  } else if (/^(?:pause|resume|clear|status|edit(?:\s.*)?)$/isu.test(rest)) {
     draft.setCustomValidity("请填写具体目标，在执行记录中查看进度、取消或恢复执行。");
   }
 }
@@ -2569,8 +2587,15 @@ goalToggle.addEventListener("change", () => {
 document.getElementById("skill-insert").addEventListener("change", (event) => {
   const picker = event.target;
   if (!draft.readOnly && picker.value) {
-    const skill = "$" + picker.value + " ";
-    draft.value = goalToggle.checked ? "/goal " + skill + objective() : skill + draft.value.trimStart();
+    // 只在已有点名后追加。正文中的路径、示例和换行原样保留。
+    const task = goalToggle.checked ? objective() : draft.value.trimStart();
+    const { names, end } = skillPrefix(task);
+    const before = task.slice(0, end);
+    const prefix = names.has(picker.value) ? before : (before ? before + " " : "") + skillCommand(picker.value);
+    const after = task.slice(end).trim() === "/" ? "" : task.slice(end);
+    const tail = /^[ \t]*(?:使用技能[：:]|`{3,}|~{3,})/u.test(after) ? "\n" + after.trimStart()
+      : /^\s/u.test(after) ? after : " " + after;
+    draft.value = (goalToggle.checked ? "/goal " : "") + prefix + tail;
     syncGoal();
     draft.focus();
   }

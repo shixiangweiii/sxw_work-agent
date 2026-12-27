@@ -20,7 +20,7 @@ const config = join(root, "custom-preferences.json");
 const profiles = "adapters/endpoint-profiles";
 
 function prepare() {
-  for (const dir of ["apps/cli/src", "cases/meeting-actions/src"]) {
+  for (const dir of ["apps/cli/src", "apps/skill-commands.ts", "cases/meeting-actions/src"]) {
     cpSync(join(REPO_ROOT, dir), join(root, dir), { recursive: true, filter: (path) => basename(path) !== "verify" });
   }
   symlinkSync(join(REPO_ROOT, "node_modules"), join(root, "node_modules"));
@@ -254,18 +254,23 @@ await runVerify(async () => {
     const pkg = join(skills, "café");
     mkdirSync(pkg, { recursive: true });
     writeFileSync(join(pkg, "SKILL.md"), "---\nname: café\ndescription: 生成摘要\n---\n核对标记-SKILL");
-    const output = await cli(workspace, "--skills-dir", skills, "--task", "$cafe\u0301 生成摘要");
+    const review = join(skills, "review");
+    mkdirSync(review);
+    writeFileSync(join(review, "SKILL.md"), "---\nname: review\ndescription: 复核摘要\n---\n复核标记-REVIEW");
+    const output = await cli(workspace, "--skills-dir", skills, "--task", "/cafe\u0301 /review 生成摘要并复核");
     const first = await inspect(workspace);
     const checkpoint = first.budget.checkpoint!;
     const command = output.split("\n").find((line) => line.includes("--budget-checkpoint"));
     await cli(workspace, "--resume", first.id, "--skills-dir", skills,
       "--budget-checkpoint", checkpoint.checkpointId, "--budget-decision", "extend", "--add-budget", "turns=3");
     const done = await inspect(workspace);
-    fact("同一 Run 跨进程停顿与恢复", [first.status, done.status]);
-    // D1 去掉 taskInput 在点名前做的 Unicode 规范化，分解形式的名称将无法激活。
+    const selected = first.spec.input.explicitSkills?.map((s) => s.name);
+    fact("点名顺序 / 同一 Run 跨进程停顿与恢复", [selected, first.status, done.status]);
+    // D1 去掉 skillPrefix 的 Unicode 规范化，分解形式的名称将无法激活。
     verdict(first.status === "BUDGET_REQUIRED" && done.status === "COMPLETED" && first.id === done.id &&
-      !!command?.includes("--skills-dir '" + skills + "'") && provider.messageBodies.length === 2 &&
-      provider.messageBodies.every((body) => JSON.stringify(body).split("核对标记-SKILL").length === 2),
-      "D1 CLI 支持分解字符名称，提示保留带空格的目录，恢复沿用点名正文且未重复注入");
+      selected?.join() === "café,review" && !!command?.includes("--skills-dir '" + skills + "'") &&
+      provider.messageBodies.length === 2 && provider.messageBodies.every((body) =>
+        ["核对标记-SKILL", "复核标记-REVIEW"].every((marker) => JSON.stringify(body).split(marker).length === 2)),
+      "D1 CLI 斜杠点名支持分解字符名称，提示保留带空格的目录，恢复沿用两个技能且未重复注入");
   });
 }, cleanup);
