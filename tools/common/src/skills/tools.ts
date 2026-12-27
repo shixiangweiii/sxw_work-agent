@@ -77,6 +77,7 @@ function resourceResult(name: string, path: string, bytes: Buffer): ToolExecutio
   if (!isUtf8(bytes) || bytes.some((b) => b < 32 && b !== 9 && b !== 10 && b !== 13)) {
     return {
       ok: true,
+      goalEvidence: "AUXILIARY",
       output: "二进制技能资源仅提供引用，可用 materialize_resource 写入工作区。",
       sideEffectState: "NO_EFFECT",
       resources: [{ kind: "binary", mediaType: "application/octet-stream", label, suggestedFilename, content: bytes }],
@@ -86,6 +87,7 @@ function resourceResult(name: string, path: string, bytes: Buffer): ToolExecutio
   const materializable = path.startsWith("scripts/") || path.startsWith("assets/");
   return {
     ok: true,
+    goalEvidence: "AUXILIARY",
     output: content,
     sideEffectState: "NO_EFFECT",
     ...(materializable ? {
@@ -123,7 +125,7 @@ export function skillTools(catalog: Awaited<ReturnType<typeof discoverSkills>>):
           if (toolName === ACTIVATE) {
             if (present) {
               ctx.onProgress(`复用技能 ${version}`);
-              return { ok: true, output: `${name} 已在上下文中，无需重复激活。`, sideEffectState: "NO_EFFECT" };
+              return { ok: true, goalEvidence: "AUXILIARY", output: `${name} 已在上下文中，无需重复激活。`, sideEffectState: "NO_EFFECT" };
             }
             const skillActivation = await catalog.activate(name);
             const used = active.reduce((sum, s) => sum + s.text.length, 0);
@@ -131,7 +133,7 @@ export function skillTools(catalog: Awaited<ReturnType<typeof discoverSkills>>):
               return failure("TOOL_SKILL_LIMIT", `本次激活会超出 ${MAX_ACTIVE_SKILL_CHARS} 字符的技能上下文上限。`);
             }
             ctx.onProgress(`加载技能 ${version}，${skillActivation.text.length} 字符`);
-            return { ok: true, output: `已激活技能 ${name}。`, sideEffectState: "NO_EFFECT", skillActivation };
+            return { ok: true, goalEvidence: "AUXILIARY", output: `已激活技能 ${name}。`, sideEffectState: "NO_EFFECT", skillActivation };
           }
           if (toolName !== READ || typeof input.path !== "string" || !input.path) {
             return failure("TOOL_SKILL_INPUT", "请提供技能资源清单中的相对路径。");

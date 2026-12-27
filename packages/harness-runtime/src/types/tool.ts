@@ -251,8 +251,8 @@ export interface ToolDefinition {
   timeoutPolicy: TimeoutPolicy;
   progressReporting: ProgressReportingDescriptor;
   verification: VerificationDescriptor;
-  /** 成功且脱敏后的结果可在 Compact 时保留。只影响模型上下文，不参与任务结算。 */
-  contextCheckpoint?: "PLAN" | "SKILL";
+  /** 成功且脱敏后的检查点。计划与验收申请本身均不能证明交付成功。 */
+  contextCheckpoint?: "PLAN" | "SKILL" | "GOAL";
   /**
    * 崩溃后能不能观察（决 6，阶段 2 新增）。
    *

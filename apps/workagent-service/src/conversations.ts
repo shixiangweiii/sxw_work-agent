@@ -17,7 +17,7 @@ import {
   type RunSpec,
   type RuntimePorts,
 } from "@workagent/harness-runtime";
-import { MEETING_AGENT } from "../../cli/src/compose.js";
+import { GOAL_AGENT, MEETING_AGENT } from "../../cli/src/compose.js";
 import type { UiConversation } from "../../web-api.js";
 
 export class ConversationConflict extends Error {}
@@ -81,7 +81,7 @@ export class Conversations {
   async patch(id: string, patch: Partial<Edits>): Promise<UiConversation> {
     const { conversations } = await this.list();
     const item = findConversation(conversations, id);
-    if (patch.archived && !["COMPLETED", "FAILED", "CANCELLED"].includes(item.status)) {
+    if (patch.archived && !["COMPLETED", "FAILED", "CANCELLED", "PAUSED"].includes(item.status)) {
       throw new ConversationConflict("请先处理进行中或待核实的任务，再归档对话。");
     }
     const { title, archived } = { ...item, ...this.edits.get(id), ...patch };
@@ -138,11 +138,18 @@ export class Conversations {
     const messages = entries.flatMap((e) => e.kind === "MESSAGE" && e.message ? [e.message] : []);
     const user = messages.filter((m) => m.origin === "USER")
       .map((m) => m.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n"));
-    const reply = lastVisibleNote(messages) ?? "";
+    const facts = readRunFacts(entries);
+    const note = lastVisibleNote(messages) ?? "";
+    // 模型最后一段正文可能正是被验收否决的“完成”声明。追问优先带回真实结算和已知缺口。
+    const outcome = facts?.finalOutcome;
+    const reply = row.agentSpecId === GOAL_AGENT && outcome?.kind !== "SUCCESS"
+      ? ["目标未达成", ...outcome?.incompleteItems.map((item) => item.what) ?? [],
+        note && "模型当时的说明（未经目标验收）\n" + note].filter(Boolean).join("\n")
+      : note;
     const index = entries.findLast((e) => e.kind === "COMPACT_BOUNDARY" && e.compactSummary?.recoveryIndexRefs?.length);
     const progress = row.status === "FAILED"
       ? contextProgress(index?.compactSummary ? [...messages, index.compactSummary] : messages,
-        readRunFacts(entries)?.contextStopIndexRef) : undefined;
+        facts?.contextStopIndexRef) : undefined;
     if (!user.length) user.push(row.task);
     let truncated = user.length > 4 || artifacts.length > 4;
     const take = (text: string, limit: number): string => {

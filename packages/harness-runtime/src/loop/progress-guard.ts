@@ -10,10 +10,14 @@ import type { TranscriptEntry } from "../types/transcript.js";
 
 export const NO_PROGRESS_THRESHOLD = 3;
 const MAX_CYCLE = 3;
+const GOAL_MAX_CYCLE = 12;
+const MAX_IDLE_BATCHES = 12;
+const GOAL_STAMP = digest(JSON.stringify(["GOAL"]));
 
 /** 随工具结果整批提交。只保存有界的摘要，不保留原始参数、正文或图像。 */
 export interface ProgressCheckpoint {
   recent: string[];
+  idleBatches?: number;
   pending?: ProgressSignal;
 }
 
@@ -34,14 +38,23 @@ function repeatedTail(history: string[], period: number, repeats: number): boole
 }
 
 export class ProgressGuard {
-  constructor(private state: ProgressCheckpoint = { recent: [] }) {}
+  constructor(private state: ProgressCheckpoint = { recent: [] }, private readonly goal = false) {}
 
   get checkpoint(): ProgressCheckpoint {
     return this.state;
   }
 
   consumeWarning(): ProgressCheckpoint {
-    this.state = { recent: this.state.recent };
+    this.state = { ...this.state, pending: undefined };
+    return this.state;
+  }
+
+  /** 已取得验收反馈的申请不再算连续空调。真正的工具重复及无工作计数仍跨自动续跑保留。 */
+  afterGoalReview(userAction: boolean): ProgressCheckpoint {
+    if (userAction) this.state = { recent: [] };
+    else if (this.state.recent.at(-1) === GOAL_STAMP) {
+      this.state = { ...this.state, recent: this.state.recent.slice(0, -1) };
+    }
     return this.state;
   }
 
@@ -56,17 +69,38 @@ export class ProgressGuard {
 
   private observe(parts: BatchPart[]): ProgressCheckpoint {
     const all = parts.flatMap((part) => part.samples);
+    const idle = this.state.idleBatches ?? 0;
+    const result = this.observeCycle(parts, all);
+    if (!this.goal || parts.some((p) => p.workReceipt)) return result;
+    // 错误入参、只改计划或控制查询，即使每次换参数和排列，也有独立于预算的止损。
+    // 实际在等待同一作业时不增加计数，零等待的忙轮询不享受此豁免。
+    const idleBatches = idle + Number(!parts.some((p) => p.waited));
+    this.state = { ...result, idleBatches };
+    if (idleBatches >= MAX_IDLE_BATCHES) {
+      this.state.pending = {
+        toolName: all.map((s) => s.name).join("+") || "等待查询",
+        inputDigest: digest(JSON.stringify(all.map((s) => s.input))),
+        cycleLength: 1, repeats: idleBatches, idle: true,
+      };
+    }
+    return this.state;
+  }
+
+  private observeCycle(parts: BatchPart[], all: BatchPart["samples"]): ProgressCheckpoint {
     if (!all.length && parts.some((part) => part.waiting)) return this.state;
-    const business = all.filter((s) => !s.plan).map(({ batchIndex: _, ...sample }) => sample);
+    const business = all.filter((s) => !s.plan && !("goal" in s)).map(({ batchIndex: _, ...sample }) => sample);
     // 只读外部状态可能在等页面加载，沿用纯观察重置规则。只改计划则计作同一种动作。
     if (!all.length || (business.length > 0 && business.every((s) => s.external))) {
       this.state = { recent: [] };
       return this.state;
     }
-    const fingerprint = digest(JSON.stringify(business.length ? business : ["PLAN"]));
-    const recent = [...this.state.recent, fingerprint].slice(-MAX_CYCLE * NO_PROGRESS_THRESHOLD);
+    // 只换验收措辞不算新工作。计划和申请使用不同指纹，正常的「更新计划 → 提交申请」不会误报。
+    const control = all.some((s) => "goal" in s) ? "GOAL" : "PLAN";
+    const fingerprint = digest(JSON.stringify(business.length ? business : [control]));
+    const limit = this.goal ? GOAL_MAX_CYCLE : MAX_CYCLE;
+    const recent = [...this.state.recent, fingerprint].slice(-limit * NO_PROGRESS_THRESHOLD);
     this.state = { recent };
-    for (let period = 1; period <= MAX_CYCLE; period++) {
+    for (let period = 1; period <= limit; period++) {
       const stop = repeatedTail(recent, period, NO_PROGRESS_THRESHOLD);
       if (!stop && !repeatedTail(recent, period, NO_PROGRESS_THRESHOLD - 1)) continue;
       if (!stop && repeatedTail(recent.slice(0, -1), period, NO_PROGRESS_THRESHOLD - 1)) break;
@@ -111,6 +145,7 @@ export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
       observation,
       external: read && def.stateOutsideTranscript,
       plan: def.contextCheckpoint === "PLAN",
+      ...(ok && def.contextCheckpoint === "GOAL" && { goal: true }),
     };
   });
   const all = [
@@ -119,6 +154,10 @@ export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
   ].sort((a, b) => a.batchIndex - b.batchIndex);
   return {
     samples: all, waiting: waiting.size > 0, aborted: outcome.aborted,
+    workReceipt: outcome.results.some((r) => r.type === "tool_result" && !r.isError &&
+      (!r.goalEvidence || r.goalEvidence === "HISTORICAL") &&
+      !r.stillWaiting && !r.skillActivation && !r.planCheckpoint && !r.goalCheckpoint),
+    waited: outcome.attempts.some((a) => waiting.has(a.actionId) && (a.finishedAt ?? a.startedAt) - a.startedAt >= 1_000),
     requiredPassed: outcome.verifications.some((v) => v.required && v.status === "PASSED"),
     // 观察已过期且明确未投递时不算一次工具失败。
     failed: outcome.rejectedInputs.length > 0 || outcome.attempts.some((a) =>

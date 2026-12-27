@@ -2,6 +2,8 @@
 
 用于个人研究和日常办公的 Agent Harness。重点是执行可观察、中断可恢复、交付能核实。
 
+**2026-12-26 · 可以给一次执行设置目标。** 在工作台输入 `/goal 目标和验收条件`，或用 CLI 的 `--goal`。收尾未通过时，Agent 会在同一执行里继续工作。[使用说明](#设置目标) · [调研与设计](sxw_aicoding/架构设计/Atlas目标与收尾检查.md)
+
 **2026-12-23 · 父子任务可从 SQLite 接续，人工核实按检查点处理。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可用 `agenttool` 异步派生上下文隔离的子 Agent，或用独立的 `checkpoint` 命令回看决策、创建实验分支。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
 
 历史实测覆盖百炼、DeepSeek、跨进程恢复、Web 多轮任务、浏览器、真实桌面键盘操作和云沙箱。范围和限制见[10 月集成报告](sxw_aicoding/验收报告/2026-10-16-Atlas集成fcsandbox全量验收报告.md)。下文列出的日常回归使用本地替身。
@@ -215,6 +217,25 @@ npm run ui -- --workspace /path/to/meeting --dws-config .workagent-state/dws.loc
 - 每个执行段最多保留 8 个未收取作业。结束、取消、预算暂停时回收本段进程组。未收取的结果会保留有限诊断并提示核对副作用。进程强杀、操作系统崩溃和主动脱离进程组的子进程不保证被回收。旧句柄不能复用，恢复时失联的未确认作业需先核实。停止不能撤销已经发生的外部操作。
 - 升级更改了工具表和能力声明。之前的 Run 可看历史，若恢复契约不匹配需新建任务。设计及验证边界见[长任务与工具反馈](sxw_aicoding/架构设计/Atlas长任务与工具反馈.md)。
 
+### 设置目标
+
+适合需要工具核实的多步任务。写清楚要交付什么、如何验证、哪些地方不能改。纯文本问答可直接作为普通任务发送。
+
+```bash
+npm run dev -- --goal "检查当前目录下全部 Markdown 的本地链接，把失效链接和所在行写入 links.md，核对扫描文件数"
+npm run dev -- --task "/goal 读取 links.md，逐条复核，列出仍然失效的链接和原因"
+npm run dev -- --list-runs
+npm run dev -- --resume <RunId>
+```
+
+- 在工作台新任务或普通追问里，点「＋ → 设为目标」，或直接输入 `/goal <目标>`。白盒也有目标开关。支持 1 至 4000 个 Unicode 字符。Web API 沿用创建任务的 `task`，同样在开头写命令。只有对应 Run 启用，后续普通追问和子 Agent 保持独立。
+- 目标卡片展示原文、计划、自动续跑次数、最近的检查说明及模型报告的依据。CLI 执行中在自由输入时用 `/goal` 或 `/goal status` 查看。补充说明直接输入正文。新任务不会把 `pause`、`resume`、`clear`、`status`、`edit` 或 `edit …` 当作目标。
+- 目标模式和预算独立。自动续跑消耗本 Run 的模型调用、工具调用和时间额度，沿用审批与沙箱。用工作台「停止」或 CLI 的 Ctrl+C 打断，恢复执行时保留原目标和累计用量。服务重启后须手动恢复。如果要换目标，请开启新任务。不会回滚之前的写入。
+- 多步任务可用 `update_plan` 跟踪实际进度。模型在最后单独调用 `update_goal`，传 `status=complete` 与 `evidence`，随后给出完整总结。再调用工具需要重新申请。收到用户插话或恢复执行时，旧申请和工作依据失效，须重新核实当前状态。已发生的写入可以用只读工具检查，不要重放。
+- 审批拒绝、预算只总结、交付复核失败等仍可令目标未达成。计划未完成、缺成功工作回执、作业或子任务未领取、委派缺口未处理时，正常收尾会收到反馈。查询时间、作业列表、读取历史回执、人工答复和取消委派不能单独证明达成。非零退出或 HTTP 错误仍会返回诊断，但需要新的成功观察。Shell 声明的交付文件没生成时，另一份成功文件不能替它过关。
+- 证据由模型逐项说明。运行时会检查结构化事实，无法自动判断每句说明是否覆盖原始要求。模型报告 `blocked` 需说明尝试和解除条件。没有待领取的工作时可受阻暂停。未取得新工作回执而连续三次提前收尾，或自动续跑八次仍未通过下一次收尾检查，也会暂停。处理阻碍后用「恢复执行」或 `--resume` 接着做。未确认的失效作业须先人工核实。
+- 目标模式额外检查 1 至 12 批的重复周期。重复三次或连续 12 批没有有效工作回执会触发 `NO_PROGRESS`，停止本次执行。实际等待在途作业至少一秒的批次不增加空转计数。工具查询的参数和结果持续变化时，系统不能识别所有语义上的空转，建议保留标准预算。
+
 ### 长任务与本机 Langfuse
 
 `update_plan` 保存当前目标、约束、修改原因和分组步骤。压缩与恢复保留最近一份有效计划。审批、真实副作用与产物核验仍然独立。对连续重复的 1 至 3 批动作，第二次完整重复提醒更换策略，第三次停止。只读观察使用正文摘要或资源哈希，纯外部观察仍由预算兜底。
@@ -387,6 +408,7 @@ npm run dev -- --workspace "$WORKSPACE" --resume "$RUN_ID"
 | `BUDGET_REQUIRED` | 按上节处理预算检查点。仅总结阶段不再接收插话。 |
 | `RECOVERY_REQUIRED` | 单独传 `--resume` 会打印待核实项、当前检查点和可用命令。先核对实际文件、外部账号或作业状态，再决定是否继续。 |
 | `CANCELLED` | 可以再次恢复父任务。未知操作仍需核实，取消不会撤销已发生的外部写入。 |
+| `PAUSED` | 目标受阻或连续提前收尾时，检查原因再手动恢复。子任务仍由父任务接续。 |
 | `COMPLETED`、`FAILED` | 已结算。需要继续工作可发起新任务或追问。 |
 
 #### 核实当前一批操作
@@ -466,6 +488,7 @@ npm run verify:budget-cli          # CLI 子进程与本地回环 Provider
 npm run verify:budget-workspace    # 双视图浏览器预算流程
 npm run verify:long-run            # 1,000 轮、重启、压缩、分页与回放
 npm run verify:long-context        # DeepSeek 形状千轮换段、取消和重启续跑
+npm run verify:long-goal           # 目标千轮、两次早停与 994 页顺序读取
 npm run verify:context-checkpoint  # 已配对检查点、预警与不可压缩时的硬限
 npm run verify:durable-loop       # 逐项结算、拒批、插话、流中断与保护状态
 npm run verify:model-accounting   # 派发前取消、回环 SDK 流未结束与用量口径
@@ -474,6 +497,10 @@ npm run verify:recovery-decision  # 核实编号、重启读回、过期操作�
 npm run verify:subagent-resume    # 父子暂停、按原编号接续、证据隔离和缺口处置
 npm run verify:checkpoint-files   # 文件快照去重、还原、链接与敏感文件边界
 npm run verify:history-checkpoint # 回看当时的父子记录、独立分支和证据导入
+npm run verify:goal                # 目标检查、恢复窗口、预算与人工决定
+npm run verify:goal-evidence       # 真实 Shell 结果、文件交付和辅助回执
+npm run verify:goal-liveness       # 无限预算时的止损、等待与真实进展
+npm run verify:goal-workspace      # 工作台设置、服务重启、白盒、同对话追问
 npm run verify:all                 # 运行全部已注册脚本，每条打印可读证据与判据合计
 ```
 
@@ -499,6 +526,7 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:budget-workspace` | 工作台或白盒的设置、预算决策、多轴与跨页提示失效 |
 | `verify:long-run` | 千轮执行的计量、压缩、分页、取消或恢复失效 |
 | `verify:long-context` | 带推理的工具历史无法换段、重启重复执行或缺少最后一页答复 |
+| `verify:long-goal` | 两次早停与中断后，原目标、有效计划、续跑次数或分页读取顺序失真 |
 | `verify:context-checkpoint` | 旧推理进入新前缀、丢失工具证据、无收益仍提交、触顶当成可追加预算 |
 | `verify:crash` | 三个崩溃窗口 × 三条恢复分支有缺口 |
 | `verify:drift` | 端点漂移检测或 resume 端点一致性闸门失效 |
@@ -522,6 +550,10 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:resource` | Resource 字节不保真、批量外置失效、二进制泄漏进模型轨道，或原样物化失去来源 |
 | `verify:meeting` | 案例账本与报告不一致、审批前置条件、文件或引用隔离失效 |
 | `verify:plan` | 计划更新、强制压缩、跨进程恢复或工具声明校验失效 |
+| `verify:goal` | 提前收尾被放行、旧申请被复用、审批或计量被绕过、暂停后无法再次验收 |
+| `verify:goal-evidence` | 把诊断、缺交付或控制操作当成有效工作，或错误拦截了实际补交 |
+| `verify:goal-liveness` | 变化的申请或较长重复周期绕过止损，或把真实等待、人工恢复当作重复操作 |
+| `verify:goal-workspace` | 目标创建、检查反馈、双视图重启回读、恢复或普通追问隔离失效 |
 | `verify:langfuse` | 观测投影、跨段关联、采集故障隔离失效 |
 | `verify:scenarios` | 三个场景不再共用同一套工具（过拟合警报） |
 

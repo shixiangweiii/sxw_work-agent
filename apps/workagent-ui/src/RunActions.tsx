@@ -10,7 +10,7 @@ const toolNames = new Map([
   ["list_dir", "查看目录"], ["stat", "查看文件信息"], ["search", "搜索文件"],
   ["fetch_url", "获取网页"], ["run_shell", "执行命令"], ["now", "获取当前时间"],
   ["manage_process", "管理进程"],
-  ["agenttool", "管理子 Agent"],
+  ["agenttool", "管理子 Agent"], ["update_goal", "提交目标核验说明"],
   ["update_plan", "更新计划"], ["ask_user", "向你提问"], ["request_handoff", "请求接手"],
   ["activate_skill", "激活技能"], ["read_skill_resource", "读取技能资源"],
   ["declare_unmet", "记录未完成事项"], ["read_resource", "读取资源"], ["materialize_resource", "保存资源"],
@@ -212,9 +212,10 @@ export function RecoveryAction({ detail, act, service }: { detail: UiRunDetail; 
       </div>
     </fieldset>;
   }
-  if (!["RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_INTERACTION", "CANCELLED"].includes(detail.status)) return null;
+  if (!["RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_INTERACTION", "CANCELLED", "PAUSED"].includes(detail.status)) return null;
   return <div className="rv-buttons rv-resume">
-    {detail.status !== "CANCELLED" && <span className="rv-warning">服务当前没有在执行此任务，之前的运行可能已中断。</span>}
+    {detail.status === "PAUSED" ? <span className="rv-muted">恢复后将沿用原任务和剩余预算。</span>
+      : detail.status !== "CANCELLED" && <span className="rv-warning">服务当前没有在执行此任务，之前的运行可能已中断。</span>}
     {environment}
     <button disabled={busy || !ready} onClick={() => submit({})}><RotateCcw size={14} />恢复执行</button>
   </div>;

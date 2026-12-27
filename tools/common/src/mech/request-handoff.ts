@@ -215,6 +215,7 @@ export async function executeRequestHandoff(
 
   return {
     ok: true,
+    goalEvidence: "AUXILIARY",
     output: JSON.stringify({
       status: "HANDOFF_COMPLETED_BY_USER",
       // 【定】措辞必须让模型知道这只是**人的声明**，不是已验证的事实。

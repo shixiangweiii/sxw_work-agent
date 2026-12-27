@@ -189,7 +189,7 @@ function renderService() {
     el("span", { class: cls || "" }, [label + " ", el("b", { text: value })]);
   box.appendChild(item("默认端点", s.endpoint + "（" + s.endpointHost + "）"));
   box.appendChild(item("服务默认模型", s.modelId));
-  document.getElementById("meeting-choice").hidden = !s.meetingTask;
+  syncGoal();
   if (!s.meetingTask && document.getElementById("meeting").checked) setMeeting(false);
   renderModelOptions(s);
   renderModelInfo();
@@ -383,7 +383,7 @@ function renderWorkspaces() {
 let pendingWorkspaceAction = false;
 function lockWorkspace(locked) {
   pendingWorkspaceAction = locked || S.incompatible;
-  for (const id of ["wspicker", "wsnew", "startbtn", "meeting", "task", "runmodel", "skill-insert"]) {
+  for (const id of ["wspicker", "wsnew", "startbtn", "meeting", "goal-toggle", "task", "runmodel", "skill-insert"]) {
     document.getElementById(id).disabled = pendingWorkspaceAction;
   }
 }
@@ -414,6 +414,7 @@ function clearWorkspaceSelection() {
   if (document.getElementById("meeting").checked) setMeeting(false);
   freeTask = "";
   document.getElementById("task").value = "";
+  syncGoal();
   document.getElementById("startstate").textContent = "";
   const picker = document.getElementById("runmodel");
   const initial = Array.from(picker.options).find((o) => o.defaultSelected);
@@ -482,7 +483,7 @@ function renderRuns() {
  * 【定】UI **不拥有**这个判断（§5.2「合法状态迁移不由 UI 拥有」）——
  * 它只是不去点一个必错的按钮；真正的裁决仍然在 Runtime，点了照样会被拒。
  */
-const RESUMABLE = ["RUNNING", "CANCELLED", "RECOVERY_REQUIRED",
+const RESUMABLE = ["RUNNING", "PAUSED", "CANCELLED", "RECOVERY_REQUIRED",
   "WAITING_FOR_APPROVAL", "WAITING_FOR_INTERACTION"];
 
 const TABS = [
@@ -534,6 +535,7 @@ function renderRunbar() {
         text: "插话",
         onclick: async () => {
           const text = prompt("补充说明将在下一轮送达，可以唤醒等待，进程继续运行。");
+          if (text && isGoal(text)) return toast("请在新任务中设置目标，插话只用于补充说明。", true);
           if (text) await cmd(rid, "/interject", { text });
         },
       }),
@@ -667,6 +669,7 @@ function renderRunSummary(d) {
         el("div", { class: "summary-detail", text: "预算显示最近一次已记录的用量。" }),
       ]);
   if (d.liveInThisProcess) renderExecution(result, d);
+  if (d.goal) result.appendChild(el("div", { class: "summary-detail", text: "目标 · " + d.goal.status + "　详见时间线" }));
 
   const budget = el("div", { class: "budget-summary" }, []);
   budget.appendChild(
@@ -2537,12 +2540,39 @@ function connectSSE(runId, since) {
 // ═══════════════════════════════════════════════════════════════ 启动
 
 document.getElementById("runmodel").addEventListener("change", renderModelInfo);
+const draft = document.getElementById("task");
+const goalToggle = document.getElementById("goal-toggle");
+const isGoal = (text) => /^\/goal(?:\s|$)/u.test(text.trimStart());
+const objective = () => draft.value.trimStart().slice("/goal".length).trimStart();
+// 手动输入前缀、勾选、插入技能和切换工作区共用草稿，不在普通文本之外存放隐含的目标开关。
+function syncGoal() {
+  const goal = !draft.readOnly && isGoal(draft.value);
+  goalToggle.checked = goal;
+  document.getElementById("goal-choice").hidden = draft.readOnly;
+  document.getElementById("goal-help").hidden = !goal;
+  document.getElementById("meeting-choice").hidden = !S.service?.meetingTask || goal;
+  draft.setCustomValidity("");
+  if (!goal) return;
+  const body = objective().trimEnd();
+  if (!body || Array.from(body).length > 4000) {
+    draft.setCustomValidity("请在 /goal 后填写 1 至 4000 字的目标和验收条件。");
+  } else if (/^(?:pause|resume|clear|status|edit(?:\s.*)?)$/isu.test(body)) {
+    draft.setCustomValidity("请填写具体目标，在执行记录中查看进度、取消或恢复执行。");
+  }
+}
+draft.addEventListener("input", syncGoal);
+goalToggle.addEventListener("change", () => {
+  draft.value = goalToggle.checked ? "/goal " + draft.value.trimStart() : objective();
+  syncGoal();
+  draft.focus();
+});
 document.getElementById("skill-insert").addEventListener("change", (event) => {
   const picker = event.target;
-  const task = document.getElementById("task");
-  if (!task.readOnly && picker.value) {
-    task.value = "$" + picker.value + " " + task.value.trimStart();
-    task.focus();
+  if (!draft.readOnly && picker.value) {
+    const skill = "$" + picker.value + " ";
+    draft.value = goalToggle.checked ? "/goal " + skill + objective() : skill + draft.value.trimStart();
+    syncGoal();
+    draft.focus();
   }
   picker.value = "";
 });
@@ -2556,6 +2586,7 @@ function setMeeting(enabled) {
   document.getElementById("meeting").checked = enabled;
   document.getElementById("meeting-help").hidden = !enabled;
   renderSkillOptions();
+  syncGoal();
 }
 document.getElementById("meeting").addEventListener("change", (e) => setMeeting(e.target.checked));
 document.getElementById("newrun").addEventListener("submit", async (ev) => {
@@ -2588,6 +2619,7 @@ document.getElementById("newrun").addEventListener("submit", async (ev) => {
     delete document.getElementById("budgetfields").dataset.budgetKey;
     if (meeting) setMeeting(false);
     else document.getElementById("task").value = "";
+    syncGoal();
     picker.value = Array.from(picker.options).find((o) => o.defaultSelected).value;
     renderModelInfo();
     await refresh();

@@ -26,6 +26,8 @@ import type { ResourceKind, ResourceRedactionDisposition } from "./resource.js";
 
 /** toolName 与 inputDigest 描述最后一个批次，cycleLength 是整个重复周期的批次数。 */
 export interface ProgressSignal {
+  /** 连续无有效工作回执，未必构成相同的工具周期。 */
+  idle?: true;
   toolName: string;
   inputDigest: string;
   cycleLength: number;

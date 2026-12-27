@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { BudgetDecisionConflict, RecoveryDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
 import { parseExecution, type NewRunBudget } from "../../cli/src/execution-budgets.js";
 import { parseApprovalMode } from "../../cli/src/execution-policy.js";
-import { ResumeToolsetMismatchError, SkillSelectionError } from "../../cli/src/compose.js";
+import { GoalInputError, isGoalCommand, ResumeToolsetMismatchError, SkillSelectionError } from "../../cli/src/compose.js";
 import { workspaceStorage } from "../../cli/src/paths.js";
 import { type EndpointChoice } from "../../cli/src/endpoints.js";
 import { RunHost, type RunHostOptions } from "./run-host.js";
@@ -115,7 +115,7 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
       // 【定】错误原文交给界面，不翻译成某个状态码之外的语义（决 6）。
       const conflict = err instanceof ResumeToolsetMismatchError || err instanceof ConversationConflict ||
         err instanceof BudgetDecisionConflict || err instanceof RecoveryDecisionConflict;
-      const invalid = err instanceof InvalidCommand || err instanceof SkillSelectionError;
+      const invalid = err instanceof InvalidCommand || err instanceof SkillSelectionError || err instanceof GoalInputError;
       sendJson(res, conflict ? 409 : invalid ? 400 : 500, { error: (err as Error).message });
     });
   });
@@ -453,6 +453,7 @@ async function handle(
         sendJson(res, 400, { error: "插话内容为空" });
         return;
       }
+      if (isGoalCommand(text)) throw new InvalidCommand("运行中请直接补充约束。设置目标请在新执行中使用 /goal。");
       const interjectionId = owner.interject(runId, text);
       // 插话真正进入上下文以 InterjectionAccepted 为准，可能在下一轮前就结束了。
       sendJson(res, 200, { ok: true, queued: true, interjectionId });

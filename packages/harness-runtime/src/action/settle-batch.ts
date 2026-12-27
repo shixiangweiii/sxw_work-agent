@@ -175,6 +175,8 @@ export async function* executeBatch(
     isError: boolean,
     resourceRefs?: ResourceReference[],
     skillActivation?: SkillActivation,
+    stillWaiting = false,
+    goalEvidence?: ToolExecutionOutcome["goalEvidence"],
   ): void => {
     if (ledger.has(toolCallId)) {
       // 重复结算是编码错误，不是运行时状况。直接抛，不静默覆盖 ——
@@ -186,6 +188,8 @@ export async function* executeBatch(
       toolCallId,
       content,
       isError,
+      ...(stillWaiting && { stillWaiting: true }),
+      ...(goalEvidence && { goalEvidence }),
       ...(skillActivation ? { skillActivation } : {}),
       ...(resourceRefs && resourceRefs.length > 0 ? { resourceRefs } : {}),
     });
@@ -256,12 +260,14 @@ export async function* executeBatch(
       await packResourceReferences(materialized.text, refs, limits, used);
     if (packed.indexReference || packed.failureReason) indexes.set(call.toolCallId, packed);
     const visible = fitResultToHeadroom(materialized, packed, limit);
+    const checkpoint = !result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint;
+    const cause = causeByCall.get(call.toolCallId);
     const receipt = {
       ...result,
       content: visible.text,
-      ...(!result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint === "PLAN"
-        ? { planCheckpoint: result.content }
-        : {}),
+      ...(checkpoint === "PLAN" ? { planCheckpoint: result.content } : {}),
+      ...(checkpoint === "GOAL" ? { goalCheckpoint: result.content } : {}),
+      ...((cause === "NO_APPROVAL" || cause === "POLICY_DENIED") && { approvalMissing: true as const }),
       resourceRefs: visible.resourceRefs.length ? visible.resourceRefs : undefined,
     };
     return { materialized, packed, limit, visible, receipt };
@@ -819,6 +825,8 @@ export async function* executeBatch(
           vr.status === "FAILED",
           persistedResources.references,
           activated,
+          !!outcome.pendingJobId || !!outcome.stillWaiting,
+          outcome.goalEvidence,
         );
       } else {
         // 失败时也只发送脱敏正文。诊断不能代替工具原始输出。

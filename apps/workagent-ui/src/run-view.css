@@ -60,6 +60,30 @@
 }
 .rv-subagents button:hover { color: var(--accent); }
 .rv-subagents small { display: block; color: var(--muted); font-size: 12px; }
+.rv-goal {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.rv-goal-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.rv-goal-head strong { display: flex; gap: 7px; align-items: center; color: var(--warning); font-size: 14px; }
+.rv-goal[data-status="ACTIVE"] strong, .rv-goal [data-state="in_progress"] span { color: var(--accent); }
+.rv-goal[data-status="COMPLETE"] strong, .rv-goal [data-state="completed"] span { color: var(--success); }
+.rv-goal [data-state="blocked"] span { color: var(--warning); }
+.rv-goal p { white-space: pre-wrap; max-height: min(20vh, 144px); overflow: auto; }
+.rv-goal .rv-goal-objective { color: var(--text); font-size: 14px; }
+.rv-goal details { border-top: 1px solid var(--line); padding-top: 6px; }
+.rv-goal summary span { flex-shrink: 0; }
+.rv-goal summary bdi { color: var(--text); }
+.rv-goal details[open] summary bdi { display: none; }
+.rv-goal ol { margin: 4px 0 0; padding: 0; list-style: none; }
+.rv-goal li { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 7px; padding-block: 3px; }
+.rv-goal li bdi { color: var(--text); }
 .rv-markdown, .rv-stream { font-size: 15px; line-height: 1.83; }
 .rv-markdown :is(h1, h2, h3, h4, h5, h6) {
   font-size: 1.06em;

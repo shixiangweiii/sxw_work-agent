@@ -20,7 +20,7 @@ import type { ProgressSignal, RunEvent } from "../types/event.js";
 import type { Continue, LoopState, Terminal } from "../types/loop.js";
 import { nextState } from "../types/loop.js";
 import { executionPrivilegeOf } from "../types/run.js";
-import type { ModelUsage, RunSpec } from "../types/run.js";
+import type { GoalCheckpoint, ModelUsage, RunSpec } from "../types/run.js";
 import type { ContextMessage } from "../types/transcript.js";
 import type { ModelContent } from "../types/context.js";
 import type { RunId } from "../types/ids.js";
@@ -31,7 +31,7 @@ import { lastVisibleNote, NO_GAIN_LIMIT } from "../context/checkpoint.js";
 import { contextProgress } from "../context/progress.js";
 import { activeClock, copyEvidence, executeRunBatch } from "./run-batch.js";
 import { recheckDeliverables } from "../verification/recheck-deliverables.js";
-import { settleOutcome, settleWallOutcome } from "../verification/settle-outcome.js";
+import { settleOutcome, settleWallOutcome, unresolvedVerifications } from "../verification/settle-outcome.js";
 import { ToolRegistry } from "../tool-runtime/index.js";
 import type { ApprovalDecider } from "../types/tool.js";
 import type { ResumableRunFacts } from "../types/run.js";
@@ -41,6 +41,7 @@ import { budgetVerdicts, hardLimitIsTurns, type BudgetVerdict } from "../budget/
 import type { BudgetCheckpoint, BudgetState } from "../budget/policy.js";
 import { DriftDetector, EndpointDriftError } from "../model/capability/drift-detector.js";
 import { RunInterrupts } from "./interrupt/index.js";
+import { goalAfterResults, goalFeedback, hasMissingDelivery, reviewGoal } from "./goal.js";
 import { NO_PROGRESS_THRESHOLD, ProgressGuard, summarizeBatch, type ProgressCheckpoint } from "./progress-guard.js";
 import { makeError } from "../types/error.js";
 import { FailOpenModelInvocationAudit, omitLiveImageBytes } from "./model-audit.js";
@@ -116,21 +117,25 @@ export async function* runLoop(
     checkpoint?: ProgressCheckpoint,
     pairedFacts?: ResumableRunFacts,
   ): Promise<ContextMessage[]> => {
+    const pause = pairedFacts?.goal?.pending;
+    const next = pairedFacts?.finalOutcome ? "COMPLETED"
+      : pairedFacts?.recoveryCheckpointId ? "RECOVERY_REQUIRED"
+      : pause === "PAUSED" || pause === "BLOCKED" ? "PAUSED" : undefined;
     lastSequence = await ports.transcript.append({
       runId,
       kind: "MESSAGE",
       message,
       ...(checkpoint ? { meta: { progress: checkpoint } } : {}),
       pairedFacts,
-      ...(pairedFacts?.finalOutcome ? { budgetTransition: { from: "RUNNING", to: "COMPLETED" } as const }
-        : pairedFacts?.recoveryCheckpointId ? { budgetTransition: { from: "RUNNING", to: "RECOVERY_REQUIRED" } as const }
-          : {}),
+      ...(next && { budgetTransition: { from: "RUNNING", to: next } }),
       createdAt: now(),
     });
     return [...messages, message];
   };
 
   const initial = deps.resumeFrom ?? initialRunFacts(spec.createdAt);
+  let goal: GoalCheckpoint | undefined = spec.input.goal
+    ? initial.goal ?? { continuations: 0, misses: 0 } : undefined;
   let consecutiveNoGain = initial.consecutiveNoGain ?? 0;
   let compactionRetryTurn = initial.compactionRetryTurn;
   const evidence = copyEvidence(initial);
@@ -151,7 +156,7 @@ export async function* runLoop(
   const drift = new DriftDetector(ports.protocol.profile);
 
   // 只在批结算后比较观察内容。恢复窗口来自原始 transcript，不受 Compact 影响。
-  const progress = new ProgressGuard(deps.initialProgress);
+  const progress = new ProgressGuard(deps.initialProgress, spec.input.goal);
   /**
    * 每个字段只报一次。
    *
@@ -175,6 +180,7 @@ export async function* runLoop(
   const snapshotFacts = (
     checkpoint: Pick<LoopState, "turnCount" | "budgetUsage" | "consecutiveFailures"> = state,
   ): ResumableRunFacts => ({
+    ...(goal && { goal }),
     pendingJobs: interrupts.jobs.pending(), modelAttempt,
     consecutiveNoGain, compactionRetryTurn,
     turnCount: checkpoint.turnCount,
@@ -369,6 +375,18 @@ export async function* runLoop(
   }
 
   while (true) {
+    if (goal?.pending && !summaryOnly) {
+      // 候选回复可能已提交而进程来不及投递提示。消费标记与提示一起落盘，恢复不漏发、不重发。
+      const text = goalFeedback(goal);
+      const resumed = goal.pending !== "CONTINUE";
+      goal = {
+        ...goal, pending: undefined, report: undefined,
+        ...(resumed && { misses: 0, automaticChecks: 0, reason: undefined }),
+      };
+      state = { ...state, messages: await appendAndPush(state.messages, {
+        role: "user", origin: "RUNTIME", turn: state.turnCount, content: [{ type: "text", text }],
+      }, progress.afterGoalReview(resumed), snapshotFacts()) };
+    }
     const pendingProgress = progress.checkpoint.pending;
     if (pendingProgress) {
       // 配对已提交、状态投影还没写完时崩溃，恢复也不能绕过硬停。
@@ -392,6 +410,9 @@ export async function* runLoop(
     const pending = interrupts.interjections.drain();
     if (pending.length > 0) {
       for (const { content, id } of pending) {
+        if (goal) goal = {
+          ...goal, report: undefined, observationTurn: undefined, reason: undefined, misses: 0, automaticChecks: 0,
+        };
         // 【定】插话不得创建 Grant、改变 Policy、批准 Action。
         // 它只是一条 USER_PROVIDED 的消息。
         state = {
@@ -402,7 +423,7 @@ export async function* runLoop(
             interjectionId: id,
             turn: state.turnCount,
             content: [{ type: "text", text: `[执行中插话] ${content}` }],
-          }),
+          }, goal && progress.afterGoalReview(true), goal && snapshotFacts()),
         };
         yield await emit("InterjectionAccepted", { content });
       }
@@ -999,11 +1020,28 @@ export async function* runLoop(
     let outcome: ReturnType<typeof settleOutcome> | undefined;
     const discard = expired || invalidReply || invocation.interrupted || emptyOutput || truncatedToolCall;
     // 生成期间收到的新指示尚未送达模型。保留本轮回复，下一轮先投递插话再继续。
-    const conclude = !discard && !interrupts.aborted && complete && (!interrupts.interjections.pending || summaryOnly);
-    if (conclude) {
+    const candidate = !discard && !interrupts.aborted && complete && (!interrupts.interjections.pending || summaryOnly);
+    // 先检查目标再关闭执行段。过早回收会把还可以领取的结果变成未知副作用。
+    // 已经拒批或明确声明未满足时沿用既有非成功结算，不能让续跑变成反复索要授权。
+    let reviewed = goal;
+    if (candidate && goal && !summaryOnly && !goal.denied && !recoveryItems.length &&
+        !completionSignals.some((signal) => signal.kind === "MODEL_DECLARED_UNMET") &&
+        !unresolvedVerifications(verifications).failed.some((v) => v.unmetCause === "USER_REJECTED")) {
+      reviewed = reviewGoal(goal, {
+        truncated: invocation.stopReason === "max_tokens" || !textOf(invocation.content),
+        jobs: interrupts.jobs.pending().length,
+        pendingAgents: delegation?.outstanding().length ?? 0,
+        delegationGaps: finalAgentGaps().length,
+        missingDelivery: hasMissingDelivery(completionSignals, artifactChecks),
+      });
+    }
+    const conclude = candidate && !reviewed?.pending;
+    const pauseGoal = candidate && (reviewed?.pending === "PAUSED" || reviewed?.pending === "BLOCKED");
+    if (conclude || pauseGoal) {
       // 回收会让出执行权，其他并行请求在此期间也要看到完整的累计用量。
       pool?.record(runId, usageAfter);
-      await closeForFinish();
+      if (pauseGoal) await closeJobs("PAUSE");
+      else await closeForFinish();
       batchCheckpoint.budgetUsage.activeWallClockMs = Math.max(activeNow(), usageAfter.activeWallClockMs);
     }
     const interrupted = invocation.interrupted || interrupts.aborted;
@@ -1015,6 +1053,8 @@ export async function* runLoop(
     } else {
       pool?.record(runId, batchCheckpoint.budgetUsage);
       lastAssistantText = textOf(invocation.content) ?? lastAssistantText;
+      // 新调用落盘后，即使在工具配对前崩溃也不能套用上一次的申请。
+      if (goal) goal = complete ? reviewed : { ...goal, report: undefined };
       const facts = snapshotFacts(batchCheckpoint);
       if (conclude) {
         outcome = settleOutcome({
@@ -1022,6 +1062,13 @@ export async function* runLoop(
           replyTruncated: invocation.stopReason === "max_tokens",
           delegatedGaps: finalAgentGaps(),
         });
+        if (goal?.denied && outcome.kind === "SUCCESS") {
+          outcome.kind = goal.denied.byHuman ? "USER_REJECTED" : "COMPLETED_WITH_LIMITS";
+          outcome.incompleteItems.push({
+            what: goal.denied.byHuman ? "用户拒绝了目标中的操作" : "目标中的操作未获授权",
+            why: "此后没有新的工作回执可以支持验收。",
+          });
+        }
         if (summaryOnly && outcome.kind === "SUCCESS") outcome.kind = "COMPLETED_WITH_LIMITS";
         facts.finalOutcome = outcome;
       }
@@ -1187,9 +1234,12 @@ export async function* runLoop(
       );
     }
 
+    if (pauseGoal) return { terminal: { reason: "PAUSED" } };
     if (complete) {
       state = nextState(state, { messages, ...batchCheckpoint, modelErrorRetries: 0, outputLimitRecoveries: 0,
-        maxOutputTokensOverride: undefined }, { reason: "NEXT_TURN" });
+        maxOutputTokensOverride: undefined }, goal?.pending === "CONTINUE"
+        ? { reason: "GOAL_CONTINUATION", detail: goal.reason!, count: goal.continuations }
+        : { reason: "NEXT_TURN" });
       yield await emit("LoopContinued", { transition: state.transition as Continue });
       continue;
     }
@@ -1221,14 +1271,16 @@ export async function* runLoop(
       // 人工决定会覆盖这一组全部未知副作用，不能让需要核实的后台任务隐藏在段内。
       await closeJobs("PAUSE");
     }
-    const { checkpoint, consecutiveFailures } = progress.settle(
-      [summarizeBatch(batchOutcome, registry)], state.consecutiveFailures, mustRecover,
-    );
+    const part = summarizeBatch(batchOutcome, registry);
+    const { checkpoint, consecutiveFailures } = progress.settle([part], state.consecutiveFailures, mustRecover);
     const settled = {
       turnCount: batchCheckpoint.turnCount,
       consecutiveFailures,
       budgetUsage: { ...batchCheckpoint.budgetUsage, activeWallClockMs: activeNow() },
     };
+    if (goal) {
+      goal = goalAfterResults(goal, batchOutcome.results, settled.turnCount, invocation.toolCalls, registry);
+    }
     const paired = snapshotFacts(settled);
     if (mustRecover) paired.recoveryCheckpointId = ports.ids.next("recovery");
     messages = await appendAndPush(messages, {

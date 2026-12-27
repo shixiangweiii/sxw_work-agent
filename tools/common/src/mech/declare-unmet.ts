@@ -94,6 +94,7 @@ export async function executeDeclareUnmet(
   }
   return {
     ok: true,
+    goalEvidence: "AUXILIARY",
     output: JSON.stringify({
       status: "DECLARED",
       note: "已记下。这次任务的结算会如实标出这一条没满足；在最终总结里照常说明即可。",

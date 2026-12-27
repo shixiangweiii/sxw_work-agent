@@ -70,7 +70,7 @@ export async function executeManageProcess(
   const { action, process_id: id, yield_time_ms: yieldMs = DEFAULT_WAIT_MS } = input;
   if (!ctx.jobs) return invalid("当前执行段不支持管理作业。");
   if (action === "list") {
-    return { ok: true, output: JSON.stringify({ jobs: ctx.jobs.list() }), sideEffectState: "NO_EFFECT" };
+    return { ok: true, goalEvidence: "AUXILIARY", output: JSON.stringify({ jobs: ctx.jobs.list() }), sideEffectState: "NO_EFFECT" };
   }
   if (action !== "wait" && action !== "stop") return invalid("action 须为 list、wait 或 stop。");
   if (typeof id !== "string" || !id.trim() || /^\s*[+-]?\d+\s*$/.test(id)) {

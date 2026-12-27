@@ -73,9 +73,10 @@ function reject(safeMessage: string): ToolExecutionOutcome {
   };
 }
 
-function receipt(child: Child, fields = {}): ToolExecutionOutcome {
+function receipt(child: Child, fields = {}, receivedWork = false): ToolExecutionOutcome {
   return {
     ok: true, sideEffectState: "NO_EFFECT",
+    ...(!receivedWork && { goalEvidence: "AUXILIARY" as const }),
     output: JSON.stringify({ agentId: child.id, status: child.status, ...fields }),
   };
 }
@@ -412,11 +413,14 @@ class Family implements DelegationSession {
     const { incompleteItems: gaps, kind: outcome } = finalOutcome;
     const truncated = (summary?.length ?? 0) > SUMMARY_CHARS || gaps.length > MAX_GAPS ||
       gaps.some(({ what, why }) => what.length > GAP_CHARS || why.length > GAP_CHARS);
-    const result = this.received.get(child.id) ?? {
+    const prior = this.received.get(child.id);
+    const result = prior ?? {
       agentId: child.id, outcome, truncated,
       ...(cancel && outcome === "CANCELLED" ? { resolution: "父模型主动取消此次委派。" } : {}),
     };
     this.received.set(child.id, result);
+    // 同一子任务的结果可重复读取，但只有首次完整领取能提供新的工作依据。
+    const receivedWork = !prior && !cancel && outcome === "SUCCESS" && !truncated;
     return receipt(child, {
       outcome, needsResolution: needsResolution(result), resolution: result.resolution,
       summary: summary && clip(summary, SUMMARY_CHARS),
@@ -424,7 +428,7 @@ class Family implements DelegationSession {
         ({ what: clip(what, GAP_CHARS), why: clip(why, GAP_CHARS) })) } : {}),
       truncated,
       usage: budgetUsage, diagnostic: child.diagnostic,
-    });
+    }, receivedWork);
   }
 }
 

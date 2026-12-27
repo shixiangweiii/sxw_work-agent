@@ -8,6 +8,7 @@
  * **在真实使用里一条都走不到**，因为没有任何入口能触发 resume：
  *
  *   npm run dev -- --task "统计 ./notes 下有几个文件，写一份 summary.txt"
+ *   npm run dev -- --goal "汇总 ./notes 的全部记录，写入 summary.txt 并核对条数"
  *   npm run dev -- --list-runs
  *   npm run dev -- --resume run_xxx
  *   npm run dev -- --resume run_xxx --recovery-checkpoint recovery_xxx --recovery-decision CONTINUE --recovery-note "已人工确认"
@@ -26,6 +27,7 @@ import type {
   ResumeOptions,
   RunEvent,
   RunSpec,
+  RunSnapshot,
   RunId,
   StartResult,
   TraceSinkPort,
@@ -75,7 +77,7 @@ import {
   type ApprovalMode,
   type AutoGrantVerdict,
 } from "./execution-policy.js";
-import { compose, prepareDwsTools, prepareSkills, gitProvenance } from "./compose.js";
+import { compose, GOAL_AGENT, goalObjective, isGoalCommand, prepareDwsTools, prepareSkills, gitProvenance } from "./compose.js";
 import {
   DEFAULT_STATE_DIR,
   defaultCloudSandboxConfigPath,
@@ -93,7 +95,7 @@ import {
 } from "./endpoints.js";
 import { assertKnownArgs, argValue, parseSkillsDir, RUN_VALUE_FLAGS } from "./entry-args.js";
 import { FileTraceSink, traceRunFields } from "./trace/file-sink.js";
-import { finishRendering, renderEvent } from "./render.js";
+import { finishRendering, renderEvent, renderGoal } from "./render.js";
 import { executionPlan, readExecutionPreferences, parseBudgetOptions } from "./execution-budgets.js";
 import { requestBudget, parseBudgetDecision, START_BUDGET_FLAGS, RESUME_BUDGET_FLAGS } from "./budget-prompt.js";
 import { StdinChannel } from "./stdin-channel.js";
@@ -175,9 +177,10 @@ interface Args {
 
 const recoveryFlags = ["recovery-checkpoint", "recovery-decision", "recovery-note"];
 const cliFlags = {
-  valueFlags: ["thinking-effort", ...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "trace", "db", "resume", ...recoveryFlags],
+  valueFlags: ["thinking-effort", ...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "goal", "trace", "db", "resume", ...recoveryFlags],
   switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
-  help: "  --approval confirm|default|auto   审批档位（默认 default）\n" +
+  help: "  --goal <验收目标>                 同 --task '/goal <验收目标>'，沿用所选预算\n" +
+    "  --approval confirm|default|auto   审批档位（默认 default）\n" +
     "  --thinking-effort off|low|high|max  新任务思考档位（支持时默认 high）\n" +
     "  --skills-dir <目录>               使用已审阅的技能，任务开头可用 $名称 指定\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
@@ -192,7 +195,7 @@ function assertModeArgs(argv: string[], mode: Mode): void {
     list: [...common, "list-runs"],
     start: [
       ...common, "meeting", "thinking-effort",
-      "task", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
+      "task", "goal", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
       ...BUDGET_VALUE_FLAGS, ...START_BUDGET_FLAGS,
     ],
     resume: [
@@ -211,6 +214,9 @@ function assertModeArgs(argv: string[], mode: Mode): void {
   if (supplied.has("trace") && supplied.has("no-trace")) {
     throw new Error("--trace 与 --no-trace 不能同时使用。");
   }
+  if (supplied.has("goal") && supplied.has("task")) {
+    throw new Error("--goal 与 --task 不能同时使用。");
+  }
   if (supplied.has("recovery-note") && !supplied.has("recovery-decision")) {
     throw new Error("--recovery-note 必须与 --recovery-decision 一起使用。");
   }
@@ -218,7 +224,7 @@ function assertModeArgs(argv: string[], mode: Mode): void {
       (supplied.has("recovery-checkpoint") && !argValue(argv, "recovery-checkpoint")?.trim())) {
     throw new Error("--recovery-checkpoint 和 --recovery-decision 必须一起使用。请先用 --resume 查看待核实项。");
   }
-  for (const name of [...recoveryFlags, ...RESUME_BUDGET_FLAGS]) {
+  for (const name of ["goal", ...recoveryFlags, ...RESUME_BUDGET_FLAGS]) {
     if (argv.indexOf("--" + name) !== argv.lastIndexOf("--" + name)) throw new Error("--" + name + " 不可重复指定。");
   }
 }
@@ -236,7 +242,7 @@ function parseArgs(argv: string[]): Args {
     throw new Error("恢复时只有转长任务可以设置连续失败保护");
   }
   const meeting = argv.includes("--meeting");
-  if (meeting && ["--task", "--computer", "--mcp-config", "--cloud-sandbox-config", "--skills-dir", "--computer-apps",
+  if (meeting && ["--task", "--goal", "--computer", "--mcp-config", "--cloud-sandbox-config", "--skills-dir", "--computer-apps",
     "--computer-allow-browsers", "--sandbox"].some((flag) => argv.includes(flag))) {
     throw new Error("会后跟进使用固定任务和文件、计划、待办工具，不接受额外任务或执行环境选项。");
   }
@@ -260,11 +266,16 @@ function parseArgs(argv: string[]): Args {
    * 调的是同一个函数 —— 抄一份的话，两个入口的枚举迟早会不一致。
    */
   const endpoint = parseEndpointArg(argv);
+  const goal = get("goal");
+  const task = meeting ? meetingTask : goal !== undefined ? "/goal " + goal :
+    get("task") ?? "看看 workspace 根目录里有什么，然后写一份 summary.txt 说明你看到了什么。";
+  // 非法目标在开启 MCP 等宿主进程之前就拒绝。装配新 Run 时与 Web 共用同一解析入口。
+  if (mode === "start") goalObjective(task);
 
   return {
     mode,
     meeting,
-    task: meeting ? meetingTask : get("task") ?? "看看 workspace 根目录里有什么，然后写一份 summary.txt 说明你看到了什么。",
+    task,
     workspace,
     // 决 3：默认放行（有限 auto-grant）。ADR-0012 起它是三档轴的中间一档。
     approval: parseApprovalMode(get("approval")),
@@ -643,7 +654,7 @@ async function listRuns(dbPath: string): Promise<void> {
           String(r.runId).padEnd(22),
           r.status.padEnd(20),
           new Date(r.updatedAt).toLocaleString().padEnd(20),
-          preview(r.task),
+          (r.agentSpecId === GOAL_AGENT ? "[目标] " : "") + preview(r.task),
         ].join(" "),
       );
       for (const child of await store.children(r.runId)) {
@@ -652,7 +663,7 @@ async function listRuns(dbPath: string): Promise<void> {
       }
     }
     console.log(
-      `\n可恢复的状态：CANCELLED / RECOVERY_REQUIRED / BUDGET_REQUIRED / RUNNING（上次崩了）。` +
+      `\n可恢复的状态：PAUSED / CANCELLED / RECOVERY_REQUIRED / BUDGET_REQUIRED / RUNNING（上次崩了）。` +
         `\n  npm run dev -- --resume <RunId>（请使用父任务编号）`,
     );
   } finally {
@@ -724,6 +735,7 @@ async function prepareResume(
     const facts = readRunFacts(entries);
     if (!facts) throw new Error("缺少初始运行事实，无法安全恢复。");
     console.log(`resume   : ${runId}（上次状态 ${status}，已跑 ${facts.turnCount} 轮）`);
+    if (frozen.input.goal) console.log("恢复目标 · " + forTerminal(frozen.input.task));
     for (const item of readRecoveryDecisions(entries)) {
       console.log("核实记录 · " + forTerminal([new Date(item.at).toLocaleString(), item.recoveryCheckpointId,
         item.decision, item.items.map((i) => i.what).join("、"), item.note].filter(Boolean).join(" · ")));
@@ -756,14 +768,20 @@ async function prepareResume(
 
 async function finishSegment(
   args: Args, argv: string[], runId: string, { terminal, outcome }: StartResult,
-  entries: TranscriptEntry[], fileSink?: FileTraceSink,
+  entries: TranscriptEntry[], fileSink?: FileTraceSink, goal?: RunSnapshot["goal"],
 ): Promise<void> {
   finishRendering();
   console.log(`\n${"─".repeat(60)}`);
   console.log(`RunId   : ${runId}`);
   console.log(`Terminal: ${terminal.reason}`);
-  // 等待预算或外部核实时尚未结算。
+  // 等待预算、外部核实或暂停目标时尚未结算。
   console.log(`Outcome : ${outcome?.kind ?? "（未结算：Run 停在非终态）"}`);
+  if (goal) renderGoal(goal);
+  if (terminal.reason === "PAUSED") {
+    const command = recoveryCommand(argv, runId);
+    console.log(args.dbPath === ":memory:" ? "本次使用内存库，退出后无法续跑。" :
+      command ? "处理阻塞后可恢复原任务 · " + command : "请在原入口使用 --resume " + forTerminal(runId));
+  }
   // R-7：kind 只说了「算不算成功」，summary 才说了「究竟发生了什么」。
   // 少了这一行，模型明确拒绝任务的那种 Run，用户看到的只有一个 SUCCESS。
   if (outcome?.summary) {
@@ -878,6 +896,18 @@ async function main(): Promise<void> {
         console.log(`  \x1b[33m还没有正在跑的 Run，这句话没有去处\x1b[0m：${text}`);
         return;
       }
+      if (isGoalCommand(text)) {
+        if (/^\/goal(?:\s+status)?$/iu.test(text) && active) {
+          // 查询只读当前 Run。这里不能走插话，插话会使已提交的验收申请过期。
+          void active.runtime.inspect(asId<RunId>(currentRunId)).then((snapshot) => {
+            if (snapshot?.goal) renderGoal(snapshot.goal);
+            else console.log("  当前任务没有设置目标。");
+          }).catch(() => console.log("  无法读取当前目标状态。"));
+        } else {
+          console.log("  运行中可用 /goal 查看目标。请用 Ctrl+C 停止，--resume 恢复，--goal 设置新任务。");
+        }
+        return;
+      }
       if (!interjectInto(currentRunId, text)) {
         console.log("  当前执行段不接收插话，这条消息未排队。");
         return;
@@ -887,7 +917,7 @@ async function main(): Promise<void> {
   });
 
   // 第一个事件发生前已绑定本次创建或恢复的规格。预算追加开启的新执行段共用它。
-  let traceSpec: RunSpec;
+  let traceSpec: RunSpec | undefined;
   const traceTarget = args.trace;
   const newSink = (childSpec?: RunSpec) => traceTarget
     ? new FileTraceSink(
@@ -897,14 +927,18 @@ async function main(): Promise<void> {
           traceTarget === true || childSpec
             ? resolve(workspaceStorage(args.workspace).traceDir, `${runId}.jsonl`)
             : resolve(traceTarget),
-        () => ({
-          ...gitProvenance(),
-          nodeVersion: process.version,
-          entry: "cli",
-          ...traceRunFields(childSpec ?? traceSpec),
-          workspaceRoot: args.workspace,
-          startedAt: new Date().toISOString(),
-        }),
+        () => {
+          const spec = childSpec ?? traceSpec;
+          if (!spec) throw new Error("Trace 首次事件缺少本次 Run 的执行规格。");
+          return {
+            ...gitProvenance(),
+            nodeVersion: process.version,
+            entry: "cli",
+            ...traceRunFields(spec),
+            workspaceRoot: args.workspace,
+            startedAt: new Date().toISOString(),
+          };
+        },
         (warning) => { finishRendering(); console.warn(warning); },
       )
     : undefined;
@@ -1130,10 +1164,13 @@ async function main(): Promise<void> {
     let gen: AsyncGenerator<RunEvent, StartResult>;
 
     if (args.mode === "resume") {
+      if (!traceSpec) throw new Error("恢复执行前缺少原 Run 的执行规格。");
       gen = composed.runtime.resume(asId<RunId>(runId), { ...resumeOptions(args), signal: sigint.signal });
     } else {
       console.log();
       const spec = composed.makeRunSpec(args.task, { applicationBudget: newBudget, thinkingEffort: args.thinkingEffort });
+      if (spec.input.goal) console.log("目标模式 · 收尾前核验，沿用本次预算。" +
+        (stdin.isInteractive ? "自由输入时键入 /goal 查看进度。" : ""));
       if (spec.agentSpec.model.parameters.thinkingEffort) console.log("思考档位 " + spec.agentSpec.model.parameters.thinkingEffort);
       traceSpec = spec;
       gen = composed.runtime.start(spec);
@@ -1153,11 +1190,13 @@ async function main(): Promise<void> {
         renderEvent(e);
         r = await gen.next();
       }
-      const entries = await composed.ports.transcript.readAll(asId<RunId>(runId));
-      await finishSegment(args, argv, runId, r.value, entries, fileSink);
+      const id = asId<RunId>(runId);
+      const entries = await composed.ports.transcript.readAll(id);
+      const snapshot = traceSpec.input.goal || r.value.terminal.reason === "BUDGET_REQUIRED"
+        ? await composed.runtime.inspect(id, entries) : undefined;
+      await finishSegment(args, argv, runId, r.value, entries, fileSink, snapshot?.goal);
       if (r.value.terminal.reason !== "BUDGET_REQUIRED") break;
       elevated.delete(runId);
-      const snapshot = await composed.runtime.inspect(asId<RunId>(runId));
       if (!snapshot?.budget.checkpoint) break;
       const decision = await requestBudget(snapshot.budget,
         args.dbPath === ":memory:" ? undefined : recoveryCommand(argv, runId), stdin, sigint.signal);

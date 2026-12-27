@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUp, ChartColumn, Check, ChevronDown, Files, FileText, Gauge, ListChecks, LoaderCircle, MessageSquarePlus,
-  BookOpen, NotebookPen, Plus, Search, ShieldCheck, ShieldQuestion, Square, X, Zap,
+  BookOpen, NotebookPen, Plus, Search, ShieldCheck, ShieldQuestion, Square, Target, X, Zap,
 } from "lucide-react";
 import type { UiThinkingEffort, UiConversation, UiRunDetail, UiServiceInfo, UiStateResponse } from "../../web-api.js";
 import { Menu, Modal } from "./controls.js";
@@ -16,6 +16,15 @@ const suggestions = [
 ];
 
 const effortLabels = { off: "关闭", low: "低", high: "高", max: "最大" };
+
+function goalHint(objective: string, live: boolean) {
+  if (live) return "无法通过插话设置目标，请在新任务或下一次追问中使用 /goal。";
+  if (!objective) return "请写下目标和验收条件，例如「整理待办并核对每一条的来源」。";
+  if (/^(?:pause|resume|clear|status|edit(?:\s.*)?)$/isu.test(objective)) {
+    return "请在 /goal 后填写具体目标，在对话中查看进度、停止或恢复执行。";
+  }
+  if (Array.from(objective).length > 4000) return "目标最多 4000 个字符，请把详细要求放在文件里。";
+}
 
 const modes = {
   DEFAULT: { name: "默认审批", Icon: ShieldCheck, help: "项目内可逆写入自动放行，执行命令等需要确认。" },
@@ -83,10 +92,14 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   const resumable = !!task && !live && !["COMPLETED", "FAILED"].includes(task.status);
   const meetingMode = !task && meeting && !!service.meetingTask;
   const content = meetingMode ? service.meetingTask! : text;
+  // 草稿只存一份文本。菜单、手输、取消和切换项目后恢复草稿都从同一前缀判定。
+  const goal = !meetingMode && /^\/goal(?:\s|$)/u.test(text.trimStart());
+  const objective = goal ? text.trimStart().slice("/goal".length).trimStart() : text;
+  const goalIssue = goal && goalHint(objective.trimEnd(), live);
   const elevated = live && active === service.elevatedRunId;
   const mode = elevated ? modes.AUTO : modes[service.approvalModeId];
   const selected = service.modelOptions.find((option) => option.endpoint === modelChoice)!;
-  const canSend = content.trim() && !sending && !busy && !otherLive && !resumable &&
+  const canSend = content.trim() && !goalIssue && !sending && !busy && !otherLive && !resumable &&
     !(live && queued?.runId === active) && (live || selected.available);
   const currentModel = live ? last?.spec.modelId : selected.modelId;
   const customLimits = !!budget.limits && Object.keys(budget.limits).length > 0;
@@ -123,6 +136,11 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
   function insert(value: string) {
     setMeeting(false);
     updateDraft(text ? text.trimEnd() + "\n" + value : value);
+    textarea.current?.focus();
+  }
+
+  function toggleGoal() {
+    updateDraft(goal ? objective : "/goal " + text.trimStart());
     textarea.current?.focus();
   }
 
@@ -230,9 +248,21 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
       <p>读取 minutes.md、corrections.md，将覆盖 plan.md 和 report.json。每笔创建待办都要你确认。</p>
     </div>}
     <div className="composer">
+      {goal && <div className="goal-hint" data-testid="goal-hint">
+        <Target size={17} />
+        <span id="goal-help" role="status">
+          <strong>本次目标</strong>
+          <span className={goalIssue && (objective || live) ? "amber" : ""}>
+            {goalIssue || "未达成时自动续跑，沿用本次预算和审批方式。"}
+          </span>
+        </span>
+        {!live && <button className="icon" aria-label="取消设为目标" title="保留文字，改为普通任务"
+          disabled={sending} onClick={toggleGoal}><X size={15} /></button>}
+      </div>}
       <textarea ref={textarea} rows={1} data-testid="composer" aria-label="任务内容"
+        aria-describedby={goal ? "goal-help" : undefined}
         value={content} readOnly={meetingMode || sending}
-        placeholder={live ? "补充说明，下一轮送达。可唤醒进程等待，命令继续运行…" : task ? "继续对话…" : "描述任务，交给 Atlas 处理…"}
+        placeholder={live ? "补充说明，下一轮送达。可唤醒进程等待，命令继续运行…" : task ? "继续对话…" : "描述任务，或输入 /goal 设定目标…"}
         onChange={(e) => updateDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -241,9 +271,12 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
         }} />
       <div className="toolbar">
         {!live && <Menu label="快捷任务和执行预算" trigger={<Plus />} align="left" above className="icon add-option">
+          {!meetingMode && <button data-testid="goal-toggle" disabled={sending} onClick={toggleGoal}>
+            <Target /><span>{goal ? "改为普通任务" : "设为目标"}<small>/goal · 在本次预算内自动续跑</small></span>
+          </button>}
           <div className="menu-caption">快捷任务</div>
           {suggestions.map(({ Icon, label, prompt }) => <button key={label} onClick={() => insert(prompt)}><Icon />{label}</button>)}
-          {!task && service.meetingTask && <button onClick={() => setMeeting(true)}><ListChecks />会后跟进 · 钉钉待办</button>}
+          {!task && !goal && service.meetingTask && <button onClick={() => setMeeting(true)}><ListChecks />会后跟进 · 钉钉待办</button>}
           <hr />
           {!meetingMode && service.skills && <button disabled={sending} onClick={() => setShowSkills(true)}>
             <BookOpen />选择技能
@@ -298,8 +331,8 @@ export function Composer({ state, task, last, active, choose, refresh, toast, bu
     {showSkills && !live && !meetingMode && service.skills && <SkillPicker skills={service.skills}
       close={() => setShowSkills(false)} insert={(name) => {
         const prefix = "$" + name;
-        const current = text.trimStart();
-        if (!current.startsWith(prefix + " ") && current !== prefix) updateDraft(prefix + " " + current);
+        const current = objective.trimStart();
+        if (!current.startsWith(prefix + " ") && current !== prefix) updateDraft((goal ? "/goal " : "") + prefix + " " + current);
         setShowSkills(false);
         requestAnimationFrame(() => textarea.current?.focus());
       }} />}

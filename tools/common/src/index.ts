@@ -62,6 +62,7 @@ import {
 import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/ask-user.js";
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
+import { executeUpdateGoal, updateGoalSnapshot } from "./mech/update-goal.js";
 import { agentToolSnapshot, executeAgentTool, type SubagentChannel } from "./mech/subagents.js";
 import { isInsideWorkspace, openTextSource, readFileForVerification, resolveToolPath, textFileInputRefusal, textSizeRefusal } from "./fs/fs-common.js";
 import { artifactKindOf } from "./artifact-checks/index.js";
@@ -89,6 +90,7 @@ export type { HandoffChannel } from "./mech/request-handoff.js";
 export type { QuestionChannel } from "./mech/ask-user.js";
 export { declareUnmetSnapshot } from "./mech/declare-unmet.js";
 export { updatePlanSnapshot } from "./mech/update-plan.js";
+export { updateGoalSnapshot } from "./mech/update-goal.js";
 export { agentToolSnapshot, type SubagentChannel } from "./mech/subagents.js";
 export { attachmentSnapshot, AttachmentHandler, snapshotAttachment } from "./mech/attachment.js";
 export { listDirSnapshot } from "./fs/list-dir.js";
@@ -160,6 +162,9 @@ export const commonMechanismTools: ToolSnapshot[] = [
 ];
 
 export const commonTools: ToolSnapshot[] = [...commonSceneTools, ...commonMechanismTools];
+
+// 组合器认领可选目标工具，只有目标 Run 的冻结表才允许模型调用。
+const handledTools = new Set([...commonTools, updateGoalSnapshot].map((t) => t.definition.name));
 
 // ══════════════════════════════════════════════════════════ Handler
 
@@ -347,6 +352,8 @@ export class CommonToolHandler implements ToolHandlerPort {
           ctx,
           this.deps.question,
         );
+      case "update_goal":
+        return executeUpdateGoal(input);
       case "update_plan":
         return executeUpdatePlan({
           goal: String(input["goal"] ?? ""),
@@ -444,7 +451,7 @@ export class CommonToolHandler implements ToolHandlerPort {
 
   /** 组合器按它决定要不要把这次调用交给本 Handler。 */
   handles(toolName: string): boolean {
-    return commonTools.some((t) => t.definition.name === toolName);
+    return handledTools.has(toolName);
   }
 }
 
@@ -606,7 +613,7 @@ export class CommonVerifier implements VerificationPort {
 
   /** 组合器按它决定要不要把这次观察交给本 Verifier。 */
   handles(toolName: string): boolean {
-    return commonTools.some((t) => t.definition.name === toolName);
+    return handledTools.has(toolName);
   }
 }
 

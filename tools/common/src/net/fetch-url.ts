@@ -340,6 +340,8 @@ export async function executeFetchUrl(
 
     return {
       ok: true,
+      // 错误响应和因超限未取回的正文可用于诊断，不能单独支撑目标已达成。
+      ...((!res.ok || read.exceeded) && { goalEvidence: "NEGATIVE" as const }),
       output: JSON.stringify(body),
       ...(resources === undefined ? {} : { resources }),
       // 【定】NO_EFFECT：GET 不改变外部世界。

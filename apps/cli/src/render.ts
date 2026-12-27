@@ -5,7 +5,7 @@
  * 预算和交付物事实；不能依赖 Web 投影替终端补话。
  */
 
-import type { RunEvent } from "@workagent/harness-runtime";
+import type { RunEvent, RunSnapshot } from "@workagent/harness-runtime";
 import { contextDiagnostic } from "./context-diagnostics.js";
 import { stripUnsafeDisplayChars } from "./execution-policy.js";
 
@@ -36,6 +36,19 @@ const GREEN = "\x1b[32m";
  */
 let streaming = false;
 
+export function renderGoal(goal: NonNullable<RunSnapshot["goal"]>): void {
+  finishRendering();
+  const label = { ACTIVE: "执行中", PAUSED: "已暂停", BLOCKED: "受阻", COMPLETE: "已达成", UNMET: "未达成" };
+  console.log(`目标 · ${label[goal.status]} (${goal.status}) · 自动续跑 ${goal.continuations} 次`);
+  console.log("  " + stripUnsafeDisplayChars(goal.objective));
+  const stepLabel = { completed: "已完成", in_progress: "执行中", pending: "待办", blocked: "受阻" };
+  for (const step of goal.steps ?? []) {
+    console.log(`  [${stepLabel[step.status]}] ${stripUnsafeDisplayChars(step.step)}`);
+  }
+  if (goal.reason) console.log("  原因 · " + stripUnsafeDisplayChars(goal.reason));
+  if (goal.evidence) console.log("  模型报告 · " + stripUnsafeDisplayChars(goal.evidence));
+}
+
 export function renderEvent(e: RunEvent): void {
   const tag = (s: string, color = CYAN): string => `${color}[${s}]${RESET}`;
 
@@ -49,7 +62,7 @@ export function renderEvent(e: RunEvent): void {
     case "RunStarted":
       console.log(
         `${tag("RunStarted")} endpoint=${e.payload.endpointId} model=${e.payload.modelId}\n` +
-          `${DIM}任务：${e.payload.task}${RESET}`,
+          `${DIM}任务：${stripUnsafeDisplayChars(e.payload.task)}${RESET}`,
       );
       break;
 
@@ -233,9 +246,15 @@ export function renderEvent(e: RunEvent): void {
       );
       break;
 
-    case "LoopContinued":
-      console.log(`${DIM}  ↻ continue: ${e.payload.transition.reason}${RESET}`);
+    case "LoopContinued": {
+      const transition = e.payload.transition;
+      if (transition.reason === "GOAL_CONTINUATION") {
+        console.log(tag("目标续跑 " + transition.count, YELLOW), stripUnsafeDisplayChars(transition.detail));
+      } else {
+        console.log(`${DIM}  ↻ continue: ${transition.reason}${RESET}`);
+      }
       break;
+    }
 
     case "BudgetCheckpointSaved":
     case "BudgetExtensionRequested":
@@ -270,6 +289,10 @@ export function renderEvent(e: RunEvent): void {
       break;
 
     case "NoProgressDetected":
+      if (e.payload.idle) {
+        console.log(tag("无进展", RED), `已连续 ${e.payload.repeats} 批没有取得有效工作回执。`);
+        break;
+      }
       console.log(
         `${tag("无进展", RED)} ${e.payload.cycleLength} 批一轮，重复 ${e.payload.repeats} 次，末批 ${e.payload.toolName} ` +
           `(${e.payload.inputDigest})`,

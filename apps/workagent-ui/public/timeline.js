@@ -2,7 +2,24 @@ import { el, truncate } from "./inspector-dom.js";
 
 // ── 时间线
 
+function goalCard({ objective, status, continuations, steps = [], reason, evidence }) {
+  const labels = { ACTIVE: "进行中", BLOCKED: "受阻", PAUSED: "已暂停", COMPLETE: "已达成", UNMET: "未达成" };
+  const tone = status === "COMPLETE" ? "ok" : status === "ACTIVE" ? "" : "warn";
+  return el("section", { class: "result-summary goal-card " + tone, "data-testid": "run-goal", "data-status": status }, [
+    el("div", { class: "summary-heading" }, [
+      el("strong", { text: "目标 · " + labels[status] + "（" + status + "） · 自动续跑 " + continuations + " 次" }),
+    ]),
+    el("div", { text: objective, dir: "auto" }),
+    reason && el("div", { class: "summary-detail", text: "检查说明　" + reason }),
+    evidence && el("div", { class: "summary-detail", text: "模型提供的证据　" + evidence }),
+    steps.length > 0 && el("ol", { "aria-label": "模型计划" }, steps.map((item) => el("li", {}, [
+      el("span", { class: "mono muted", text: item.status }), "　", el("bdi", { text: item.step }),
+    ]))),
+  ]);
+}
+
 export function renderTimeline(view, d, { stream, expanded }) {
+  if (d.goal) view.appendChild(goalCard(d.goal));
   if (stream) {
     view.appendChild(el("div", { class: "entry ASSISTANT_MESSAGE" }, [
       el("div", { class: "head" }, [el("span", { class: "tag", text: "正在输出" })]),

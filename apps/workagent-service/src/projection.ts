@@ -397,6 +397,10 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
   switch (ev.type) {
     case "RunStarted":
       return mk(`Run 开始：${ev.payload.modelId} @ ${ev.payload.endpointId}`);
+    case "LoopContinued": {
+      const t = ev.payload.transition;
+      return t.reason === "GOAL_CONTINUATION" ? mk(`目标检查 · 第 ${t.count} 次续跑 · ${t.detail}`, "WARN") : undefined;
+    }
     case "LoopTerminated":
       return mk(
         `循环终止：${ev.payload.terminal.reason} → outcome ${ev.payload.outcome.kind}` +
@@ -456,6 +460,7 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
     case "ProgressWarning":
       return mk(`已提示模型换一种策略。每 ${ev.payload.cycleLength} 批操作重复一次。`, "WARN");
     case "NoProgressDetected":
+      if (ev.payload.idle) return mk(`已连续 ${ev.payload.repeats} 批没有取得有效工作回执。`, "ERROR");
       return mk(
         `无进展，每 ${ev.payload.cycleLength} 批循环一次，重复 ${ev.payload.repeats} 次，末批 ${ev.payload.toolName}（digest ${ev.payload.inputDigest}）`,
         "ERROR",
@@ -496,7 +501,7 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
         "WARN",
       );
     default:
-      // TurnStarted / LoopContinued / ContextFrameCompiled / ModelInvocationCompleted /
+      // TurnStarted / ContextFrameCompiled / ModelInvocationCompleted /
       // ActionBatchPlanned / ActionBatchSettled / ModelStreamDelta 都不进时间线 ——
       // 它们要么进「逐轮解剖」，要么是流式增量（正文已由 transcript 给出）。
       return undefined;

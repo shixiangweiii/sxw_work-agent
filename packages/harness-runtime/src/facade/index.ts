@@ -43,6 +43,7 @@ import type { ModelContent } from "../types/context.js";
 import { lastVisibleNote } from "../context/checkpoint.js";
 import { ProgressGuard, readProgressCheckpoint, summarizeBatch, type BatchPart } from "../loop/progress-guard.js";
 import { runLoop } from "../loop/run-loop.js";
+import { assertGoalMode, goalAfterResults, goalSnapshot } from "../loop/goal.js";
 import { invalidateArtifact, prepareDeliveryWithdrawals } from "../verification/recheck-deliverables.js";
 import { settleWallOutcome, unresolvedVerifications } from "../verification/settle-outcome.js";
 import { delegationFacts, delegationGaps, projectFamilyUsage } from "../budget/delegation.js";
@@ -174,6 +175,7 @@ export class HarnessRuntime {
       this.deps.currentExecutionPrivilege,
     );
     const frozen = freezeRunSpec(spec);
+    assertGoalMode(frozen);
     const budget = readBudgetState(frozen);
     if (this.deps.assertStartTools) await this.deps.assertStartTools();
     const segment = await this.deps.ports.runs.createRun({
@@ -243,6 +245,7 @@ export class HarnessRuntime {
       );
     }
 
+    assertGoalMode(spec);
     assertResumeEndpointMatches(
       { model: spec.agentSpec.model, profile: spec.endpointProfile },
       this.deps.currentEndpointProfile,
@@ -313,6 +316,11 @@ export class HarnessRuntime {
 
       const priorFacts = readRunFacts(entries);
       if (!priorFacts) throw new Error("缺少初始运行事实，无法确认已用预算");
+      // 即使状态仍是 RUNNING，上段退出后材料也可能变化。认领事务一并使旧证据失效，
+      // 但接续不清空无进展和预算计数，防止反复重开绕过保护。
+      if (priorFacts.goal) {
+        priorFacts.goal = { ...priorFacts.goal, report: undefined, observationTurn: undefined };
+      }
       const previous = priorFacts.modelAttempt;
       const interrupted = previous?.phase === "DISPATCHED" || previous?.phase === "STREAMING";
       if (interrupted) priorFacts.modelAttempt = { ...previous, phase: "INTERRUPTED_UNKNOWN_USAGE" };
@@ -388,6 +396,8 @@ export class HarnessRuntime {
         // 也不能消费较新的检查点。已提交的 SUMMARY 同时消耗唯一一次总结授权。
         segment = await ports.transcript.beginBudgetSegment({
           ...entry,
+          // 追加额度与旧申请失效必须是同一事务。授权通知处崩溃也不能直接沿用暂停前的申请。
+          ...(priorFacts.goal && { pairedFacts: priorFacts }),
           budgetTransition: { from: "BUDGET_REQUIRED", to: "RUNNING", expectedSequence: lastSeq },
         });
         lastSequence = segment.sequence;
@@ -422,7 +432,8 @@ export class HarnessRuntime {
         segment = await ports.transcript.beginBudgetSegment({
           runId, kind: "RUN_META", createdAt: ports.clock.now(), meta: { metaKind: "BUDGET_SEGMENT_RESUMED" },
           // 被取消的上一段仍可回看。新段认领时同时清除当前结算，首个模型决策点不能沿用 CANCELLED。
-          ...(interrupted || priorFacts.finalOutcome ? { pairedFacts: { ...priorFacts, finalOutcome: undefined } } : {}),
+          ...(interrupted || priorFacts.finalOutcome || priorFacts.goal
+            ? { pairedFacts: { ...priorFacts, finalOutcome: undefined } } : {}),
           budgetTransition: { from: current, to: "RUNNING", expectedSequence: lastSeq },
         });
         lastSequence = segment.sequence;
@@ -461,6 +472,13 @@ export class HarnessRuntime {
       }
 
       // ── §18.2 的三条分支
+      // 正常暂停也会回收未领取的作业。目标要继续验收时，让用户核实这些失效句柄，
+      // 否则它们会永久留在 recoveryItems 中，既没有核实入口，也永远无法通过验收。
+      if (spec.input.goal && !budget.summaryOnly) {
+        recoveryItems.forEach((item, i) => {
+          if (item.jobId) recoveryItems[i] = { ...item, blocksRun: true };
+        });
+      }
       const unpaired = findUnpairedToolUses(messages);
       // 未配对的委派可能先于主循环恢复并等待子任务。把耗时随配对写回，下一段接着计时。
       const replayClock = activeClock(() => ports.clock.now(), priorFacts.budgetUsage.activeWallClockMs);
@@ -470,7 +488,7 @@ export class HarnessRuntime {
 
       const blocked = () => recoveryItems.some((item) => item.blocksRun);
       // 工具回执可以逐条补，但一批只推进一次保护窗口。二次崩溃时继承同批已配对项。
-      const progress = new ProgressGuard(readProgressCheckpoint(entries));
+      const progress = new ProgressGuard(readProgressCheckpoint(entries), spec.input.goal);
       const batchStart = entries.findLastIndex((e) => e.message?.origin === "MODEL");
       const partial = entries.slice(batchStart + 1).filter((e) => e.meta?.replayedPart);
       const parts = partial.map((e) => e.meta!.replayedPart as BatchPart);
@@ -483,11 +501,18 @@ export class HarnessRuntime {
         branchCounts[branch] = (branchCounts[branch] ?? 0) + 1;
         const message: ContextMessage = { role: "user", origin: "TOOL", turn, content };
         parts.push(part ?? {
-          samples: [], waiting: false, aborted: false,
+          samples: [], waiting: false, waited: false, aborted: false, workReceipt: false,
           failed: content.some((c) => c.type === "tool_result" && c.isError),
           requiredPassed: false,
         });
         if (--remaining === 0) failures = progress.settle(parts, failures, blocked()).consecutiveFailures;
+        if (spec.input.goal) {
+          priorFacts.goal = goalAfterResults(
+            priorFacts.goal ?? { continuations: 0, misses: 0 }, content, turn, calls, registry,
+          );
+          // 补配对可能复用旧回执。验收仍须在当前执行段由模型重新观察。
+          priorFacts.goal.observationTurn = undefined;
+        }
         const pairedFacts = snapshotFacts();
         if (!interrupts.delegation) pairedFacts.budgetUsage = { ...pairedFacts.budgetUsage, activeWallClockMs: replayClock.read() };
         lastSequence = await ports.transcript.append({
@@ -927,7 +952,7 @@ export class HarnessRuntime {
       return {
         effect: observed,
         part: {
-          waiting: false, aborted: false, failed: !observed.applied,
+          waiting: false, waited: false, workReceipt: !!observed.applied, aborted: false, failed: !observed.applied,
           requiredPassed: required && !!observed.applied,
           samples: [{ name: def.name, batchIndex: 0, input: action.inputDigest, effect: resolvedEffect.digest,
             ok: !!observed.applied, observation: undefined, external: false, plan: false }],
@@ -1010,6 +1035,7 @@ export class HarnessRuntime {
 
     return {
       runId,
+      ...(spec.input.goal && { goal: goalSnapshot(spec.input.task, status, facts) }),
       recoveryCheckpointId: status === "RECOVERY_REQUIRED" ? facts?.recoveryCheckpointId : undefined,
       recoveryDecisions: readRecoveryDecisions(entries),
       jobs: this.interruptsByRun.get(String(runId))?.jobs.list() ?? [],

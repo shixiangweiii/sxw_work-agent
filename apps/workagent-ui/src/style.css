@@ -187,6 +187,15 @@ h1 {
   min-height: 38px; max-height: min(29dvh, 225px); caret-color: var(--accent);
 }
 .composer textarea::placeholder { color: var(--faint); }
+.goal-hint {
+  display: flex; gap: 9px; align-items: center; margin: -4px 0 10px;
+  border-radius: 11px; padding: 6px 8px 6px 12px; font-size: 13px;
+  color: var(--accent); background: color-mix(in srgb, var(--tint) 72%, var(--surface));
+}
+.goal-hint > svg { flex-shrink: 0; }
+.goal-hint > span { flex: 1; color: var(--muted); }
+.goal-hint strong { color: var(--accent); margin-right: 10px; white-space: nowrap; }
+.goal-hint .icon { width: 26px; height: 26px; }
 .home textarea { min-height: 63px; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 12px; }
 /* 侧栏、抽屉和本地化文字都会改变可用宽度。空间不足时模型和发送按钮一起换行。 */

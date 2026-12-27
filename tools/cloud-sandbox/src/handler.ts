@@ -232,7 +232,11 @@ export class CloudShellHandler implements ToolHandlerPort {
         : input.artifactPath && !artifact
           ? failed("TOOL_CLOUD_ARTIFACT_MISSING", "命令已返回，声明的交付物未取回。", "APPLIED")
           : { ok: true, output: "", sideEffectState: "APPLIED" };
-    return { ...status, output, ...(status.ok && artifact ? { artifact } : {}) };
+    return {
+      ...status, output,
+      ...((!succeeded || missing.length > 0) && { goalEvidence: "NEGATIVE" as const }),
+      ...(status.ok && artifact ? { artifact } : {}),
+    };
   }
 }
 

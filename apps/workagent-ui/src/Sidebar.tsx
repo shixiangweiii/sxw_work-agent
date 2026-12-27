@@ -22,6 +22,7 @@ export const statusLabel = (task: UiConversation, state: UiStateResponse) => {
   if (task.status === "RECOVERY_REQUIRED") return "待核实";
   if (task.status === "FAILED") return "执行失败";
   if (task.status === "CANCELLED") return "已取消";
+  if (task.status === "PAUSED") return "已暂停";
   if (task.status !== "COMPLETED") return "可恢复";
   return "";
 };
@@ -115,7 +116,7 @@ export function Sidebar({ state, selected, openDialog, switchTo, editTask, choos
                 <button className="task" data-testid="conversation" aria-current={current ? "page" : undefined}
                   title={c.title + (label ? " · " + label : "")} onClick={() => choose(c)}>
                   <span className="ellipsis">{c.title}</span>
-                  {label === "待追加" ? <span className="amber task-budget-status">待追加</span>
+                  {label === "待追加" || label === "已暂停" ? <span className="amber task-budget-status">{label}</span>
                     : needsHelp || label === "执行失败"
                     ? <CircleAlert className={needsHelp ? "amber" : "red"} aria-label={label} />
                     : busy ? <span className="spinner" aria-label="执行中" />

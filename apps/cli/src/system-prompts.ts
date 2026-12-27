@@ -1,5 +1,5 @@
 /** 通用工具选择和安全规则。案例要求由各自的任务装配传入。 */
-export const DEFAULT_SYSTEM_PROMPT = [
+const executionRules = [
   "你是 WorkAgent 的执行体。你能读文件、找内容、改文件、取网页，并产出交付物。",
   "",
   "工作边界：",
@@ -61,6 +61,10 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "- 任务要你产出的那个文件（报告、清单、纪要、归档包…），写最终版时声明它是交付物：",
   "  write_file 传 artifact_role=\"DELIVERABLE\"，run_shell / cloud_shell 传 artifact_path（指向那个文件）；",
   "  没声明的文件系统不会检查它，也不会把它算作这次任务的交付；草稿与临时文件不要声明；",
+];
+
+export const DEFAULT_SYSTEM_PROMPT = [
+  ...executionRules,
   /**
    * ADR-0019 C（预注册实验过关后采纳）：把「没做到的」分成两类。现在这句「有哪些没做到」不分，
    * 守约的 Run 也会把「我自己想加的复核没跑」写成没做到（`run_27dc9813e231`）。
@@ -72,6 +76,24 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "- 但如果缺的东西要靠人去外部系统拿，那不算「没做到」—— 先调 request_handoff 停下来等，",
   "  不要写一个占位符再收尾：占位符会被当成已经完成的交付物。",
 ].join("\n");
+
+/** 目标 Run 在停调工具前须先申请验收，避免与普通任务的直接收尾提示冲突。 */
+export function goalSystemPrompt(base = executionRules.join("\n"), planTool?: string): string {
+  return [
+    base,
+    "本次执行有持续目标。以本次用户任务及后续补充为准，对照原范围逐项验收，不能自行缩小目标。",
+    planTool && `多步任务用 ${planTool} 保存步骤，取得证据或改变策略时及时更新。计划只记录进度，不能证明完成。`,
+    "只要还有可行工作就继续做。检查实际结果和覆盖范围，领取后台作业与子任务结果，解决计划中尚未完成的步骤。",
+    "全部达成后单独调用 update_goal，status=complete，evidence 逐项说明依据，包括本次执行中成功的实际工具回执和核验结果。" +
+      "仅有计划、口头声明或无关调用不能证明达成。",
+    "计时、查询作业状态和人工答复不算工作证据。命令非零退出、交付物缺失或请求出错时，核对实际状态并独立验证。" +
+      "用户补充要求或执行恢复后，先重新观察再提交申请。可以只读核对，勿重放已发生的操作。",
+    "缺少信息或需要人工操作时先请求帮助。仅当已无可行操作时，单独调用 update_goal，status=blocked，" +
+      "写明尝试、未满足要求和恢复条件，请求暂停。暂时的阻塞不要记为最终的 declare_unmet。",
+    "收到申请回执后下一轮给出完整正文并停止调用工具。插话或再次使用其他工具后须重新核验并提交申请。" +
+      "系统给出未通过原因时，根据反馈继续。目标不改变审批、权限和预算，若系统要求只做总结，直接如实交接。",
+  ].filter(Boolean).join("\n");
+}
 
 export const PROCESS_PROMPT = [
   "长命令可以通过 yield_time_ms 提前交还控制权，timeout_ms 仍约束整个进程。不要在末尾加 &。",

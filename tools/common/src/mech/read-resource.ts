@@ -85,6 +85,7 @@ export async function executeReadResource(
   if (metadata.kind === "binary") {
     return {
       ok: true,
+      goalEvidence: "AUXILIARY",
       output: JSON.stringify({
         ...metadata,
         content: null,
@@ -101,6 +102,7 @@ export async function executeReadResource(
   if (metadata.kind === "image") {
     return {
       ok: true,
+      goalEvidence: "AUXILIARY",
       output: JSON.stringify({
         ...metadata,
         content: null,
@@ -139,6 +141,8 @@ export async function executeReadResource(
   }
   return {
     ok: true,
+    // 长结果可以持续分页，但读回外置计划或历史快照不能代替对当前工作区的核实。
+    goalEvidence: "HISTORICAL",
     output: renderPage(page, ctx.inlineResultLimitTokens),
     sideEffectState: "NO_EFFECT",
   };

@@ -637,8 +637,19 @@ export interface UiSubagent {
   usage: UiBudgetUsage;
 }
 
+/** 目标和计划由服务从本次执行的持久化记录投影。计划进度不代表目标达成。 */
+export interface UiGoal {
+  objective: string;
+  status: "ACTIVE" | "BLOCKED" | "PAUSED" | "COMPLETE" | "UNMET";
+  continuations: number;
+  reason?: string;
+  evidence?: string;
+  steps?: Array<{ step: string; status: "pending" | "in_progress" | "blocked" | "completed" }>;
+}
+
 export interface UiRunDetail {
   runId: string;
+  goal?: UiGoal;
   parentRunId?: string;
   subagents?: UiSubagent[];
   history?: UiHistoryEntry[];

@@ -213,6 +213,7 @@ export async function executeAskUser(
      */
     return {
       ok: true,
+      goalEvidence: "AUXILIARY",
       output: JSON.stringify({
         status: "NO_ANSWER",
         question: input.question,
@@ -230,6 +231,7 @@ export async function executeAskUser(
 
   return {
     ok: true,
+    goalEvidence: "AUXILIARY",
     output: JSON.stringify({
       status: "ANSWERED",
       question: input.question,

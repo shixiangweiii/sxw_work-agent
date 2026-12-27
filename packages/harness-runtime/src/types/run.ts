@@ -172,6 +172,37 @@ export interface BudgetUsage {
   startedAt: Timestamp;
 }
 
+export interface GoalStep {
+  step: string;
+  status: "pending" | "in_progress" | "blocked" | "completed";
+}
+
+/** 仅在目标模式记录。原目标始终从 RunSpec 取，工具不能改写。 */
+export interface GoalCheckpoint {
+  steps?: GoalStep[];
+  report?: { status: "complete" | "blocked"; evidence: string };
+  observationTurn?: number;
+  failedTurn?: number;
+  /** 即使工具不要求 Verification，用户明确拒批也不能被更早的工作回执覆盖。 */
+  denied?: { turn: number; byHuman: boolean };
+  continuations: number;
+  misses: number;
+  /** 有新的工作回执也不应无限次忽略收尾反馈，人工介入后开启新窗口。 */
+  automaticChecks?: number;
+  reason?: string;
+  /** 与候选收尾一起提交，投递反馈时消费。暂停的反馈留给下一执行段。 */
+  pending?: "CONTINUE" | "BLOCKED" | "PAUSED";
+}
+
+export interface GoalSnapshot {
+  objective: string;
+  status: "ACTIVE" | "BLOCKED" | "PAUSED" | "COMPLETE" | "UNMET";
+  continuations: number;
+  reason?: string;
+  evidence?: string;
+  steps?: GoalStep[];
+}
+
 /**
  * resume() 必须继承的已完成事实（V05 §18.4【定】：
  * 「保留 RunId、RunSpec、已完成副作用**和预算使用**」）。
@@ -184,6 +215,7 @@ export interface BudgetUsage {
  * 否则「反复 crash + resume」就能把预算清零，硬墙形同虚设。
  */
 export interface ResumableRunFacts {
+  goal?: GoalCheckpoint;
   /** 只记录最后一笔，完整调用轨迹在各次提交的 RUN_FACTS 中。 */
   modelAttempt?: ModelAttempt;
   /** 仅在等待人工核实时存在，与该批待核实项和状态一起提交。 */
@@ -255,7 +287,7 @@ export interface ResumableRunFacts {
 
 /** 一条落了盘的完成信号：工具说了什么、是哪次调用说的。 */
 export interface CompletionSignalFact {
-  kind: "UNDECLARED_FILE_WRITE" | "HUMAN_STEP_NOT_DONE" | "HUMAN_STEP_DONE" | "MODEL_DECLARED_UNMET";
+  kind: "UNDECLARED_FILE_WRITE" | "MISSING_DELIVERY" | "HUMAN_STEP_NOT_DONE" | "HUMAN_STEP_DONE" | "MODEL_DECLARED_UNMET";
   detail: string;
   note?: string;
   actionId: string;
@@ -317,6 +349,8 @@ export interface RunHistoryEntry {
 }
 
 export interface RunInput {
+  /** 显式启用的目标以 task 为原文，沿用同一 Run 的权限和预算。 */
+  goal?: true;
   /** 研究分支的来源。历史只能作为证据，新 Run 独立计量，不承接旧租约、工具或审批。 */
   fork?: {
     sourceRunId: RunId;
@@ -435,6 +469,7 @@ export interface RunOutcome {
 
 /** 只读投影，不是恢复来源。恢复走 transcript。 */
 export interface RunSnapshot {
+  goal?: GoalSnapshot;
   modelAttempt?: ModelAttempt;
   recoveryCheckpointId?: string;
   recoveryDecisions: AppliedRecoveryDecision[];

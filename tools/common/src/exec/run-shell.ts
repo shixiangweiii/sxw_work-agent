@@ -33,7 +33,7 @@ import { StringDecoder } from "node:string_decoder";
 import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, normalize } from "node:path";
+import { isAbsolute, join, normalize, relative } from "node:path";
 import type {
   ProducedArtifact,
   ToolDefinition,
@@ -696,6 +696,7 @@ async function runProcess(
        * 的信号 —— 静默 = 通过」。所以下面每条分支都产出 `artifactNote`。
        */
       const declared = await collectDeclaredArtifact(input, ctx, exitCode, preSnapshot);
+      const missing = !declared.artifact && input.artifact_path?.trim();
 
       const body = {
         ...safeOutput,
@@ -717,6 +718,15 @@ async function runProcess(
        */
       finish({
         ok: true,
+        // 成功覆盖旧文件也会带说明。核对声明和实际登记对象，不从说明文案推断。
+        ...((signal || exitCode !== 0 || missing) && { goalEvidence: "NEGATIVE" as const }),
+        // 一份已登记的文件不能替另一份缺失的交付物过关。使用与登记时相同的路径口径。
+        ...(missing && input.artifact_role !== "INTERMEDIATE" && {
+          completionSignal: {
+            kind: "MISSING_DELIVERY" as const,
+            detail: relative(ctx.workspaceRoot, resolveToolPath(ctx.workspaceRoot, missing)),
+          },
+        }),
         output: JSON.stringify(body),
         /**
          * 【定】只要进程真的跑过，就是 APPLIED —— 哪怕退出码非零。

@@ -17,10 +17,28 @@ import { banner, estimateFromBody, fact, makeUsage, runVerify, section, tempWork
 import { loopbackModelCatalog } from "./fixtures/web-model-catalog.js";
 
 const target = 1_000;
+const goal = process.argv.includes("--goal");
+// 目标分支在同一千轮里留出两轮计划、两轮早停、一轮验收和一轮总结。
+const objective = "核对 pages.txt 的前 994 页并给出末页编号";
+const expectedTools = goal ? 997 : 999;
 const endpoint = process.argv.includes("--deepseek") ? "deepseek" : "bailian";
 const marks = new Set([20, 40, 100, 500, target]);
 const temp = tempWorkspace();
 const workspaceRoot = temp.root;
+
+function operation(turn: number) {
+  const toolCallId = "page_" + turn;
+  if (goal && (turn === 1 || turn === 998)) return {
+    toolCallId, name: "update_plan",
+    input: { goal: objective, constraints: "只读", reason: "分页核对",
+      [turn === 1 ? "pending" : "completed"]: "核对编号" },
+  };
+  if (goal && turn === 999) return {
+    toolCallId, name: "update_goal", input: { status: "complete", evidence: "已读 994 个编号，末页为页 994" },
+  };
+  const line = goal ? turn - 1 - Number(turn > 300) - Number(turn > 700) : turn;
+  return { toolCallId, name: "read_file", input: { path: "pages.txt", start_line: line, limit: 1 } };
+}
 
 class Reader implements ModelPort {
   calls = 0;
@@ -46,11 +64,13 @@ class Reader implements ModelPort {
     if (marks.has(page)) {
       await new Promise<void>((resolve) => { this.reached = { line: page, resume: resolve }; });
     }
-    if (page >= target) return {
-      content: [{ type: "text", text: "已核对末页" }], toolCalls: [], interrupted: false,
+    const premature = goal && (page === 300 || page === 700);
+    if (page >= target || premature) return {
+      content: [{ type: "text", text: premature ? "这一段核对好了" : goal ? "已核对末页，编号 994" : "已核对末页" }],
+      toolCalls: [], interrupted: false,
       stopReason: "end_turn", usage: makeUsage(2_000, 250),
     };
-    const call = { toolCallId: "page_" + page, name: "read_file", input: { path: "pages.txt", start_line: page, limit: 1 } };
+    const call = operation(page);
     return {
       content: [
         ...(endpoint === "deepseek" ? [{ type: "reasoning" as const, text: "fixture-only", signature: "" }] : []),
@@ -74,7 +94,10 @@ function boot() {
   };
   return startService({
     workspaceRoot, endpoint, modelCatalog: catalog,
-    composeOverrides: { modelPortOverride: model, tools: DEFAULT_TOOLS.filter((t) => t.definition.name === "read_file") },
+    composeOverrides: {
+      modelPortOverride: model,
+      tools: DEFAULT_TOOLS.filter((t) => t.definition.name === "read_file" || (goal && t.definition.name === "update_plan")),
+    },
   });
 }
 
@@ -100,7 +123,7 @@ async function exercise() {
         totalWallClockMs: 1, activeWallClockMs: 1 },
     } });
     const { runId } = await request<{ runId: string }>("/api/runs", {
-      task: "按页检查全部输入", budgetMode: "UNLIMITED", guardFailures: false,
+      task: goal ? "/goal " + objective : "按页检查全部输入", budgetMode: "UNLIMITED", guardFailures: false,
       activeWorkspaceId: svc.workspaces.activeEntry()!.id,
     });
     const path = "/api/runs/" + runId;
@@ -151,6 +174,19 @@ async function exercise() {
     fact("模型审计文件数 / 字节", [files.length, disk]);
     fact("SQLite 主库与 WAL 字节", size(paths.dbPath) + size(paths.dbPath + "-wal"));
     fact("总耗时", Math.round(performance.now() - start) + "ms");
+    if (goal) {
+      const lines = raw.flatMap((entry) => entry.message?.content.flatMap((block) =>
+        block.type === "tool_call" && block.name === "read_file"
+          ? [(block.input as { start_line: number }).start_line] : []) ?? []);
+      fact("中断与最终目标", JSON.stringify([interrupted?.goal, final.goal]));
+      // 注入 G1：取消第 998 轮的计划更新，已读完所有目标页也会因未关闭的计划暂停。
+      verdict(interrupted?.goal?.status === "PAUSED" && interrupted.goal.continuations === 1 &&
+        interrupted.goal.steps?.[0]?.status === "pending" && final.goal?.status === "COMPLETE" &&
+        final.goal.continuations === 2 && final.goal.steps?.[0]?.status === "completed" &&
+        final.goal.objective === objective && final.outcome?.kind === "SUCCESS" &&
+        lines.length === 994 && lines.every((line, index) => line === index + 1),
+      "G1 目标在两次提前收尾和一次重启后仍保持原文与计划，读取 994 页无遗漏、无重放");
+    }
     if (endpoint === "deepseek") {
       const boundaries = raw.filter((e) => e.kind === "COMPACT_BOUNDARY");
       const renewed = boundaries.filter((e) => e.compactSummary?.checkpointObservations &&
@@ -165,10 +201,10 @@ async function exercise() {
     // 注入 A1：在 readBudgetAxes 跳过 UNLIMITED 分支，第一轮即被标准额度拦截。
     verdict(samples.join() === "20,40,100,500,1000" && interrupted?.status === "CANCELLED" &&
       interrupted.snapshot.turnCount === 499 && final.status === "COMPLETED" && final.runId === runId &&
-      usage.turns === target && usage.modelCalls === target + 1 && usage.toolCalls === target - 1 &&
+      usage.turns === target && usage.modelCalls === target + 1 && usage.toolCalls === expectedTools &&
       final.budgetAxes.every((a) => a.limit === undefined) && usage.outputTokens > 200_000 &&
-      usage.billedInputTokens > 1_500_000 && compactions > 1 && checks === target - 1 &&
-      tools.length === target - 1 && new Set(tools).size === tools.length,
+      usage.billedInputTokens > 1_500_000 && compactions > 1 && checks === expectedTools &&
+      tools.length === expectedTools && new Set(tools).size === tools.length,
     "无累计上限仍正常计量，重启后恢复同一执行，工具调用不重复，实际经历多次压缩");
 
     section("B. 完整白盒与前台分页");
@@ -183,7 +219,7 @@ async function exercise() {
     "分页不生成虚假的第 0 轮，不丢失前页已接收的插话，压缩后可见上下文计数与全量一致");
     // 注入 B1：server.ts detail 调用去掉 recentTurns，完整历史仍正确，前台超出窗口。
     verdict(final.earlierTurns === 960 && more.earlierTurns === 880 && !full.earlierTurns &&
-      projected(final).length === 39 && projected(more).length === 119 && projected(full).length === 999 &&
+      projected(final).length === 39 && projected(more).length === 119 && projected(full).length === expectedTools &&
       final.cursor === full.cursor && final.snapshot.turnCount === full.snapshot.turnCount &&
       JSON.stringify(projected(final)) === JSON.stringify(projected(full).slice(-39)),
     "工作台只加载选定轮次，明细与完整记录的尾段逐项一致");

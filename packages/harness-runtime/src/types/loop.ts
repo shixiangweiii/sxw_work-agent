@@ -39,6 +39,7 @@ export interface LoopState {
  */
 export type Continue =
   | { reason: "NEXT_TURN" }
+  | { reason: "GOAL_CONTINUATION"; detail: string; count: number }
   | { reason: "OUTPUT_LIMIT_RECOVERY"; attempt: number }
   | { reason: "MODEL_ERROR_RETRY"; attempt: number };
 
@@ -74,7 +75,7 @@ export type Terminal =
    * 走了哪条路径」的兑现方式。
    */
   | { reason: "COMPLETED_WITH_LIMITS" }
-  /** 父任务暂停时收回子执行段，同一子 Run 仍可接续，没有最终结算。 */
+  /** 目标受阻、连续提前收尾或父任务暂停时释放执行段，可接续，没有最终结算。 */
   | { reason: "PAUSED" }
   | { reason: "ABORTED_STREAMING" }
   | { reason: "ABORTED_TOOLS" }

@@ -332,8 +332,17 @@ button.link { background: none; border: none; color: var(--accent); padding: 0; 
 }
 
 @media (max-width: 650px) {
-  /* 两列能在 360px 的详情栏内完整容纳，并给下方唯一滚动区留出可用高度。 */
   .core-budget-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* 固定 290px 的侧栏会把手机上的目标卡片挤到几十像素，过高的摘要还会盖住时间线。 */
+  #topbar { flex-direction: column; padding: 8px 12px; gap: 4px; }
+  .svcinfo { gap: 2px 8px; overflow-wrap: anywhere; }
+  main { grid-template-columns: 100%; }
+  main:has(#runview:not([hidden])) { grid-template-rows: 20dvh minmax(0, 1fr); }
+  #sidebar { border-right: none; border-bottom: 1px solid var(--line); }
+  #detail:has(#runview[hidden]) { display: none; }
+  #detail { padding: 10px 12px 0; }
+  #runbar { max-height: 23dvh; overflow-y: auto; gap: 6px; overflow-wrap: anywhere; }
+  #tabs { overflow-x: auto; white-space: nowrap; }
 }
 
 #tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
@@ -783,4 +792,6 @@ h4 { margin: 18px 0 6px; font-size: 12px; color: var(--fg-dim); font-weight: 500
 #budgetmode { width: 100%; background: var(--bg-2); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 6px; font: inherit; }
 #budgetlong { color: var(--warn); padding: 8px; background: var(--bg-3); border-radius: 5px; font-size: 12px; }
 #budgetlong label { display: block; margin-top: 6px; }
-.status.BUDGET_REQUIRED { color: var(--warn); }
+.status.BUDGET_REQUIRED, .status.PAUSED { color: var(--warn); }
+.goal-card { margin-bottom: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal-card ol { margin: 6px 0 0; padding-left: 2em; }

@@ -59,6 +59,9 @@ export interface ContextSource {
   kind: "RUN" | "TOOL" | "SYSTEM" | "USER";
 }
 
+/** 成功取得回执也可能只是在查询控制状态，或已经观察到反证。仅由本地工具设置。 */
+export type GoalEvidence = "AUXILIARY" | "NEGATIVE" | "HISTORICAL";
+
 /** 规范化的模型内容块。形状适配器负责在此与各家协议之间翻译。 */
 export type ModelContent =
   | { type: "text"; text: string; retainedPlan?: true }
@@ -71,8 +74,15 @@ export type ModelContent =
       isError: boolean;
       /** 由决策人事实产生，不信任工具自行声称的拒绝原因。 */
       deniedByHuman?: true;
+      /** 未获授权和明确的人工拒绝分别记录，均不能由工具正文伪造。 */
+      approvalMissing?: true;
+      /** 本次调用已配对，后台工作仍未交付结果。 */
+      stillWaiting?: true;
       /** 仅由 Runtime 写入，保留脱敏后的完整计划。正文可能已被批量外置成 stub。 */
       planCheckpoint?: string;
+      /** 只有目标工具的成功回执能携带申请。不能从普通工具的正文中识别。 */
+      goalCheckpoint?: string;
+      goalEvidence?: GoalEvidence;
       /** 专用工具成功后随配对消息落库。与可被外置的普通结果分开。 */
       skillActivation?: SkillActivation;
       /** Runtime 持久化后附加；不得从 content 自由文本反解析。 */

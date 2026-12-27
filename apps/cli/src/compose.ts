@@ -1,6 +1,8 @@
 /** 唯一装配入口。工具由调用者完成异步预检，这里组装端口并冻结每次 Run 的执行契约。 */
 import { DEFAULT_STATE_DIR, REPO_ROOT, workspaceStorage } from "./paths.js";
-import { DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, SKILL_PROMPT, PROCESS_PROMPT } from "./system-prompts.js";
+import {
+  DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, goalSystemPrompt, SKILL_PROMPT, PROCESS_PROMPT,
+} from "./system-prompts.js";
 import { SubagentCoordinator, type ChildTrace } from "./subagents.js";
 import { SimpleRedaction } from "./redaction.js";
 import {
@@ -54,6 +56,7 @@ import {
   SHELL_RESOLVER_KEY,
   ShellEffectResolver,
   commonTools,
+  updateGoalSnapshot,
   discoverSkills,
   skillTools,
   type HandoffChannel,
@@ -93,6 +96,7 @@ export async function prepareDwsTools(path?: string): Promise<ReturnType<typeof 
 }
 
 export const MEETING_AGENT = "agent_meeting_v1";
+export const GOAL_AGENT = asId<AgentSpecId>("agent_goal_v1");
 export const DEFAULT_TOOLS = [...commonTools];
 const measurementIds = new Set(microCaseTools.map((tool) => tool.toolId));
 
@@ -209,6 +213,24 @@ export interface Composed {
 
 export class ResumeToolsetMismatchError extends Error {}
 export class SkillSelectionError extends Error {}
+export class GoalInputError extends Error {}
+
+export function isGoalCommand(text: string): boolean {
+  return /^\/goal(?:\s|$)/u.test(text.trimStart());
+}
+
+/** 只解析新任务首部。模型、历史、工具结果和运行中插话都不能切换目标模式。 */
+export function goalObjective(text: string): string | undefined {
+  if (!isGoalCommand(text)) return;
+  const objective = text.trimStart().slice("/goal".length).trim();
+  if (!objective || [...objective].length > 4_000) {
+    throw new GoalInputError("请在 /goal 后填写 1 至 4000 字的目标和验收条件。");
+  }
+  if (/^(?:pause|resume|clear|status|edit|edit\s+.*)$/isu.test(objective)) {
+    throw new GoalInputError("请使用 /goal 加具体目标启动新任务。查看、停止和恢复请使用原任务的操作入口。");
+  }
+  return objective;
+}
 
 export function prepareSkills(root: string) {
   return discoverSkills(root, new SimpleRedaction());
@@ -344,10 +366,11 @@ export function compose(opts: ComposeOptions): Composed {
   const executionPrivilege: ExecutionPrivilege = opts.executionPrivilege ?? "SANDBOXED";
   const checkpoints = planTools(tools);
   const delegates = tools.some((t) => t.toolId === agentToolSnapshot.toolId);
-  const systemPrompt = [
-    opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+  const goalTools = [...tools, updateGoalSnapshot];
+  const prompt = (goal: boolean) => [
+    goal ? goalSystemPrompt(opts.systemPrompt, checkpoints[0]?.definition.name) : opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     delegates && DELEGATION_PROMPT,
-    opts.systemPrompt === undefined && checkpoints.length > 0 &&
+    !goal && opts.systemPrompt === undefined && checkpoints.length > 0 &&
       `多步长任务可用 ${checkpoints[0]!.definition.name} 保存计划。约束或下一步有变化时再更新。计划不能代替用户批准或结果核验。`,
     opts.systemPrompt === undefined && tools.some((t) => t.definition.backgroundControl &&
       tools.some((other) => other.definition.name === t.definition.backgroundControl)) && PROCESS_PROMPT,
@@ -355,6 +378,8 @@ export function compose(opts: ComposeOptions): Composed {
     skillSnapshots.length > 0 && SKILL_PROMPT,
     opts.dws?.prompt,
   ].filter(Boolean).join("\n\n");
+  const systemPrompt = prompt(false);
+  const goalPrompt = prompt(true);
 
   const storage = workspaceStorage(opts.workspaceRoot);
   const dbPath = opts.dbPath ?? storage.dbPath;
@@ -485,7 +510,8 @@ export function compose(opts: ComposeOptions): Composed {
       try { await opts.skillsCatalog?.assertCurrent(); } catch {
         throw new ResumeToolsetMismatchError("拒绝 resume：技能目录发生变化或无法读取，请恢复原版本。");
       }
-      if (originalAgent !== agentSpecId)
+      const goal = originalAgent === GOAL_AGENT && !opts.meeting;
+      if (originalAgent !== agentSpecId && !goal)
         throw new ResumeToolsetMismatchError("拒绝 resume：执行入口与冻结的任务类型不一致，请使用原入口。");
       const prior = frozen.filter((t) => isDwsTool(t.definition.name));
       const installed = opts.dws?.snapshots ?? [];
@@ -493,24 +519,24 @@ export function compose(opts: ComposeOptions): Composed {
         throw new ResumeToolsetMismatchError("拒绝 resume：DWS 账号、模式、二进制或命令契约与冻结快照不一致，请恢复原配置或新建任务。");
       }
       try { opts.dws?.assertBinary(); } catch { throw new ResumeToolsetMismatchError("拒绝 resume：DWS 二进制已变更"); }
-      assertToolContracts(frozen, tools);
+      assertToolContracts(frozen, goal ? goalTools : tools);
     },
     // 同上，第三维（ADR-0012）。它同时是 `ShellEffectResolver` 那个
     // 构造期档位的正确性前提：闸门保证 resolver 与冻结值必然相等。
     currentExecutionPrivilege: executionPrivilege,
   });
 
-  const makeRunSpec = (
-    task: string,
+  const buildRunSpec = (
+    input: RunSpec["input"],
     { entry = "CLI", budgetOverrides, applicationBudget, thinkingEffort }: RunSpecOptions = {},
   ): RunSpec => ({
     id: asId<RunSpecId>(ids.next("rs")),
     // 【定】不要写死。见 Composed.makeRunSpec 与 RunOrigin 的说明 ——
     // 写死一个常量的后果不是「值不对」，是**没有任何东西能与它矛盾**。
     origin: { kind: entry, invokedAt: clock.now() },
-    input: taskInput(task, opts.skillsCatalog),
+    input,
     agentSpec: {
-      agentSpecId,
+      agentSpecId: input.goal ? GOAL_AGENT : agentSpecId,
       version: "0.1.0",
       model: {
         endpointId: profile.endpointId,
@@ -519,14 +545,14 @@ export function compose(opts: ComposeOptions): Composed {
           ? { thinkingEffort: selectEffort(profile, thinkingEffort)! } : {},
         endpointProfileRef: String(profile.id),
       },
-      systemPrompt,
+      systemPrompt: input.goal ? goalPrompt : systemPrompt,
       // 【定】随 RunSpec 冻结。Replay 要在原时区下重放，不能取重放机器的当前时区。
       timezone: opts.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
       // 【定】同上，ADR-0012。冻结的理由比时区更硬：它决定的是
       // 「那些副作用当时有没有边界」，而 resume 一旦用今天的档位去接昨天的
       // transcript，事后没有任何东西能说出真相。
       executionPrivilege,
-      toolSnapshots: tools,
+      toolSnapshots: input.goal ? goalTools : tools,
       ...(skillSnapshots.length ? { skillSnapshots } : {}),
       contextPolicy,
       // 【定】只放循环自己的重试上限。turns 与连续失败是**预算轴**，
@@ -554,7 +580,14 @@ export function compose(opts: ComposeOptions): Composed {
     tools,
     skillSnapshots,
     endpointBaseUrl: cfg.baseUrl,
-    makeRunSpec,
+    makeRunSpec(task, options) {
+      const objective = options?.entry === "EVAL" ? undefined : goalObjective(task);
+      if (objective && opts.meeting) throw new GoalInputError("会后跟进使用固定任务，不能设置目标。");
+      // 先去掉命令，再识别用户开头点名的技能。目标只复用这条用户消息，严禁升为系统提示。
+      const input = taskInput(objective ?? task, opts.skillsCatalog);
+      if (objective) input.goal = true;
+      return buildRunSpec(input, options);
+    },
     notices: [...endpoint.notices, ...toolNotices],
     toolNotices,
     ...(computer ? { computer } : {}),

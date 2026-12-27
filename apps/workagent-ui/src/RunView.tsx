@@ -1,11 +1,11 @@
 import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   Check, ChevronRight, CircleAlert, CircleCheck, CircleDashed, Copy,
-  PanelRightOpen, ScanSearch, Wrench, X,
+  PanelRightOpen, ScanSearch, Target, Wrench, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { UiBudgetAxis, UiBudgetDecision, UiPending, UiRunDetail, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
+import type { UiBudgetAxis, UiBudgetDecision, UiGoal, UiPending, UiRunDetail, UiSubagent, UiToolActivity, UiTranscriptEntry } from "../../web-api.js";
 import { PendingAction, RecoveryAction, RecoveryHistory, toolTitle, type ResumeService, type RunAction } from "./RunActions.js";
 import { LiveExecution } from "./LiveExecution.js";
 import { Artifacts } from "./RunArtifacts.js";
@@ -171,7 +171,9 @@ function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expa
   for (const entry of detail.timeline) {
     if (entry.kind === "SYSTEM_NOTICE" && ["RunStarted", "LoopTerminated"].includes(entry.eventType)) continue;
     if (entry.kind === "USER_MESSAGE" && entry.origin === "TASK") continue;
-    if (entry.kind === "SYSTEM_NOTICE" && entry.eventType === "ContextPressure") {
+    // 被拦下的收尾也保留在对话里，紧接原文展示原因，避免把片段看成验收结果。
+    if (entry.kind === "SYSTEM_NOTICE" && (entry.eventType === "ContextPressure" ||
+        (detail.goal && entry.eventType === "LoopContinued"))) {
       flush();
       messages.push(<p className={entry.severity === "INFO" ? "rv-muted" : "rv-warning"} role="status" key={entry.id}>{entry.text}</p>);
     } else if (entry.kind === "USER_MESSAGE" && entry.origin === "INTERJECTION") {
@@ -211,6 +213,36 @@ function resultText(detail: UiRunDetail | UiSubagent) {
   return results[kind] || statuses[kind] || kind;
 }
 
+const goalLabels = { ACTIVE: "进行中", BLOCKED: "受阻", PAUSED: "已暂停", COMPLETE: "已达成", UNMET: "未达成" };
+const stepLabels = { pending: "待处理", in_progress: "进行中", blocked: "受阻", completed: "已完成" };
+
+function GoalCard({ goal }: { goal: UiGoal }) {
+  const { steps = [], status } = goal;
+  const current = steps.find((item) => item.status === "in_progress");
+  const completed = steps.filter((item) => item.status === "completed").length;
+  return <section className="rv-goal" data-testid="run-goal" data-status={status} aria-label="目标进度">
+    <div className="rv-goal-head">
+      <strong><Target size={16} />目标 · {goalLabels[status]}</strong>
+      <span>自动续跑 {goal.continuations} 次</span>
+    </div>
+    <p className="rv-goal-objective" dir="auto">{goal.objective}</p>
+    {goal.reason && <p>检查说明　<bdi>{goal.reason}</bdi></p>}
+    {goal.evidence && <p>模型提供的证据　<bdi>{goal.evidence}</bdi></p>}
+    {steps.length > 0 && <details>
+      <summary>
+        <ChevronRight className="rv-caret" size={14} />
+        <span>模型计划 · {completed}/{steps.length}</span>
+        {current && <bdi className="ellipsis">{current.step}</bdi>}
+      </summary>
+      <ol>
+        {steps.map((item, i) => <li key={i} data-state={item.status}>
+          <span>{stepLabels[item.status]}</span><bdi>{item.step}</bdi>
+        </li>)}
+      </ol>
+    </details>}
+  </section>;
+}
+
 function Subagents({ detail, inspect }: Pick<RunProps, "detail" | "inspect">) {
   if (!detail.subagents?.length) return null;
   return <section className="rv-subagents" aria-label="子 Agent">
@@ -248,12 +280,17 @@ export const RunView = memo(function RunView({ detail, service, pending, stream,
   const usage = detail.snapshot.budgetUsage;
   const waiting = history ? [] : pending.filter((entry) => entry.runId === runId);
   const last = detail.timeline.findLast((entry) => entry.kind === "ASSISTANT_MESSAGE" && entry.text.trim());
-  const reply = outcome?.summary || (last?.kind === "ASSISTANT_MESSAGE" ? last.text : undefined);
+  const note = outcome?.summary || (last?.kind === "ASSISTANT_MESSAGE" ? last.text : undefined);
+  const reply = note && detail.goal && detail.goal.status !== "COMPLETE"
+    ? [`目标 · ${goalLabels[detail.goal.status]}`, detail.goal.reason, "模型当时的说明（未经目标验收）", note]
+      .filter(Boolean).join("\n")
+    : note;
   const live = !history && detail.liveInThisProcess;
   const caution = outcome && !["SUCCESS", "CANCELLED"].includes(outcome.kind);
   return <article className="rv-run" data-run-id={runId}>
     <Messages detail={detail} expand={expand} expanding={expanding} />
     {live && stream && <div className="rv-answer rv-stream" style={{ whiteSpace: "pre-wrap" }}>{stream}</div>}
+    {detail.goal && <GoalCard goal={detail.goal} />}
     {live && <LiveExecution detail={detail} act={act} waiting={waiting.length > 0} streaming={!!stream} />}
     {detail.traceWarning && <p className="rv-warning" role="status">{detail.traceWarning}</p>}
     {detail.serviceError && <p className="rv-danger rv-error" role="alert">{detail.serviceError}</p>}

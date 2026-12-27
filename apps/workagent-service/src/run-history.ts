@@ -104,6 +104,7 @@ export class RunHistory {
       ...(subagents.length ? { subagents } : {}),
       status,
       task: spec.input.task,
+      ...(snapshot.goal && { goal: snapshot.goal }),
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
       liveInThisProcess: this.runs.get(runId)?.segmentActive === true,

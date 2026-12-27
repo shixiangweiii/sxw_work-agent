@@ -89,6 +89,7 @@ export async function executeNow(
 
   return {
     ok: true,
+    goalEvidence: "AUXILIARY",
     output: JSON.stringify({ iso: d.toISOString(), local, timezone: tz, epochMs: d.getTime() }),
     // 【定】NO_EFFECT 而不是 APPLIED：它没有改变外部世界的任何东西。
     sideEffectState: "NO_EFFECT",

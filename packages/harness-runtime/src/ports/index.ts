@@ -18,6 +18,7 @@ import type { SkillActivation } from "../types/skill.js";
 import type {
   ContextFrame,
   ContextItem,
+  GoalEvidence,
   ModelContent,
   TokenCount,
 } from "../types/context.js";
@@ -25,7 +26,7 @@ import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { RuntimeErrorRecord } from "../types/error.js";
 import type { RunEvent } from "../types/event.js";
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
-import type { ArtifactCheckFact, ExecutionPrivilege, ModelUsage, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
+import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, ModelUsage, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
 import type {
   EffectResolutionDescriptor,
   ExecutionAttempt,
@@ -330,6 +331,8 @@ export interface ToolExecutionContext {
 }
 
 export interface ToolExecutionOutcome {
+  /** 独立于 ok 和副作用。非零退出等有效反馈不意味着用户目标已经通过核实。 */
+  goalEvidence?: GoalEvidence;
   /** 本轮只是查询，后台工作还在执行。同批后项可继续。 */
   stillWaiting?: boolean;
   /** 此次请求已经交还控制权，作业仍需后续取回。 */
@@ -383,9 +386,9 @@ export interface ToolExecutionOutcome {
 }
 
 export interface CompletionSignal {
-  kind: "UNDECLARED_FILE_WRITE" | "HUMAN_STEP_NOT_DONE" | "HUMAN_STEP_DONE" | "MODEL_DECLARED_UNMET";
+  kind: CompletionSignalFact["kind"];
   /**
-   * UNDECLARED_FILE_WRITE：workspace 内的相对路径；HUMAN_STEP_*：请求里写的「做完是什么样」；
+   * UNDECLARED_FILE_WRITE / MISSING_DELIVERY：workspace 内的相对路径；HUMAN_STEP_*：请求里写的「做完是什么样」；
    * MODEL_DECLARED_UNMET：模型引用的那句用户要求（ADR-0019 C）。
    */
   detail: string;
