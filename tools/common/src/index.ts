@@ -62,6 +62,7 @@ import {
 import { askUserSnapshot, executeAskUser, type QuestionChannel } from "./mech/ask-user.js";
 import { declareUnmetSnapshot, executeDeclareUnmet } from "./mech/declare-unmet.js";
 import { executeUpdatePlan, updatePlanSnapshot } from "./mech/update-plan.js";
+import { executeUpdateNotes, updateNotesSnapshot } from "./mech/update-notes.js";
 import { executeUpdateGoal, updateGoalSnapshot } from "./mech/update-goal.js";
 import { agentToolSnapshot, executeAgentTool, type SubagentChannel } from "./mech/subagents.js";
 import { isInsideWorkspace, openTextSource, readFileForVerification, resolveToolPath, textFileInputRefusal, textSizeRefusal } from "./fs/fs-common.js";
@@ -90,6 +91,7 @@ export type { HandoffChannel } from "./mech/request-handoff.js";
 export type { QuestionChannel } from "./mech/ask-user.js";
 export { declareUnmetSnapshot } from "./mech/declare-unmet.js";
 export { updatePlanSnapshot } from "./mech/update-plan.js";
+export { updateNotesSnapshot } from "./mech/update-notes.js";
 export { updateGoalSnapshot } from "./mech/update-goal.js";
 export { agentToolSnapshot, type SubagentChannel } from "./mech/subagents.js";
 export { attachmentSnapshot, AttachmentHandler, snapshotAttachment } from "./mech/attachment.js";
@@ -157,6 +159,7 @@ export const commonMechanismTools: ToolSnapshot[] = [
    */
   declareUnmetSnapshot,
   updatePlanSnapshot,
+  updateNotesSnapshot,
   agentToolSnapshot,
   ...(isSandboxAvailable() ? [manageProcessSnapshot] : []),
 ];
@@ -243,6 +246,8 @@ export class CommonToolHandler implements ToolHandlerPort {
           {
             path: String(input["path"] ?? ""),
             ...(input["start_line"] === undefined ? {} : { start_line: Number(input["start_line"]) }),
+            ...(input["line_offset"] === undefined ? {} : { line_offset: Number(input["line_offset"]) }),
+            ...(input["source_hash"] === undefined ? {} : { source_hash: String(input["source_hash"]) }),
             ...(input["limit"] === undefined ? {} : { limit: Number(input["limit"]) }),
           },
           ctx,
@@ -352,8 +357,13 @@ export class CommonToolHandler implements ToolHandlerPort {
           ctx,
           this.deps.question,
         );
+      case "update_notes":
+        return executeUpdateNotes({
+          findings: input["findings"], ruled_out: input["ruled_out"],
+          open: input["open"], next: input["next"],
+        });
       case "update_goal":
-        return executeUpdateGoal(input);
+        return executeUpdateGoal({ status: input["status"], evidence: input["evidence"], receipts: input["receipts"] });
       case "update_plan":
         return executeUpdatePlan({
           goal: String(input["goal"] ?? ""),

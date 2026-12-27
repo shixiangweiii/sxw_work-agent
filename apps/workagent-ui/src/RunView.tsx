@@ -174,7 +174,7 @@ function Messages({ detail, expand, expanding }: Pick<RunProps, "detail" | "expa
     if (entry.kind === "USER_MESSAGE" && entry.origin === "TASK") continue;
     // 被拦下的收尾也保留在对话里，紧接原文展示原因，避免把片段看成验收结果。
     if (entry.kind === "SYSTEM_NOTICE" && (entry.eventType === "ContextPressure" ||
-        (detail.goal && entry.eventType === "LoopContinued"))) {
+        entry.eventType === "LoopContinued")) {
       flush();
       messages.push(<p className={entry.severity === "INFO" ? "rv-muted" : "rv-warning"} role="status" key={entry.id}>{entry.text}</p>);
     } else if (entry.kind === "USER_MESSAGE" && entry.origin === "INTERJECTION") {
@@ -229,6 +229,13 @@ function GoalCard({ goal }: { goal: UiGoal }) {
     <p className="rv-goal-objective" dir="auto">{goal.objective}</p>
     {goal.reason && <p>检查说明　<bdi>{goal.reason}</bdi></p>}
     {goal.evidence && <p>模型提供的证据　<bdi>{goal.evidence}</bdi></p>}
+    {goal.sources && <details className="rv-goal-sources">
+      <summary><ChevronRight className="rv-caret" size={14} />引用的工作回执 · {goal.sources.length} 项</summary>
+      <ol>{goal.sources.map((row, index) => <li key={index}>
+        <bdi>{steps[index]?.step ?? "目标"}</bdi>
+        <span>{row.map(({ ref, tool }) => ref + " " + tool).join("、")}</span>
+      </li>)}</ol>
+    </details>}
     {steps.length > 0 && <details>
       <summary>
         <ChevronRight className="rv-caret" size={14} />

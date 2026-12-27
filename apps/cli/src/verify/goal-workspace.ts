@@ -128,7 +128,7 @@ async function exercise(page: Page) {
   const next = new ScriptedModelPort([
     tool("read", "read_file", { path: "sample.txt" }),
     tool("done", "update_plan", { ...plan, completed: step, reason: "已见原文" }),
-    tool("check", "update_goal", { status: "complete", evidence }),
+    tool("check", "update_goal", { status: "complete", evidence, receipts: "T5.1" }),
     answer("项目编号为 ATLAS-384。"),
     answer("原文件是 sample.txt。"),
     tool("unmet", "declare_unmet", { requirement: "取得附件", status: "NOT_DONE", why: "缺少附件" }),
@@ -173,6 +173,16 @@ async function exercise(page: Page) {
       completed.goal.evidence === evidence && (await card.innerText()).includes(evidence) &&
       hasGoalTool(next.requestBodies[0] as Body) && JSON.stringify(next.requestBodies[0]).includes(step) &&
       !!receipt?.content?.includes("ATLAS-384"), "恢复沿用目标、步骤与累计用量，读取原文并更新计划后显示达成证据");
+
+    await card.getByText("引用的工作回执", { exact: false }).click();
+    const summary = await card.innerText();
+    await ui("details").click();
+    await button("打开白盒检查器").click();
+    const whiteBox = await card.innerText();
+    // D2 将 RunView.tsx 中的 ref + " " + tool 去掉 ref。
+    verdict(summary.includes("T5.1 read_file") && whiteBox.includes("T5.1 read_file") &&
+      completed.goal?.sources?.[0]?.[0]?.ref === "T5.1", "D2 两个视图均展示本次重新观察的实际编号与工具名");
+    await page.locator("#back-to-atlas").click();
 
     section("E. 同一对话普通追问");
     await input.fill("刚才核实的文件名是什么？");

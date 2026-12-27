@@ -17,8 +17,8 @@
         "request": 120000
       },
 
-      "_读我_6_档位": "不写 tools 段 = 全部落 execute（最保守）。跑几次之后建议把只读工具标出来，理由不是「审批问得烦」—— execute 档报错时记 sideEffectState=UNKNOWN，那会 push 一个 RecoveryItem 让这个 Run 永远结算不成 SUCCESS。浏览器自动化里报错很常见，于是那个降级信号会变成一盏永远亮着的灯。",
-      "_读我_7_别乱标read": "⚠️ browser_evaluate 不是只读工具 —— 它在页面上下文执行任意 JS，可以发请求、点按钮、改 DOM。标成 read 会让三件事一起错且零提示：跳过审批、按幂等重跑（§18.2 分支一）、报错时记「没有副作用」。同理 click / type / navigate / file_upload / press_key 都必须留在 execute。",
+      "_读我_6_档位": "未单独配置的工具使用 execute。需要在未知写入时停下核实的工具可单独声明 execute-reconcile。跑几次之后建议把只读工具标出来，理由不是「审批问得烦」—— execute 档报错时记 sideEffectState=UNKNOWN，那会 push 一个 RecoveryItem 让这个 Run 永远结算不成 SUCCESS。浏览器自动化里报错很常见，于是那个降级信号会变成一盏永远亮着的灯。",
+      "_读我_7_别乱标read": "⚠️ browser_evaluate 不是只读工具 —— 它在页面上下文执行任意 JS，可以发请求、点按钮、改 DOM。标成 read 会让三件事一起错且零提示：跳过审批、按幂等重跑（§18.2 分支一）、报错时记「没有副作用」。同理 click / type / navigate / file_upload / press_key 都应使用执行档。",
       "tools": {
         "browser_snapshot": "read",
         "browser_console_messages": "read",

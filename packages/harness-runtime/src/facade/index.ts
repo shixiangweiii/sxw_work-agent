@@ -490,10 +490,15 @@ export class HarnessRuntime {
       // 工具回执可以逐条补，但一批只推进一次保护窗口。二次崩溃时继承同批已配对项。
       const progress = new ProgressGuard(readProgressCheckpoint(entries), spec.input.goal);
       const batchStart = entries.findLastIndex((e) => e.message?.origin === "MODEL");
-      const partial = entries.slice(batchStart + 1).filter((e) => e.meta?.replayedPart);
+      const batchEntries = entries.slice(batchStart + 1);
+      const partial = batchEntries.filter((e) => e.meta?.replayedPart);
       const parts = partial.map((e) => e.meta!.replayedPart as BatchPart);
       let priorArtifactCount = artifactChecks.length;
-      const settled = settledActions(entries);
+      const settled = settledActions(batchEntries);
+      // 重读在恢复时才失败，也会写入 halt 并阻止本次重发。只有原批次已中止，才能据此
+      // 断言后面的调用从未投递。再次重启时仍以首次认领恢复段为界。
+      const firstReplay = batchEntries.findIndex((e) => e.meta?.metaKind === "BUDGET_SEGMENT_RESUMED");
+      const original = firstReplay < 0 ? settled : settledActions(batchEntries.slice(0, firstReplay));
       let remaining = unpaired.length;
       let halt = entries.findLast((e) => e.message?.origin === "TOOL")?.meta?.haltBatch === true &&
         parts.length > 0;
@@ -530,6 +535,8 @@ export class HarnessRuntime {
       const latestByTarget = new Map<string, string>();
       const supersededArtifacts = new Set<string>();
       const calls = entries[batchStart]?.message?.content.filter((c) => c.type === "tool_call") ?? [];
+      const stopIndex = calls.findIndex((c) => original.get(c.toolCallId)?.halt);
+      const skipped = new Set(stopIndex < 0 ? [] : calls.slice(stopIndex + 1).map((c) => c.toolCallId));
       const paired = new Map(partial.flatMap((entry) => entry.message?.content.flatMap((c) =>
         c.type === "tool_result" ? [[c.toolCallId, c] as const] : []) ?? []));
       for (const call of unpaired.length ? calls : []) {
@@ -612,7 +619,7 @@ export class HarnessRuntime {
         const beforeExecution = phase === "ApprovalRequested" || phase === "ApprovalDecided";
         const branch = saved ? "SETTLED" : beforeExecution && def && !blocked() && !halt ? "REAPPROVE" : recoveryBranch(def, {
           isolatedChild: spec.origin.kind === "SUBAGENT" && !!ports.parentBudget,
-          mayHaveStarted: !halt && !beforeExecution && (phase === "AttemptStarted" || !!pre || !!receipt),
+          mayHaveStarted: !beforeExecution && (phase === "AttemptStarted" || !!pre || !!receipt),
           blocked: blocked() || halt, canObserve: typeof ports.verification.observePost === "function",
           hasFingerprint: pre !== undefined, hasReceipt: receipt !== undefined,
         });
@@ -634,18 +641,21 @@ export class HarnessRuntime {
           continue;
         }
         if (branch === "SKIPPED_BLOCKED") {
-          const reason = halt ? "前项已要求中止本批，后续操作未执行" :
-            `前项副作用待核实，本段未重新投递 ${u.toolName}，上次执行结果未知`;
+          const notStarted = beforeExecution || skipped.has(u.toolCallId);
+          const reason = notStarted ? "本批已中止，该操作未执行" :
+            `本批已中止，本段未重新投递 ${u.toolName}，上次执行结果未知`;
           if (def?.verification.requiredForSuccess) {
             const actionId = asId<ActionId>(ports.ids.next("act"));
             verifications.push({
               id: "ver_" + actionId, actionId, mode: def.verification.mode, required: true,
-              status: "SKIPPED", unmetCause: "BLOCKED", detail: reason, at: ports.clock.now(),
+              // 与正常批次的跳过项一致。只有证明未启动，才能由之后独立核验通过的同一操作补足。
+              status: "SKIPPED", unmetCause: notStarted ? "CANCELLED" : "BLOCKED", detail: reason, at: ports.clock.now(),
+              obligationKey: notStarted ? obligationKey(def, u.input) : undefined,
             });
           }
           await appendAndPush(branch, [{
             type: "tool_result", toolCallId: u.toolCallId, isError: true,
-            content: JSON.stringify({ status: branch, reason, sideEffectState: "UNKNOWN" }),
+            content: JSON.stringify({ status: branch, reason, sideEffectState: notStarted ? "NOT_STARTED" : "UNKNOWN" }),
           }], turn);
           continue;
         }

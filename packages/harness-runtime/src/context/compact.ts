@@ -119,7 +119,7 @@ export function compactMessages(
   const selfProtected = (m: ContextMessage, idx: number): boolean =>
     (idx === plan?.index && !plan.replacement) ||
     // 没有业务历史可移出时，不能单独拿提醒换一个更大的空索引。
-    m.contextWarning !== undefined || !!m.recoveryIndexRefs?.length ||
+    m.contextWarning !== undefined || !!m.decisionNotice || !!m.recoveryIndexRefs?.length ||
     recentTurns.has(m.turn) ||
     isUserInput(m) ||
     (reasoningProtected && m.content.some((c) => c.type === "reasoning"));
@@ -149,7 +149,7 @@ export function compactMessages(
 
   // 旧摘要由新摘要接替，不能单独靠移除它达标。只有实际移出业务历史才串联旧索引。
   if (dropIdx.size) working.forEach((m, i) => {
-    if (m.recoveryIndexRefs?.length) dropIdx.add(i);
+    if (m.recoveryIndexRefs?.length || (m.decisionNotice && !recentTurns.has(m.turn))) dropIdx.add(i);
   });
 
   // 整组移出时只保留检查点。若直接保护工具结果，会连带钉住同批的大文件和推理。

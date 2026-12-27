@@ -45,16 +45,20 @@ export interface CompileDeps {
   historyOmitted?: number;
   summaryOnly?: boolean;
   pendingJobIds?: string[];
+  decisionNotice?: string;
+  decisionBrief?: string;
+  recentReceipts?: string;
   pendingAgentIds?: RunId[];
   pendingAgentGaps?: IncompleteItem[];
   turn?: number;
   consecutiveNoGain?: number;
   retryTurn?: number;
+  /** 端点已拒绝的那帧计数。仅在同一 Run 的一次输入恢复中生效。 */
+  rejectedInputTokens?: number;
   clockNow?: () => number;
   onEvaluation?: (event: CompactionEvaluation) => Promise<void>;
   /**
-   * tool 定义的固定开销。实测 2 个单参数工具 = 360 token，折合每工具约 180。
-   * 20 个工具就是约 3600 token 的起步价，与任务内容无关。
+   * 工具注册表估算的本地开销，含长描述、嵌套 Schema 和枚举。
    * 【定】阈值判断必须先扣除它，否则「还剩多少上下文可用」算错。
    */
   fixedOverheadTokens: number;
@@ -113,6 +117,20 @@ export interface CompileDeps {
   timeFactAt: number;
 }
 
+/** 从受信字段选版本，不从正文解析指令。保留集尚有更新时不能复活被覆盖的旧笔记。 */
+function latestNotes(messages: ContextMessage[]): ContextMessage["retainedNotes"] {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.origin === "RUNTIME" && m.retainedNotes) return m.retainedNotes;
+    if (m.origin !== "TOOL") continue;
+    for (let j = m.content.length - 1; j >= 0; j--) {
+      const c = m.content[j]!;
+      if (c.type === "tool_result" && !c.isError && c.notesCheckpoint) return { turn: m.turn, text: c.notesCheckpoint };
+    }
+  }
+  return undefined;
+}
+
 export async function compileFrame(
   messages: ContextMessage[],
   deps: CompileDeps,
@@ -147,7 +165,13 @@ async function compileMeasured(
   },
 ): Promise<ContextFrameOutcome> {
   const compactionApplied: ContextFrameOutcome["compactionApplied"] = [];
-  let working = messages;
+  // 状态只在安全点追加。先随完整请求一起测量，触及硬限时回到原输入并重计。
+  // 已经发出的旧段前缀不能原地修改。
+  let decisionNotice: ContextMessage | undefined = deps.decisionNotice && !deps.summaryOnly ? {
+    role: "user", origin: "RUNTIME", turn: deps.turn === undefined ? messages.at(-1)?.turn ?? 0 : deps.turn - 1,
+    decisionNotice: true, content: [{ type: "text", text: deps.decisionNotice }],
+  } : undefined;
+  let working = decisionNotice ? [...messages, decisionNotice] : messages;
   let compacted: { messages: ContextMessage[]; summary?: ContextMessage; kept: ContextMessage[] } | undefined;
   let stagedCompactionRefs: string[] = [];
   let noGain = 0;
@@ -171,12 +195,21 @@ async function compileMeasured(
   const window = deps.protocol.profile.limits?.maxContextTokens;
   const inputLimit = Math.min(deps.policy.hardInputLimitTokens,
     window === undefined ? Infinity : Math.max(0, window - frame.reservedOutputTokens));
+  if (decisionNotice && count.tokens > inputLimit) {
+    decisionNotice = undefined;
+    working = messages;
+    frame = buildFrame(working, deps);
+    count = await measure(frame);
+  }
   const rotation = deps.protocol.profile.context.historyRotation === "CHECKPOINT";
-  const targetTokens = Math.min(deps.policy.compactTargetTokens, inputLimit);
-  const attempted = count.tokens >= deps.policy.softInputLimitTokens || count.tokens > inputLimit;
+  // 本地估计可能还没到软限，按通常的目标甚至不用删一条消息。压缩目标只在本次重建收紧。
+  const rejected = deps.rejectedInputTokens;
+  const targetTokens = Math.min(deps.policy.compactTargetTokens, inputLimit,
+    rejected === undefined ? Infinity : Math.floor(rejected / 2));
+  const attempted = rejected !== undefined || count.tokens >= deps.policy.softInputLimitTokens || count.tokens > inputLimit;
   if (attempted) {
     diagnostic.begin();
-    const previous = { frame, count };
+    const previous = { frame, count, working };
     const beforeCompactionTokens = count.tokens;
     /**
      * 【定】阈值与估算必须是同一个单位。
@@ -204,7 +237,7 @@ async function compileMeasured(
 
     // 换段不是放宽旧帧协议。先检查旧历史，再整段替换，禁止借压缩掩盖缺失推理或配对。
     const turn = deps.turn ?? (messages.at(-1)?.turn ?? 0) + 1;
-    const urgent = count.tokens >= inputLimit * 0.8;
+    const urgent = rejected !== undefined || count.tokens >= inputLimit * 0.8;
     const prior = deps.consecutiveNoGain ?? 0;
     let result: CompactResult | undefined;
     let skip: CompactionSkipReason | undefined;
@@ -237,7 +270,8 @@ async function compileMeasured(
     await diagnostic.evaluate({
       turn, inputTokens: count.tokens, softLimit: deps.policy.softInputLimitTokens, hardLimit: inputLimit,
       targetTokens, strategy: rotate ? "CHECKPOINT" : "COMPACT",
-      eligible: !skip, reason: skip ?? (count.tokens > inputLimit ? "HARD_LIMIT_EXCEEDED" : "SOFT_LIMIT_EXCEEDED"),
+      eligible: !skip, reason: skip ?? (rejected !== undefined ? "PROVIDER_INPUT_LIMIT" :
+        count.tokens > inputLimit ? "HARD_LIMIT_EXCEEDED" : "SOFT_LIMIT_EXCEEDED"),
       source: count.source, accuracy: count.accuracy, baseTokens: count.baseTokens,
       fallbackReason: count.fallbackReason, consecutiveNoGain: prior, composition: contextComposition(frame),
     });
@@ -257,6 +291,7 @@ async function compileMeasured(
           checkpointEntries = index.entries;
           const removedToolResults = index.toolResultCount;
           const retainedSkills = modelSkills(result.dropped);
+          const retainedNotes = latestNotes(result.kept) ? undefined : latestNotes(result.dropped);
           const imageRemoved = rotate && Object.keys(frame.liveImages).length > 0;
           // 换段时用户、技能和系统内容不可移出。按剩余目标分配观察，重试无收益时优先保留短引用。
           const pinned = frame.items.reduce((n, i) => n + (i.source.kind === "USER" ? i.estimatedTokens : 0), 0);
@@ -264,6 +299,8 @@ async function compileMeasured(
           evidenceBudget = prior >= NO_GAIN_LIMIT - 1 ? Math.min(available, 1_200) : available;
           summary = {
             ...(retainedSkills.length ? { retainedSkills } : {}),
+            ...(retainedNotes && { retainedNotes }),
+            ...(deps.recentReceipts && !deps.summaryOnly && { receiptLabels: deps.recentReceipts }),
             ...(rotate ? checkpointEvidence(result.dropped, index.entries, evidenceBudget) : {}),
             role: "user",
             origin: "RUNTIME",
@@ -277,6 +314,11 @@ async function compileMeasured(
                   `其中 ${removedToolResults} 条工具结果可恢复；协议单元没有拆分。` +
                   `恢复索引：${index.reference.ref}。` +
                   (deps.summaryOnly ? "" : "可用 read_resource 按需查看索引与对应资源。") +
+                  (deps.decisionBrief ?? "") +
+                  (deps.pendingJobIds?.length
+                    ? `尚未收取的作业为 ${deps.pendingJobIds.join("、")}。` +
+                      (deps.summaryOnly ? "" : "核对本段句柄，勿重复启动。")
+                    : "") +
                   (deps.pendingAgentIds?.length
                     ? `尚未收取的子任务编号为 ${deps.pendingAgentIds.join("、")}。` + (deps.summaryOnly ? "" : "用原编号查询，勿重复派生。")
                     : "") +
@@ -287,9 +329,6 @@ async function compileMeasured(
                   (deps.summaryOnly ? "仅总结已有记录，注明未完成事项。" : rotate
                     ? "本次从检查点继续，保留原用户要求和插话。先核对近期观察再按需取回，避免重做。" +
                       "历史回执不代表操作已成功或已经授权。不得重复已完成的写入或重试被拒的操作。" +
-                      (deps.pendingJobIds?.length
-                        ? `换段时尚未收取的作业为 ${deps.pendingJobIds.join("、")}。核对本段句柄，勿重复启动。`
-                        : "") +
                       (imageRemoved ? "旧图像已移出。依赖画面的操作前请先重新截图核对。" : "")
                     : "真实用户输入与最近两轮仍保留。"),
               },
@@ -352,14 +391,14 @@ async function compileMeasured(
             (cleanup ? `；临时 Resource 清理也失败：${cleanup}` : ""),
         );
       }
-      if (count.tokens >= beforeCompactionTokens) {
+      // 重启、插话和预算追加可能改变这一轮的新帧，候选还须小于原来被拒的帧。
+      if (count.tokens >= beforeCompactionTokens || (rejected !== undefined && count.tokens >= rejected)) {
         // 不用更大的摘要替换旧历史。清理必须发生在提交边界之前。
         const cleanup = await discardPreparedCompaction(deps.resources, stagedCompactionRefs);
         if (cleanup) return contextMaterializationFailure(count, cleanup);
         stagedCompactionRefs = [];
         compacted = undefined;
-        working = messages;
-        ({ frame, count } = previous);
+        ({ frame, count, working } = previous);
       } else {
         compactionApplied.push({ ...record, freedTokens: Math.max(0, beforeCompactionTokens - count.tokens) });
       }
@@ -368,7 +407,7 @@ async function compileMeasured(
 
   // 提醒也要成帧、计数并写入 transcript。仅在有足够余量时注入，不能因提醒而触顶。
   let noticeCount: TokenCount | undefined;
-  let pressure = deps.summaryOnly || compacted ? undefined : contextPressure(
+  let pressure = deps.summaryOnly || compacted || rejected !== undefined ? undefined : contextPressure(
     working, count.tokens, inputLimit, deps.policy, rotation,
     attempted && !deferred, noGain,
   );
@@ -443,7 +482,7 @@ async function compileMeasured(
   return {
     count,
     status: compactionApplied.length > 0 ? "COMPACTED_READY" : "READY",
-    inputLimit, pressure, noticeCount,
+    inputLimit, pressure, noticeCount, decisionNotice,
     ...(rotation ? { untilRotation: Math.max(0, deps.policy.softInputLimitTokens - count.tokens) } : {}),
     frame,
     compactionApplied,
@@ -692,6 +731,10 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
   }
 
   for (const m of messages) {
+    if (m.origin === "RUNTIME" && m.retainedNotes) {
+      notice(`[第 ${m.retainedNotes.turn} 轮模型工作笔记，仅供参考，须核对新要求和现状，不能作为验证或授权]\n` +
+        m.retainedNotes.text);
+    }
     if (m.origin === "RUNTIME" && m.checkpointNote) {
       notice("[上一阶段的模型正文，仅供参考，不代表验证通过或授权]\n" + m.checkpointNote, true);
     }
@@ -718,6 +761,10 @@ function buildFrame(messages: ContextMessage[], deps: CompileDeps): ContextFrame
       // 【定】档位由端点能力声明给出，不由本模块推断。
       item.protocolRole = deps.protocol.protocolRoleOf(item);
       items.push(item);
+    }
+    // 只跟在已结清的整批回执或压缩摘要后，不能插入配对组。旧提示在恢复后仍属于历史。
+    if (m.receiptLabels && (m.origin === "TOOL" || m.origin === "RUNTIME")) {
+      notice("[工作回执编号，插话、人工交互或恢复后失效] " + m.receiptLabels);
     }
   }
 

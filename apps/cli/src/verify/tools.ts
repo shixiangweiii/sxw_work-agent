@@ -628,7 +628,7 @@ async function main(): Promise<void> {
       `${file["startLine"]}–${file["endLine"]} / ${file["totalLines"]}`,
     );
     fact("read_file truncated / nextStartLine", `${file["truncated"]} / ${file["nextStartLine"]}`);
-    fact("超长单行 truncatedLines", JSON.stringify(oneline["truncatedLines"] ?? null));
+    fact("超长单行续读行号和行内位置", [oneline["nextStartLine"], oneline["nextLineOffset"]]);
 
     const dirOk =
       dir["total"] === 250 && dir["returned"] === 200 && dir["truncated"] === true && dir["nextCursor"] === 200;
@@ -638,18 +638,16 @@ async function main(): Promise<void> {
       file["endLine"] === 100 &&
       file["truncated"] === true &&
       file["nextStartLine"] === 101;
-    // 超长单行是唯一允许截断的地方，而且必须在返回值里说出来。
-    const lineOk =
-      Array.isArray(oneline["truncatedLines"]) &&
-      (oneline["truncatedLines"] as number[]).includes(1) &&
-      String(oneline["content"]).includes("已截断");
+    // 反例：read_file 把半行的 nextStartLine 改为 endLine + 1，续读将跳过行尾。
+    const piece = String(oneline["content"]);
+    const lineOk = oneline["truncated"] === true && oneline["nextStartLine"] === 1 &&
+      oneline["nextLineOffset"] === piece.length && /^A+$/.test(piece) && piece.length < 20_000;
 
     paginationOk = dirOk && fileOk && lineOk;
     verdict(
       paginationOk,
       paginationOk
-        ? "目录分页、文件按行分页、超长单行截断三者的 total/returned/truncated 都自洽，" +
-          "且截断被显式标了出来 —— 没有任何一处是静默的"
+        ? "目录、文件整行和超长行都有可继续的游标，长行的下一页仍从原行开始"
         : `分页字段不自洽：${!dirOk ? "目录 " : ""}${!fileOk ? "文件 " : ""}${!lineOk ? "超长单行" : ""}`,
     );
   } finally {
@@ -783,7 +781,7 @@ async function main(): Promise<void> {
   // ── G. 固定开销基线
   section("G. 固定开销基线（工具数膨胀的免费警报）");
   console.log(
-    "   §16.1【定·实测】每工具约 180 token，与任务内容无关。\n" +
+    "   §16.1【定·实测】短工具估算下限 180 token，长定义按模型可见内容折算。\n" +
       "   「一个 Case 一套工具」会直接反映在每次请求的起步价上 —— 这是随时可读的过拟合警报。\n",
   );
   const sceneOverhead = new ToolRegistry(commonSceneTools).fixedOverheadTokens();

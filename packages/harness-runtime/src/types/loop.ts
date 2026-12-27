@@ -40,6 +40,7 @@ export interface LoopState {
 export type Continue =
   | { reason: "NEXT_TURN" }
   | { reason: "GOAL_CONTINUATION"; detail: string; count: number }
+  | { reason: "INPUT_LIMIT_RECOVERY"; rejectedTokens: number }
   | { reason: "OUTPUT_LIMIT_RECOVERY"; attempt: number }
   | { reason: "MODEL_ERROR_RETRY"; attempt: number };
 

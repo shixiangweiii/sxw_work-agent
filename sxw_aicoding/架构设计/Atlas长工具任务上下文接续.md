@@ -27,6 +27,8 @@
 - [停止与追问](../../apps/workagent-service/src/conversations.ts)使用最后非空模型正文。触顶时还会尝试持久化最后尚未换段的回执索引，持久化失败明确写入停止说明。原文只在选择相应资源后读取。只给出模型进度、引用和未决项，不代表工具调用已验证、原始命令均成功或允许重放。
 - [日志排查示例](../../examples/skills/log-investigation/SKILL.md)补充单位归属、时间反算、主机标签字面量、取样上限、起点与峰值对照、源码路径和短输出。它与外部查询技能独立。没有调整用户机器上的技能包或账号配置。
 
+本阶段补充了两条路径共用的工作笔记、作业交接和供应商明确拒绝输入后的单次恢复。详见[长任务决策与证据](Atlas长任务决策与证据.md)。普通 `COMPACT` 与受保护的 `CHECKPOINT` 仍由同一个编译器选择。
+
 ## 第三次实测的判读方法
 
 启动已更新的 CLI 或 Web，使用新建 Run。在白盒查看逐轮“上下文与回执预算”。模型名相同也要检查 Trace 段头，尤其是从另一个 checkout 启动时。当前格式用 `contextDiagnosticsVersion = 1` 标识。1M 的 DeepSeek Flash 默认应有 `modelContextTokens = 1000000`、`historyRotation = CHECKPOINT`、`reasoningBlockRule = VERBATIM_REQUIRED` 及冻结的 `contextPolicy`。用本次 `thinkingEffort` 确认模型档位。默认单次输出预留 8,192，重试放大后重新取本地硬限和总窗口剩余值中的较小者。

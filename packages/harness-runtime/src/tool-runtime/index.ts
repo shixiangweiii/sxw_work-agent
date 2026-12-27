@@ -15,6 +15,8 @@ import { makeError, type RuntimeErrorRecord } from "../types/error.js";
 export class ToolRegistry {
   private readonly byName = new Map<string, ToolSnapshot>();
 
+  private estimatedCost?: number;
+
   constructor(snapshots: ToolSnapshot[]) {
     for (const s of snapshots) this.byName.set(s.definition.name, s);
   }
@@ -27,21 +29,22 @@ export class ToolRegistry {
     return [...this.byName.values()];
   }
 
-  /**
-   * tool 定义的固定开销。实测 2 个单参数工具 = 360 token（四端点一致，
-   * 百炼 OpenAI 测得 361），折合每工具约 180。
-   *
-   * 这里用实测系数而不是重新计算 —— 它是端点无关的模型共性。
-   */
+  /** 远端计数不可用时的本地估计。短工具沿用单参数实测基线和动态枚举补偿；
+   * 长描述、嵌套结构按完整模型可见定义估计，取较大者以免重复计入枚举。
+   * 同一注册表来自冻结快照，只在首次需要计数时序列化一次。 */
   fixedOverheadTokens(): number {
-    // 动态目录枚举可能长达数千字符，按每个属性实际发送的枚举计入本地估算。
-    let enumChars = 0;
-    for (const { definition } of this.byName.values()) {
-      for (const property of Object.values(definition.inputSchema.properties ?? {})) {
+    if (this.estimatedCost !== undefined) return this.estimatedCost;
+    let total = 0;
+    for (const { definition: d } of this.byName.values()) {
+      let enumChars = 0;
+      for (const property of Object.values(d.inputSchema.properties ?? {})) {
         if (Array.isArray(property?.enum)) enumChars += JSON.stringify(property.enum).length;
       }
+      const chars = JSON.stringify({ name: d.name, description: d.description, inputSchema: d.inputSchema }).length;
+      total += Math.max(180 + enumChars / 2.5, chars / 2.5);
     }
-    return this.byName.size * 180 + Math.ceil(enumChars / 2.5);
+    this.estimatedCost = Math.ceil(total);
+    return this.estimatedCost;
   }
 }
 

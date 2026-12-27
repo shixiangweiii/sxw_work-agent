@@ -33,7 +33,7 @@ import type { SkillActivation, SkillSnapshot } from "../types/skill.js";
 import type { ModelContent } from "../types/context.js";
 import { MAX_RESOURCE_BYTES, type ResourceReference } from "../types/resource.js";
 import {
-  fitResultToHeadroom, materializeToolResult, modelVisibleTokens, packResourceReferences, persistProducedResources,
+  errorFeedback, fitResultToHeadroom, materializeToolResult, modelVisibleTokens, packResourceReferences, persistProducedResources,
   MIN_RECEIPT_TOKENS, resultLimits,
   type MaterializationDeps,
 } from "./tool-results.js";
@@ -169,6 +169,7 @@ export async function* executeBatch(
    */
   const activeSkills = [...(deps.activeSkills ?? [])];
   const ledger = new Map<string, ModelContent>();
+  const failures = new Map<string, ReturnType<typeof errorFeedback>>();
   const settle = (
     toolCallId: string,
     content: string,
@@ -203,6 +204,15 @@ export async function* executeBatch(
       beforeResult = previousCostBound;
       previousCostBound += Math.min(modelVisibleTokens(content, resourceRefs), Math.max(single, MIN_RECEIPT_TOKENS));
     }
+  };
+
+  // 将失败条件与外部诊断正文分开，避免同名字段或伪造 JSON 在回执收紧时改变处置。
+  const failureContent = (id: string, feedback: ReturnType<typeof errorFeedback>, message: string, detail?: string) => {
+    failures.set(id, feedback);
+    return JSON.stringify({ status: "ERROR", ...feedback, message, detail: detail || undefined });
+  };
+  const settleError = (id: string, error: RuntimeErrorRecord, detail?: string, refs?: ResourceReference[]) => {
+    settle(id, failureContent(id, errorFeedback(error), error.safeMessage, detail), true, refs);
   };
 
   /**
@@ -250,8 +260,9 @@ export async function* executeBatch(
     // 未逐项落盘的只读前项也可能在批末缩小。余量已足时优先交回完整正文，避免复用过时的外置决定。
     const cached = externalized.get(call.toolCallId);
     const reusable = cached && cached.approxTokens > limit ? cached : undefined;
+    const error = failures.get(call.toolCallId);
     const materialized = reusable ??
-      await materializeToolResult(result.content, result.resourceRefs, limits, used);
+      await materializeToolResult(result.content, result.resourceRefs, limits, used, error);
     // 失败也固定本次结果，避免批末凭空补出一份不在逐项索引中的正文。
     if (materialized.externalized || materialized.failureReason) externalized.set(call.toolCallId, materialized);
     const refs = [...(result.resourceRefs ?? [])];
@@ -259,13 +270,14 @@ export async function* executeBatch(
     const packed = (reusable && indexes.get(call.toolCallId)) ??
       await packResourceReferences(materialized.text, refs, limits, used);
     if (packed.indexReference || packed.failureReason) indexes.set(call.toolCallId, packed);
-    const visible = fitResultToHeadroom(materialized, packed, limit);
+    const visible = fitResultToHeadroom(materialized, packed, limit, error);
     const checkpoint = !result.isError && deps.registry.get(call.name)?.definition.contextCheckpoint;
     const cause = causeByCall.get(call.toolCallId);
     const receipt = {
       ...result,
       content: visible.text,
       ...(checkpoint === "PLAN" ? { planCheckpoint: result.content } : {}),
+      ...(checkpoint === "NOTES" ? { notesCheckpoint: result.content } : {}),
       ...(checkpoint === "GOAL" ? { goalCheckpoint: result.content } : {}),
       ...((cause === "NO_APPROVAL" || cause === "POLICY_DENIED") && { approvalMissing: true as const }),
       resourceRefs: visible.resourceRefs.length ? visible.resourceRefs : undefined,
@@ -335,7 +347,7 @@ export async function* executeBatch(
           return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
         }) ?? "undefined");
         rejectedInputs.push({ batchIndex: i, name: call.name, input, code: error.code });
-        settle(call.toolCallId, renderError(error), true);
+        settleError(call.toolCallId, error);
       };
       // ── ① schema 校验。四端点全部放行不合 schema 的入参，这里是唯一一道。
       const snapshot = deps.registry.get(call.name);
@@ -418,7 +430,7 @@ export async function* executeBatch(
 
       if (verdict.decision === "DENY") {
         causeByCall.set(call.toolCallId, "POLICY_DENIED");
-        settle(call.toolCallId, renderError(verdict.error), true);
+        settleError(call.toolCallId, verdict.error);
         yield ev(deps, "ActionRejected", {
           actionId,
           stage: "REJECTED_POLICY",
@@ -459,7 +471,7 @@ export async function* executeBatch(
         if (!decision.approved) {
           if (failure) {
             causeByCall.set(call.toolCallId, failure.category === "CANCELLED" ? "CANCELLED" : "NO_APPROVAL");
-            settle(call.toolCallId, renderError(failure), true);
+            settleError(call.toolCallId, failure);
             haltIfDeclared(def);
             await saveStep(i);
             yield approvalEvent;
@@ -482,7 +494,7 @@ export async function* executeBatch(
                 `${decision.reason ? `（${decision.reason}）` : ""}，按拒绝处置。` +
                 `这不是「用户拒绝」—— 没有人做过这个决定。`,
           });
-          settle(call.toolCallId, renderError(e), true);
+          settleError(call.toolCallId, e);
           // 【D-21】默认 CONTINUE_REMAINING —— 与 query.ts 的 runTools() 一致：
           // 遍历全部 tool block，不 break、不短路。
           // 人拒了「点这里」，依赖它的「接着输入」不该照常执行（ADR-0013）。
@@ -544,7 +556,7 @@ export async function* executeBatch(
         recordReceipt: saveReceipt && ((receipt) => saveReceipt({ ...receipt, toolCallId: call.toolCallId })),
         workspaceRoot: deps.workspaceRoot,
         onProgress: () => {},
-        redactText: (s) => safeDetail(deps, def, s),
+        redactText: (s) => redactText(deps, def, s),
         timezone: deps.timezone,
         executionPrivilege: deps.executionPrivilege,
       };
@@ -676,7 +688,8 @@ export async function* executeBatch(
       if (outcome.error) {
         // 外部实现即使把原文误放到 safeMessage，也不能通过错误、核验、恢复项旁路输出脱敏。
         outcome = { ...outcome, error: {
-          ...outcome.error, safeMessage: safeDetail(deps, def, outcome.error.safeMessage),
+          ...outcome.error, sideEffectState: outcome.sideEffectState,
+          safeMessage: safeDetail(deps, def, outcome.error.safeMessage),
         } };
       }
       if (!outcome.ok) causeByCall.set(call.toolCallId, "TOOL_FAILED");
@@ -714,7 +727,7 @@ export async function* executeBatch(
       // 正常和失败的结果都经过同一脱敏出口。无法脱敏时不再传输或持久化原文。
       const red = redactOutput(deps, def, outcome);
       if (!red.ok) {
-        settle(call.toolCallId, renderError(red.error), true);
+        settleError(call.toolCallId, red.error);
         haltIfDeclared(def);
         continue;
       }
@@ -768,12 +781,7 @@ export async function* executeBatch(
          * 的工具自动补一条 FAILED —— 「验证抛了异常」和「验证没得出通过结论」
          * 在结算层是同一件事，不该有第二套判据。这条链已经自洽，不用额外处理。
         */
-        settle(
-          call.toolCallId,
-          renderError(vrGuarded.error) + resourceNote,
-          true,
-          persistedResources.references,
-        );
+        settleError(call.toolCallId, vrGuarded.error, resourceNote, persistedResources.references);
         haltIfDeclared(def);
         continue;
       }
@@ -809,10 +817,10 @@ export async function* executeBatch(
       }
 
       if (outcome.ok) {
-        const note =
-          (vr.status === "FAILED" ? `\n\n[验证未通过] ${vr.detail}` : "") +
-          artifactNote +
-          resourceNote;
+        const detail = red.value + artifactNote + resourceNote;
+        const content = vr.status === "FAILED" ? failureContent(call.toolCallId, errorFeedback({
+          code: "VERIFICATION_FAILED", sideEffectState: outcome.sideEffectState, retryability: "AFTER_REOBSERVATION",
+        }), `验证未通过。\n${vr.detail}`, detail) : detail;
         // 激活回执与本批后续工具共享，只有配对结果持久化后才能跨轮生效。
         const skill = outcome.skillActivation;
         const activated = def.contextCheckpoint === "SKILL" && vr.status !== "FAILED" && skill &&
@@ -821,7 +829,7 @@ export async function* executeBatch(
         if (activated) activeSkills.push(activated);
         settle(
           call.toolCallId,
-          red.value + note,
+          content,
           vr.status === "FAILED",
           persistedResources.references,
           activated,
@@ -830,13 +838,7 @@ export async function* executeBatch(
         );
       } else {
         // 失败时也只发送脱敏正文。诊断不能代替工具原始输出。
-        const detail = red.value.trim() ? `\n${red.value}` : "";
-        settle(
-          call.toolCallId,
-          renderError(errorOf(outcome, call.name)) + detail + resourceNote,
-          true,
-          persistedResources.references,
-        );
+        settleError(call.toolCallId, errorOf(outcome, call.name), red.value + resourceNote, persistedResources.references);
         haltIfDeclared(def);
       }
       if (def.waitsForHumanInteraction || skipRemaining) await saveStep(i);
@@ -1207,21 +1209,6 @@ function errorOf(outcome: ToolExecutionOutcome, toolName: string): RuntimeErrorR
   });
 }
 
-/**
- * 合成 result 的形态是端点相关的：Anthropic 形状有 is_error 带外字段，
- * OpenAI 形状只能写进 content。这里约定一个结构化 payload 作为下限，
- * 形状适配器在有带外字段时额外标记（见 protocol.ts 的 toBlock）。
- */
-function renderError(e: RuntimeErrorRecord): string {
-  return JSON.stringify({
-    status: "ERROR",
-    code: e.code,
-    message: e.safeMessage,
-    sideEffectState: e.sideEffectState,
-    retryable: e.retryability !== "NEVER",
-  });
-}
-
 function redactOutput(deps: BatchDeps, def: ToolDefinition, outcome: ToolExecutionOutcome): Guarded<string> {
   try {
     const red = deps.redaction.redact(outcome.output, effectiveRedaction(def));
@@ -1236,6 +1223,10 @@ function redactOutput(deps: BatchDeps, def: ToolDefinition, outcome: ToolExecuti
 }
 
 function safeDetail(deps: BatchDeps, def: ToolDefinition, detail: string): string {
+  return redactText(deps, def, detail) ?? "诊断信息脱敏失败，已省略。";
+}
+
+function redactText(deps: BatchDeps, def: ToolDefinition, detail: string): string | undefined {
   const profile = effectiveRedaction(def);
   try {
     const red = deps.redaction.redact(detail, profile.profile === "NONE" ? { profile: "STANDARD" } : profile);
@@ -1243,7 +1234,7 @@ function safeDetail(deps: BatchDeps, def: ToolDefinition, detail: string): strin
   } catch {
     // 脱敏器自己的异常也不能作为诊断原文返回。
   }
-  return "诊断信息脱敏失败，已省略。";
+  return undefined;
 }
 
 function ev<T extends RunEvent["type"]>(

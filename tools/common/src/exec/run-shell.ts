@@ -628,8 +628,8 @@ async function runProcess(
       // 进程已结束，可以一次脱敏整个流，取消前尚未换行的诊断同样能保留下来。
       const safeOutput = {
         ...output,
-        stdout: ctx.redactText?.(output.stdout) ?? output.stdout,
-        stderr: ctx.redactText?.(output.stderr) ?? output.stderr,
+        stdout: ctx.redactText ? ctx.redactText(output.stdout) ?? "诊断信息脱敏失败，已省略。" : output.stdout,
+        stderr: ctx.redactText ? ctx.redactText(output.stderr) ?? "诊断信息脱敏失败，已省略。" : output.stderr,
       };
       void (async () => {
       const durationMs = Date.now() - started;

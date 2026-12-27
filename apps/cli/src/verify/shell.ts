@@ -1162,42 +1162,14 @@ async function main(): Promise<void> {
   // 后者证明的是「数组里有这一项」，而这里要证明的是「装配之后模型真的看得见它」。
   const spec = composed.makeRunSpec("装配自检");
   const names = spec.agentSpec.toolSnapshots.map((t) => t.definition.name);
-  /**
-   * ── 【定】不写死工具数，**而且要调真实的** `fixedOverheadTokens()` ────────
-   *
-   * 这一条我连着犯过两次，值得都记下来：
-   *
-   * 第一次：写成 `names.length === 13 && overhead === 2340`。同一批后面加了
-   * `ask_user`，它立刻假红 —— 而装配完全正常。写死的期望值不会随被测对象
-   * 增长，它只会在下一次**正当的增长**时假红。
-   *
-   * 第二次（2026-08-30 评审 F2 抓到）：改成了
-   * `const overhead = names.length * 180; ... overhead === names.length * 180`
-   * —— **恒真式**。没有任何代码改动能让它翻红。而这个「修复」还被当成教训
-   * 记进了当时的复盘。**一个不可能失败的绿勾是装饰，不是判据**，
-   * 而记在教训里的装饰会被抄到第二处去。
-   *
-   * 现在断言的是两个**独立来源**：Runtime 侧 `ToolRegistry` 真算出来的读数，
-   * 与本地按 §16.1 系数算的期望值。改 `fixedOverheadTokens()` 的实现会翻红。
-   *
-   * 基线读数本身的家在 `verify:tools` G 段（那段明写「只打印读数、不设阈值」），
-   * 这里不重复它，只验一致性。
-   */
   const declared = new ToolRegistry(spec.agentSpec.toolSnapshots).fixedOverheadTokens();
-  const arithmeticOk = declared === names.length * 180;
-  fact("默认装配工具数", names.length);
-  fact("固定开销起步价", `${declared} token（ToolRegistry 实调）`);
-  fact("按 180/工具的期望值", names.length * 180);
+  const withoutShell = new ToolRegistry(spec.agentSpec.toolSnapshots.filter((t) =>
+    t.definition.name !== "run_shell")).fixedOverheadTokens();
+  fact("默认装配工具数 / 本地估值 / 移除命令后", [names.length, declared, withoutShell]);
   fact("工具清单", names.join(" "));
-  verdict(
-    names.includes("run_shell") && arithmeticOk,
-    names.includes("run_shell") && arithmeticOk
-      ? `run_shell 在默认工具面里；共 ${names.length} 个工具 / 起步价 ${declared} token ` +
-          `（ToolRegistry.fixedOverheadTokens() 实调，与 ${names.length} × 180 对得上）—— ` +
-          `决 4 用它一个替掉了 zip / mkdir / rm / mv 四个专用工具（那会是 +720 token）`
-      : `装配不符：工具数 ${names.length}，含 run_shell=${names.includes("run_shell")}，` +
-          `起步价 ${declared}（期望 ${names.length * 180}）`,
-  );
+  // 注入 E2：将 fixedOverheadTokens 中的 total += 改成 total =，命令工具的增量就消失。
+  verdict(names.includes("run_shell") && declared - withoutShell >= 180 && declared >= names.length * 180,
+    "E2 默认工具表里的命令定义实际计入估算，保留短工具的固定开销下限");
 
   // E3 边界 7：规则只从中央表取，不在这里手抄第二份。
   const boundary7 = BOUNDARIES.find((b) => b.id === "7");

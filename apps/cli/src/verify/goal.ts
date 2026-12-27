@@ -21,8 +21,8 @@ const done = { toolCalls: [], text: "已核实编号为 42" };
 const call = (toolCallId: string, name: string, input: object): ScriptedTurn =>
   ({ toolCalls: [{ toolCallId, name, input }] });
 const read = (id: string) => call(id, "read_file", { path: "receipt.txt" });
-const submit = (id: string, evidence = "receipt.txt 编号为 42", status = "complete") =>
-  call(id, "update_goal", { status, evidence });
+const submit = (id: string, evidence = "receipt.txt 编号为 42", status = "complete", turn = 1) =>
+  call(id, "update_goal", { status, evidence, receipts: `T${turn}.1` });
 const plan = (id: string, steps: object) =>
   call(id, "update_plan", { goal: "模型重写的目标", reason: "跟进", constraints: "只读", ...steps });
 
@@ -67,8 +67,8 @@ async function checks() {
   const c = open("checks", [
     plan("claimed", { completed: "完成所有工作" }), submit("fake"), early,
     read("observe"), early,
-    plan("pending", { pending: "复核" }), submit("too-soon"), early,
-    read("verify"), plan("fixed", { completed: "复核" }), submit("final", "实读 42 sk-syntheticGoalCanary0000"), done,
+    plan("pending", { pending: "复核" }), submit("too-soon", undefined, "complete", 4), early,
+    read("verify"), plan("fixed", { completed: "复核" }), submit("final", "实读 42 sk-syntheticGoalCanary0000", "complete", 9), done,
   ]);
   const r = await c.drive();
   fact("收尾被拦下的原因", r.feedback.join(" / "));
@@ -86,8 +86,8 @@ async function checks() {
   const mixed = open("mixed", [
     { toolCalls: [...read("first").toolCalls, ...submit("same").toolCalls] }, early,
     submit("prior"), read("changed"), early,
-    submit("before-user"), { ...early, text: "插话窗口" }, early,
-    submit("stale"), early, read("after-user"), submit("fixed", "修订版编号 42"), done,
+    submit("before-user", undefined, "complete", 4), { ...early, text: "插话窗口" }, early,
+    submit("stale"), early, read("after-user"), submit("fixed", "修订版编号 42", "complete", 11), done,
   ]);
   const result = await mixed.drive(undefined, (event) => {
     if (event.type === "ModelStreamDelta" && event.payload.text === "插话窗口") {
@@ -106,7 +106,7 @@ async function checks() {
 
   const bad = open("invalid", [
     submit("empty", " "), submit("unknown", "完成", "done"), submit("long", "字".repeat(1501)), early,
-    read("valid"), submit("valid2"), done,
+    read("valid"), submit("valid2", undefined, "complete", 5), done,
   ]);
   const invalid = await bad.drive(bad.runtime.start(bad.makeRunSpec(task, { budgetOverrides: { consecutiveFailures: 5 } })));
   const rejected = invalid.entries.flatMap((e) => e.message?.content.filter((b) =>
@@ -126,7 +126,7 @@ async function checks() {
 
   const error = open("error", [
     read("prior"), call("missing", "read_file", { path: "missing.txt" }), submit("stale"), early,
-    read("check"), submit("corrected"), done,
+    read("check"), submit("corrected", undefined, "complete", 5), done,
   ]);
   const retried = await error.drive();
   fact("较新的工作失败后重新核实", retried.feedback);
@@ -145,7 +145,7 @@ async function interruptAt(
 async function persistence() {
   section("B. 压缩与两次执行段中断");
   const c = open("restart", [
-    plan("start", { pending: "读取编号" }), read("read"), submit("before-interrupt"),
+    plan("start", { pending: "读取编号" }), read("read"), submit("before-interrupt", undefined, "complete", 2),
   ]);
   const spec = c.makeRunSpec(task);
   spec.agentSpec.contextPolicy = {
@@ -160,7 +160,7 @@ async function persistence() {
   await interruptAt(retry.runtime.resume(id), (e) => e.type === "ModelInvocationCompleted");
   const before = readRunFacts(await retry.ports.transcript.readAll(id))!;
   retry.close();
-  const finish = open("restart", [read("fresh"), plan("replan", { completed: "读取编号" }), submit("again"), done]);
+  const finish = open("restart", [read("fresh"), plan("replan", { completed: "读取编号" }), submit("again", undefined, "complete", 5), done]);
   const after = await finish.drive(finish.runtime.resume(id));
   const messages = await finish.ports.transcript.rebuildMessages(id);
   const feedback = after.entries.filter(({ message }) => message?.origin === "RUNTIME" &&
@@ -186,7 +186,7 @@ async function persistence() {
     const saved = await first.runtime.inspect(runId);
     first.close();
     const next = open(status, [
-      early, submit("copied"), early, read("recheck"), submit("fresh", "复核编号 42"), done,
+      early, submit("copied"), early, read("recheck"), submit("fresh", "复核编号 42", "complete", 6), done,
     ]);
     writeFileSync(join(next.workspaceRoot, "receipt.txt"), "重启时换入的材料，编号 42");
     // 刚拿到执行权就退出。再恢复时已是 RUNNING，不能通过二次清理掩盖首次认领时的旧证据。
@@ -207,7 +207,7 @@ async function persistence() {
   const page = { ref: "", limit: 1 };
   const external = open("stored-plan", [
     plan("claim", { completed: "仅凭自述".repeat(250) }), call("copy", "read_resource", page),
-    submit("self"), early, read("original"), submit("observed"), done,
+    submit("self"), early, read("original"), submit("observed", undefined, "complete", 5), done,
   ]);
   const requested = external.makeRunSpec(task);
   requested.agentSpec.contextPolicy = { ...requested.agentSpec.contextPolicy, inlineToolResultLimitTokens: 180 };
@@ -239,7 +239,7 @@ async function limits() {
     summary.snapshot.turnCount === 2 && summary.feedback.length === 0, "C1 预算暂停由用户决定，仅总结不能再续跑或标为达成");
 
   const blocked = open("blocked", [
-    submit("block", "需要解除上游依赖", "blocked"), early, read("after"), submit("resubmit"), done,
+    submit("block", "需要解除上游依赖", "blocked"), early, read("after"), submit("resubmit", undefined, "complete", 3), done,
   ]);
   const b = await blocked.drive();
   const resumed = await blocked.drive(blocked.runtime.resume(b.id));
@@ -286,7 +286,7 @@ async function limits() {
 
 async function regressions() {
   section("D. 一次批准的边界、后台工作与空转");
-  const grant = open("grant", [read("first"), submit("earlier"), early, read("renew"), submit("new"), done]);
+  const grant = open("grant", [read("first"), submit("earlier"), early, read("renew"), submit("new", undefined, "complete", 4), done]);
   const spec = grant.makeRunSpec(task, { budgetOverrides: { turns: 2 } });
   spec.budgetPolicy.onExhausted = "ASK_USER";
   const pending = await grant.drive(grant.runtime.start(spec));
@@ -340,7 +340,7 @@ async function regressions() {
 
   const jobs = open("jobs", [
     shell, submit("waiting", "等待上游", "blocked"), early, early, early,
-    read("inspect"), submit("review"), done,
+    read("inspect"), submit("review", undefined, "complete", 6), done,
   ], options);
   const stall = await jobs.drive();
   const verify = await jobs.drive(jobs.runtime.resume(stall.id));
@@ -365,7 +365,7 @@ async function regressions() {
   const parent = new ScriptedModelPort([
     call("spawn", "agenttool", { action: "spawn", task: "检查附件" }),
     submit("uncollected"), early, call("wait", "agenttool", collect),
-    submit("gap"), early, submit("help", "需要补充附件", "blocked"), done,
+    submit("gap", undefined, "complete", 4), early, submit("help", "需要补充附件", "blocked"), done,
   ]);
   const child = new ScriptedModelPort([
     call("unmet", "declare_unmet", { requirement: "检查附件", status: "NOT_DONE", why: "附件缺失" }), early,

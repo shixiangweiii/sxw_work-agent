@@ -82,6 +82,8 @@ export type ModelContent =
       planCheckpoint?: string;
       /** 只有目标工具的成功回执能携带申请。不能从普通工具的正文中识别。 */
       goalCheckpoint?: string;
+      /** 仅由已配对的笔记工具产生。保持模型来源，不从外部正文识别。 */
+      notesCheckpoint?: string;
       goalEvidence?: GoalEvidence;
       /** 专用工具成功后随配对消息落库。与可被外置的普通结果分开。 */
       skillActivation?: SkillActivation;
@@ -104,7 +106,7 @@ export interface ContextItem {
  * 一次 ModelInvocation 的完整上下文。
  *
  * fixedOverheadTokens 单列的理由是实测：2 个只有一个字符串参数的工具就要 360 token，
- * 折合每工具约 180。20 个工具就是约 3600 token 的起步价，与任务内容无关。
+ * 折合每工具约 180。长描述与嵌套声明还须估算整个定义的开销。
  * 阈值判断必须先扣除它，否则「还剩多少上下文可用」算错。
  */
 export interface ContextFrame {
@@ -212,7 +214,7 @@ export interface CompactionEvaluation extends Omit<TokenCount, "tokens"> {
   targetTokens: number;
   strategy: "CHECKPOINT" | "COMPACT";
   eligible: boolean;
-  reason: "SOFT_LIMIT_EXCEEDED" | "HARD_LIMIT_EXCEEDED" | CompactionSkipReason;
+  reason: "SOFT_LIMIT_EXCEEDED" | "HARD_LIMIT_EXCEEDED" | "PROVIDER_INPUT_LIMIT" | CompactionSkipReason;
   consecutiveNoGain: number;
   composition: ContextComposition;
 }
@@ -239,6 +241,8 @@ export interface CompactionCompletion {
 }
 
 export interface ContextFrameOutcome {
+  /** 可选运行状态在成帧、测量和协议检查通过后才写历史。 */
+  decisionNotice?: ContextMessage;
   compaction?: { evaluated: CompactionEvaluation; completed: CompactionCompletion };
   /** 若加入提醒后超限，则仅记录这笔候选计数，不改变原帧。 */
   noticeCount?: TokenCount;

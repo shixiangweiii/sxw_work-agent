@@ -252,7 +252,7 @@ export interface ToolDefinition {
   progressReporting: ProgressReportingDescriptor;
   verification: VerificationDescriptor;
   /** 成功且脱敏后的检查点。计划与验收申请本身均不能证明交付成功。 */
-  contextCheckpoint?: "PLAN" | "SKILL" | "GOAL";
+  contextCheckpoint?: "PLAN" | "SKILL" | "GOAL" | "NOTES";
   /**
    * 崩溃后能不能观察（决 6，阶段 2 新增）。
    *

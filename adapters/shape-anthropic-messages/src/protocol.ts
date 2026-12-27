@@ -39,6 +39,20 @@ export function createAnthropicProtocol(deps: AnthropicProtocolDeps): ModelProto
   return new AnthropicMessagesProtocol(deps);
 }
 
+/** 只接受输入侧的明确拒绝。长度可能指工具名、输出上限或整个 HTTP 请求体。 */
+function inputTooLong(facts: AnthropicErrorFacts): boolean {
+  const body = facts.errorBody;
+  const detail = body && typeof body === "object" && "error" in body ? body.error : body;
+  const message = (detail && typeof detail === "object" && "message" in detail && typeof detail.message === "string"
+    ? detail.message : facts.message).trim().replace(/^(?:400|413)\s+/, "");
+  if (/\b(?:bytes?|characters?)\b/i.test(message) && !/\btokens?\b/i.test(message)) return false;
+  return /^(?:context_length_exceeded|prompt_too_long|input_too_long)\b/i.test(message) ||
+    /^(?:the )?(?:provided )?(?:prompt|context|input)(?: length)? (?:is )?too long\b/i.test(message) ||
+    /\b(?:prompt|input)(?: length| tokens?)? exceeds? (?:the )?(?:model's )?(?:maximum |max )?(?:context (?:window|length)|input token limit)\b/i.test(message) ||
+    /^(?:输入|提示词|上下文)(?:长度)?(?:过长|超出(?:模型)?上下文窗口|超过(?:模型)?上下文限制)/.test(message) ||
+    /\bmaximum context length is [\d,]+ tokens?\b.*\b(?:requested|resulted in) [\d,]+ tokens?\b/i.test(message);
+}
+
 class AnthropicMessagesProtocol implements ModelProtocolPort {
   readonly profile: EndpointCapabilityProfile;
 
@@ -397,15 +411,15 @@ class AnthropicMessagesProtocol implements ModelProtocolPort {
       });
     }
 
-    if (status === 400) {
-      const isContext = useMessage && /context|too long|token.*exceed|length/i.test(message);
+    if (status === 400 || status === 413) {
+      const isContext = useMessage && inputTooLong(facts);
       return makeError({
-        code: isContext ? "MODEL_CONTEXT_TOO_LONG" : "MODEL_BAD_REQUEST",
+        code: isContext ? "MODEL_CONTEXT_TOO_LONG" : status === 413 ? "MODEL_BODY_TOO_LARGE" : "MODEL_BAD_REQUEST",
         source: "MODEL_PROVIDER",
-        category: isContext ? "CAPACITY" : "PROTOCOL",
+        category: isContext ? "CAPACITY" : status === 413 ? "VALIDATION" : "PROTOCOL",
         retryability: isContext ? "AFTER_ENVIRONMENT_CHANGE" : "AFTER_MODEL_CORRECTION",
         sideEffectState: "NO_EFFECT",
-        safeMessage: `请求被拒绝（HTTP 400）：${message.slice(0, 200)}`,
+        safeMessage: `请求被拒绝（HTTP ${status}）：${message.slice(0, 200)}`,
         endpointId: this.profile.endpointId,
       });
     }

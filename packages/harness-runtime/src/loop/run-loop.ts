@@ -41,7 +41,8 @@ import { budgetVerdicts, hardLimitIsTurns, type BudgetVerdict } from "../budget/
 import type { BudgetCheckpoint, BudgetState } from "../budget/policy.js";
 import { DriftDetector, EndpointDriftError } from "../model/capability/drift-detector.js";
 import { RunInterrupts } from "./interrupt/index.js";
-import { goalAfterResults, goalFeedback, hasMissingDelivery, reviewGoal } from "./goal.js";
+import { DecisionNotices } from "./decision.js";
+import { WorkReceipts, goalAfterResults, goalFeedback, hasMissingDelivery, reviewGoal } from "./goal.js";
 import { NO_PROGRESS_THRESHOLD, ProgressGuard, summarizeBatch, type ProgressCheckpoint } from "./progress-guard.js";
 import { makeError } from "../types/error.js";
 import { FailOpenModelInvocationAudit, omitLiveImageBytes } from "./model-audit.js";
@@ -134,10 +135,14 @@ export async function* runLoop(
   };
 
   const initial = deps.resumeFrom ?? initialRunFacts(spec.createdAt);
+  // 重新认领后只复用记录和笔记，验收可引用集合从空开始。
+  const receipts = spec.input.goal ? new WorkReceipts() : undefined;
+  const decisionNotices = new DecisionNotices(!!deps.resumeFrom);
   let goal: GoalCheckpoint | undefined = spec.input.goal
     ? initial.goal ?? { continuations: 0, misses: 0 } : undefined;
   let consecutiveNoGain = initial.consecutiveNoGain ?? 0;
   let compactionRetryTurn = initial.compactionRetryTurn;
+  let inputRecovery = initial.inputRecovery;
   const evidence = copyEvidence(initial);
   let modelAttempt = initial.modelAttempt;
   const { verifications, recoveryItems, artifactChecks, completionSignals } = evidence;
@@ -182,7 +187,7 @@ export async function* runLoop(
   ): ResumableRunFacts => ({
     ...(goal && { goal }),
     pendingJobs: interrupts.jobs.pending(), modelAttempt,
-    consecutiveNoGain, compactionRetryTurn,
+    consecutiveNoGain, compactionRetryTurn, inputRecovery,
     turnCount: checkpoint.turnCount,
     consecutiveFailures: checkpoint.consecutiveFailures,
     ...delegationFacts(delegation, checkpoint.budgetUsage),
@@ -252,8 +257,11 @@ export async function* runLoop(
     if (!completed) await closeForFinish();
     const contextStop = terminal.reason === "CONTEXT_EXHAUSTED";
     const stopIndex = contextStop ? await persistStopIndex(state.messages, ports.resources) : undefined;
+    const unconfirmedRetry = inputRecovery?.phase === "DISPATCHED"
+      ? "输入超窗后的重发已登记，未确认完整回复和用量。恢复时未再次投递。" : undefined;
     const summary = contextStop
-      ? [lastAssistantText, contextProgress(state.messages, stopIndex?.ref), stopIndex?.warning].filter(Boolean).join("\n\n")
+      ? [lastAssistantText, unconfirmedRetry, contextProgress(state.messages, stopIndex?.ref), stopIndex?.warning]
+        .filter(Boolean).join("\n\n")
       : lastAssistantText;
     const outcome = completed ?? settleWallOutcome(wallKind(terminal), {
       verifications, recoveryItems, artifactChecks, completionSignals, summary, delegatedGaps: finalAgentGaps(),
@@ -374,7 +382,13 @@ export async function* runLoop(
     return yield* finish({ reason: "NO_PROGRESS", toolName: alert.toolName, repeats: alert.repeats });
   }
 
+  // 重发已登记但未收到结算时，端点可能已计费。恢复只做停止交接，不再发第二次。
+  if (inputRecovery?.phase === "DISPATCHED" || inputRecovery?.phase === "EXHAUSTED") {
+    return yield* finish({ reason: "CONTEXT_EXHAUSTED" });
+  }
+
   while (true) {
+    const reviewedGoal = !!goal?.pending;
     if (goal?.pending && !summaryOnly) {
       // 候选回复可能已提交而进程来不及投递提示。消费标记与提示一起落盘，恢复不漏发、不重发。
       const text = goalFeedback(goal);
@@ -409,6 +423,7 @@ export async function* runLoop(
     // ── ⓪ 排空 Interject 队列
     const pending = interrupts.interjections.drain();
     if (pending.length > 0) {
+      receipts?.clear();
       for (const { content, id } of pending) {
         if (goal) goal = {
           ...goal, report: undefined, observationTurn: undefined, reason: undefined, misses: 0, automaticChecks: 0,
@@ -521,6 +536,14 @@ export async function* runLoop(
       });
     }
 
+    const jobs = interrupts.jobs.list();
+    const agents = delegation?.outstanding() ?? [];
+    const decision = decisionNotices.snapshot({
+      usage: charged, budgets: policy.mode === "UNLIMITED" ? undefined : budgets,
+      steps: goal?.steps, jobs, agents: agents.length, failed: state.consecutiveFailures,
+      recovery: recoveryItems.length, checked: artifactChecks.length,
+      deliveryGap: hasMissingDelivery(completionSignals, artifactChecks),
+    }, pending.length > 0, reviewedGoal);
     yield await emit("TurnStarted", { turn: state.turnCount + 1 });
     if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
 
@@ -531,7 +554,10 @@ export async function* runLoop(
       : state.maxOutputTokensOverride;
     // 先向独立 Trace 写入决策。索引 IO 若中断，能区分未尝试与开始后未返回。
     let evaluation: RunEvent | undefined;
+    const inputRetry = !summaryOnly && (inputRecovery?.phase === "PENDING" || inputRecovery?.phase === "PREPARED")
+      ? inputRecovery : undefined;
     const compiled = await compileFrame(state.messages, {
+      rejectedInputTokens: inputRetry?.phase === "PENDING" ? inputRetry.rejectedTokens : undefined,
       turn: state.turnCount + 1, consecutiveNoGain, retryTurn: compactionRetryTurn, clockNow: now,
       onEvaluation: async (payload) => { evaluation = await emit("ContextCompactionEvaluated", payload); },
       protocol: ports.protocol, signal: interrupts.signal,
@@ -542,8 +568,11 @@ export async function* runLoop(
       toolSnapshots: spec.agentSpec.toolSnapshots,
       skillSnapshots: spec.agentSpec.skillSnapshots,
       explicitSkills: spec.input.explicitSkills,
-      pendingJobIds: interrupts.jobs.list().map((job) => job.id),
-      pendingAgentIds: delegation?.outstanding(),
+      pendingJobIds: jobs.map((job) => job.id),
+      pendingAgentIds: agents,
+      decisionNotice: inputRetry ? undefined : decision.notice,
+      decisionBrief: !summaryOnly && !inputRetry && !decision.notice ? decision.brief : undefined,
+      recentReceipts: receipts?.labels(),
       pendingAgentGaps: delegationGaps(delegation?.collected()),
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
@@ -572,27 +601,43 @@ export async function* runLoop(
       return yield* finish({ reason: "ABORTED_TOOLS" });
     }
 
+    // 常规剥离会在本地越线时重算。端点拒绝触发的一次性剥离即使没有摘要也要持久化，
+    // 否则恢复额度用完后再重开，低于本地软限的旧推理会再次出现在请求里。
+    const boundary = (compiled.compactSummary || inputRetry?.phase === "PENDING") ? compiled.compactKept : undefined;
+    if (compiled.decisionNotice && !boundary) {
+      // 保留集已经包含本轮采用的状态消息，不重复追加。
+      state = { ...state, messages: await appendAndPush(state.messages, compiled.decisionNotice) };
+    }
     const completion = compiled.compaction?.completed;
     const previousNoGain = consecutiveNoGain;
     const previousRetry = compactionRetryTurn;
     consecutiveNoGain = completion?.consecutiveNoGain ?? 0;
     compactionRetryTurn = completion?.retryAfterTurn;
+    if (inputRetry && compiled.frame) {
+      if (compiled.count.tokens >= inputRetry.rejectedTokens ||
+          (inputRetry.phase === "PENDING" && !compiled.compactedMessages)) {
+        inputRecovery = { ...inputRetry, phase: "EXHAUSTED" };
+      } else if (boundary) {
+        inputRecovery = { ...inputRetry, phase: "PREPARED" };
+      }
+    }
     if (compiled.compactedMessages) {
-      // 边界、保留集和停滞计数同事务。只剥离可丢推理时不写边界，恢复会重新编译。
-      if (compiled.compactSummary && compiled.compactKept) {
+      // 保留集、恢复阶段和停滞计数同事务。旧的 MESSAGE 原文仍供审计与历史分支使用。
+      if (boundary) {
+        const frameId = compiled.frame!.id;
         try {
           lastSequence = await ports.transcript.append({
             runId, kind: "COMPACT_BOUNDARY", compactSummary: compiled.compactSummary,
-            compactKept: compiled.compactKept, createdAt: now(), pairedFacts: snapshotFacts(),
+            compactKept: boundary, meta: { frameId }, createdAt: now(), pairedFacts: snapshotFacts(),
           });
         } catch {
-          // append 抛错也可能只是丢了提交回执。用本轮唯一索引查证，未确认前绝不删除。
-          const ref = compiled.compactSummary.recoveryIndexRefs?.[0];
+          // append 抛错也可能只是丢了提交回执。按唯一帧编号查证无摘要的边界。
+          const ref = compiled.compactSummary?.recoveryIndexRefs?.[0];
           const entries = await ports.transcript.readAll(runId).catch(() => undefined);
-          const committed = ref && entries?.some((e) =>
-            e.kind === "COMPACT_BOUNDARY" && e.compactSummary?.recoveryIndexRefs?.includes(ref));
+          const committed = entries?.some((e) => e.kind === "COMPACT_BOUNDARY" &&
+            (ref ? e.compactSummary?.recoveryIndexRefs?.includes(ref) : e.meta?.frameId === frameId));
           if (!committed) {
-            let detail = "未能确认边界提交，保留临时索引以便核对。";
+            let detail = ref ? "未能确认边界提交，保留临时索引以便核对。" : "未能确认输入恢复边界提交。";
             if (entries && ref && compiled.stagedCompactionRefs && ports.resources) {
               try {
                 await ports.resources.discardUncommitted(compiled.stagedCompactionRefs);
@@ -621,8 +666,9 @@ export async function* runLoop(
       state = { ...state, messages: compiled.compactedMessages };
     }
     // 停滞与退避也是恢复事实。先持久化再开放 generator 的中断点，不依赖下一次模型回复。
-    if (!compiled.compactSummary &&
-        (previousNoGain !== consecutiveNoGain || previousRetry !== compactionRetryTurn)) {
+    if (!boundary &&
+        (previousNoGain !== consecutiveNoGain || previousRetry !== compactionRetryTurn ||
+          inputRecovery?.phase === "EXHAUSTED")) {
       lastSequence = await ports.transcript.append(makeRunFactsEntry(runId, snapshotFacts(), now()));
     }
     if (evaluation) yield evaluation;
@@ -690,6 +736,7 @@ export async function* runLoop(
     }
 
     if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
+    if (inputRecovery?.phase === "EXHAUSTED") return yield* finish({ reason: "CONTEXT_EXHAUSTED" });
     const frame = compiled.frame;
     lastSequence = await ports.transcript.append({
       runId, kind: "RUN_META", createdAt: now(),
@@ -794,7 +841,9 @@ export async function* runLoop(
       // 请求可能已出网而进程未收到任何字节。先扣次数，只有拿到用量或确知未投递才解除待确认。
       const priorAttempt = modelAttempt;
       const priorUsage = state.budgetUsage;
-      const retryOf = modelAttempt?.phase === "INTERRUPTED_UNKNOWN_USAGE" ? modelAttempt.invocationId : undefined;
+      const priorRecovery = inputRecovery;
+      if (inputRetry) inputRecovery = { ...inputRetry, phase: "DISPATCHED" };
+      const retryOf = inputRetry || modelAttempt?.phase === "INTERRUPTED_UNKNOWN_USAGE" ? modelAttempt?.invocationId : undefined;
       modelAttempt = { invocationId: frame.invocationId, turn: state.turnCount + 1, startedAt, phase: "DISPATCHED", retryOf };
       state = { ...state, budgetUsage: {
         ...state.budgetUsage, modelCalls: state.budgetUsage.modelCalls + 1,
@@ -807,6 +856,7 @@ export async function* runLoop(
         // 尚未调用 ModelPort。原派发登记保留，追加更正恢复上次请求及其重试关系。
         // 更正回执到达前仍占用名额。若写入抛错，由恢复或子任务协调器按实际提交结果重建。
         const usage = { ...priorUsage, activeWallClockMs: Math.max(activeNow(), state.budgetUsage.activeWallClockMs) };
+        inputRecovery = priorRecovery;
         const facts = { ...snapshotFacts({ ...state, budgetUsage: usage }), modelAttempt: priorAttempt };
         const correction = makeRunFactsEntry(runId, facts, now());
         lastSequence = await ports.transcript.append({
@@ -865,9 +915,19 @@ export async function* runLoop(
     } finally {
       if (!invocation && !failure) audit.finish({ outcome: "INTERRUPTED", finishedAt: now(), durationMs: now() - startedAt });
     }
+    if (inputRetry) inputRecovery = { ...inputRetry, phase: "USED" };
     if (!invocation) {
       const err = failure?.error;
       const expired = deadlineHit();
+      // 先排除中断。超窗决定与失败请求一次写入，避免读取报错事件后重启又发原帧。
+      const classified = interrupts.aborted || expired ? undefined : ports.protocol.classifyError(err);
+      if (classified?.code === "MODEL_CONTEXT_TOO_LONG" && classified.category === "CAPACITY") {
+        const eligible = !summaryOnly && !inputRecovery && modelAttempt.phase === "DISPATCHED" &&
+          classified.source === "MODEL_PROVIDER" && classified.sideEffectState === "NO_EFFECT";
+        inputRecovery = { phase: eligible ? "PENDING" : "EXHAUSTED", rejectedTokens: compiled.count.tokens };
+        if (eligible) state = nextState(state, { consecutiveFailures: state.consecutiveFailures + 1 },
+          { reason: "INPUT_LIMIT_RECOVERY", rejectedTokens: compiled.count.tokens });
+      }
       modelAttempt = { ...modelAttempt, phase: interrupts.aborted || expired ? "INTERRUPTED_UNKNOWN_USAGE" : "FAILED" };
       // 未拿到 usage 的异常保留先前扣除的次数，不估算未知的 Token 用量。
       state = {
@@ -885,7 +945,7 @@ export async function* runLoop(
        * 别的实现完全可以抛 AbortError —— 那时若直接 classifyError，
        * 一次预算撞墙会被记成 `MODEL_ERROR`，成因线索当场丢失。
        */
-      if (expired || interrupts.aborted) {
+      if (!classified || interrupts.aborted) {
         const finishedAt = now();
         audit.finish({
           outcome: "INTERRUPTED",
@@ -898,7 +958,7 @@ export async function* runLoop(
         if (!interrupts.aborted) return yield* onDeadline();
         return yield* finish({ reason: "ABORTED_STREAMING" });
       }
-      const e = ports.protocol.classifyError(err);
+      const e = classified;
       const finishedAt = now();
       audit.finish({
         outcome: "FAILED",
@@ -941,6 +1001,10 @@ export async function* runLoop(
       }
 
       if (e.category === "QUOTA") return yield* finish({ reason: "QUOTA_EXHAUSTED" });
+      if (inputRecovery?.phase === "PENDING" && !summaryOnly) {
+        yield await emit("LoopContinued", { transition: state.transition as Continue });
+        continue;
+      }
       if (e.category === "CAPACITY") return yield* finish({ reason: "CONTEXT_EXHAUSTED" });
 
       if (
@@ -1279,7 +1343,7 @@ export async function* runLoop(
       budgetUsage: { ...batchCheckpoint.budgetUsage, activeWallClockMs: activeNow() },
     };
     if (goal) {
-      goal = goalAfterResults(goal, batchOutcome.results, settled.turnCount, invocation.toolCalls, registry);
+      goal = goalAfterResults(goal, batchOutcome.results, settled.turnCount, invocation.toolCalls, registry, receipts);
     }
     const paired = snapshotFacts(settled);
     if (mustRecover) paired.recoveryCheckpointId = ports.ids.next("recovery");
@@ -1287,6 +1351,7 @@ export async function* runLoop(
       role: "user",
       origin: "TOOL",
       turn: settled.turnCount,
+      receiptLabels: receipts?.labels(settled.turnCount),
       content: batchOutcome.results,
     }, checkpoint, paired);
 

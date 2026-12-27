@@ -46,7 +46,7 @@ export function compactionCompletion(
     status = "FAILED";
     reason = "MATERIALIZATION_FAILED";
   } else if (!evaluated.eligible && evaluated.reason !== "SOFT_LIMIT_EXCEEDED" &&
-      evaluated.reason !== "HARD_LIMIT_EXCEEDED") {
+      evaluated.reason !== "HARD_LIMIT_EXCEEDED" && evaluated.reason !== "PROVIDER_INPUT_LIMIT") {
     status = "SKIPPED";
     reason = evaluated.reason;
   } else if (outcome.status === "COMPACTION_INSUFFICIENT") {

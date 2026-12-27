@@ -6,8 +6,10 @@ import { MAX_RESOURCE_BYTES, type ApprovalDecider, type ModelContent, type Runti
 
 const sources = ["minutes.md", "corrections.md"];
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
-type ReadPage = { sourceHash: string; bytes: number; totalLines: number; startLine: number; endLine: number };
+type Cursor = { line: number; offset: number };
+type ReadPage = { sourceHash: string; bytes: number; totalLines: number; start: Cursor; end: Cursor };
 type Version = { hash: string; bytes: number };
+const compare = (a: Cursor, b: Cursor) => a.line - b.line || a.offset - b.offset;
 
 async function fileBytes(path: string, version: Version) {
   const file = await openSingleLinkFile(path);
@@ -29,22 +31,31 @@ async function readPage(item: Extract<ModelContent, { type: "tool_result" }>, po
       if (!stored || stored.truncated || hash(stored.content) !== ref.contentHash) return;
       page = JSON.parse(stored.content);
     }
-    if (page.warning || page.truncatedLines?.length || !page.sourceHash || page.endLine < page.startLine) return;
-    return page;
+    const { sourceHash, bytes, totalLines, startLine, lineOffset, endLine, truncated, nextStartLine, nextLineOffset } = page;
+    // 旧页缺行内位置，无法证明已读到行尾。越界空页和二进制警告同样不能作为审批依据。
+    if (page.warning || !sourceHash || typeof truncated !== "boolean" ||
+        ![bytes, totalLines, startLine, lineOffset, endLine].every(Number.isSafeInteger) ||
+        startLine < 1 || lineOffset < 0 || endLine < startLine || endLine > totalLines) return;
+    const start = { line: startLine, offset: lineOffset };
+    const end = truncated ? { line: nextStartLine, offset: nextLineOffset } : { line: endLine + 1, offset: 0 };
+    if (!Number.isSafeInteger(end.line) || !Number.isSafeInteger(end.offset) || end.offset < 0 ||
+        end.line !== (end.offset ? endLine : endLine + 1) || compare(start, end) >= 0 ||
+        (truncated ? end.line > totalLines : endLine !== totalLines)) return;
+    return { sourceHash, bytes, totalLines, start, end };
   } catch { return; }
 }
 
-// 多页可乱序到达。只合并同一字节版本，不让两版材料的半页拼成一份完整证据。
+// 按 [起点, 下一游标) 合并同一版本的乱序、重叠页面。行号相同也可能在行内漏了一段。
 function completeVersion(pages: ReadPage[]): Version | undefined {
   const latest = pages.at(-1);
   if (!latest) return;
   const same = pages.filter((p) => p.sourceHash === latest.sourceHash);
-  let end = 0;
-  for (const p of same.sort((a, b) => a.startLine - b.startLine)) {
-    if (p.startLine > end + 1) return;
-    end = Math.max(end, p.endLine);
+  let end = { line: 1, offset: 0 };
+  for (const p of same.sort((a, b) => compare(a.start, b.start))) {
+    if (compare(p.start, end) > 0) return;
+    if (compare(p.end, end) > 0) end = p.end;
   }
-  if (end === latest.totalLines) return { hash: latest.sourceHash, bytes: latest.bytes };
+  if (end.line === latest.totalLines + 1 && !end.offset) return { hash: latest.sourceHash, bytes: latest.bytes };
 }
 
 export function meetingApproval(workspace: string, ports: RuntimePorts, decide: ApprovalDecider): ApprovalDecider {

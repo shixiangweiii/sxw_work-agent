@@ -47,6 +47,8 @@ export function renderGoal(goal: NonNullable<RunSnapshot["goal"]>): void {
   }
   if (goal.reason) console.log("  原因 · " + stripUnsafeDisplayChars(goal.reason));
   if (goal.evidence) console.log("  模型报告 · " + stripUnsafeDisplayChars(goal.evidence));
+  goal.sources?.forEach((row, i) => console.log(`  工作回执 ${i + 1} · ` +
+    stripUnsafeDisplayChars(row.map(({ ref, tool }) => ref + " " + tool).join("、"))));
 }
 
 export function renderEvent(e: RunEvent): void {
@@ -248,7 +250,9 @@ export function renderEvent(e: RunEvent): void {
 
     case "LoopContinued": {
       const transition = e.payload.transition;
-      if (transition.reason === "GOAL_CONTINUATION") {
+      if (transition.reason === "INPUT_LIMIT_RECOVERY") {
+        console.log(tag("输入超窗", YELLOW), "模型端拒绝输入，正在检查能否缩小上下文后重试。");
+      } else if (transition.reason === "GOAL_CONTINUATION") {
         console.log(tag("目标续跑 " + transition.count, YELLOW), stripUnsafeDisplayChars(transition.detail));
       } else {
         console.log(`${DIM}  ↻ continue: ${transition.reason}${RESET}`);

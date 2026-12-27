@@ -50,14 +50,15 @@ export class McpToolHandler implements ToolHandlerPort {
     const args = (action.normalizedInput ?? {}) as Record<string, unknown>;
 
     /**
-     * 【定】档位决定失败时的 `sideEffectState`，这不是审批偏好的副产品。
+     * 档位决定失败时的 `sideEffectState`。execute-reconcile 也记 UNKNOWN，
+     * 由冻结的 pauseOnUncertainEffect 决定是否停在人工核实检查点。
      *
      *   read    → NO_EFFECT：一次失败的只读调用确实没有改变外部世界
      *   execute → UNKNOWN  ：Atlas 不理解这个工具做了什么，也没有办法观察
      *
      * `UNKNOWN` 的去向已回源码确认：`settle-batch.ts` push 一个 RecoveryItem →
      * `settle-outcome.ts` 把 kind 降成 `COMPLETED_WITH_LIMITS`。
-     * 也就是说 **execute 档的工具每报错一次，这个 Run 就再也拿不到 SUCCESS**。
+     * 普通 execute 档的未核实结果会阻止 SUCCESS。
      * 这是刻意的：Atlas 真的不知道那次点击发生了没有。
      * 用户觉得降级太频繁时，正确的处置是把只读工具标成 `"read"`，
      * 而不是在这里改成 NO_EFFECT —— 那是在事实表里写假话。
@@ -76,7 +77,7 @@ export class McpToolHandler implements ToolHandlerPort {
          * 【定】`isError: true` 是**工具自己报告的失败**，不是传输故障。
          *
          * opencode 在这里直接 `throw` —— 它没有 `sideEffectState` 这一维。
-         * Atlas 要把它落成结构化失败：错误文本进 safeMessage，
+         * Atlas 要把它落成结构化失败：错误原文经 output 脱敏后进入 detail，
          * 副作用状态按档位填。`AFTER_MODEL_CORRECTION` 是对的重试性 ——
          * 元素没找到、选择器写错这类，模型换个参数确实可能成功。
          *

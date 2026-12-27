@@ -41,6 +41,12 @@ export interface ContextMessage {
   /** 只保存最近一次可见正文。观察摘录保持外部来源，重压缩时不递归复制。 */
   checkpointNote?: string;
   checkpointObservations?: string;
+  /** 只转存最新成功笔记的低信任副本，避免历史摘要嵌套。 */
+  retainedNotes?: { turn: number; text: string };
+  /** 当前执行段内可定位的工作观察，在整批协议块之后提示。 */
+  receiptLabels?: string;
+  /** 快照随下一次实际压缩被更新，不能单独触发索引创建。 */
+  decisionNotice?: true;
   /** 进度提醒随 transcript 重建。同一窗口只提示一次，换段后再启用。 */
   contextWarning?: "APPROACHING" | "STALLED" | "ESCALATED" | "PROGRESS";
   /** 该消息是哪一轮产生的。用于 Trace 与 resume 时的定位。 */

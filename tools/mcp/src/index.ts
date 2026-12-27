@@ -203,6 +203,7 @@ export async function connectMcpServers(opts: ConnectOptions): Promise<McpRuntim
     }
 
     const readCount = bridged.filter((t) => t.tier === "read").length;
+    const reconcileCount = bridged.filter((t) => t.tier === "execute-reconcile").length;
     /**
      * 【定】把**工具原名**列出来，不只报个数量。
      *
@@ -221,13 +222,14 @@ export async function connectMcpServers(opts: ConnectOptions): Promise<McpRuntim
      * 展开一次即可；输出目录那条是**每个 Run 都可能踩**的事实。
      */
     const listed = bridged
-      .map((t) => (t.tier === "read" ? `${t.mcpToolName}(read)` : t.mcpToolName))
+      .map((t) => t.tier === "execute" ? t.mcpToolName : `${t.mcpToolName}(${t.tier})`)
       .join(", ");
     notices.push({
       detail: `工具原名（写 mcp.json 的 tools 段时照着填）：${listed}`,
       text:
         `MCP "${name}"：${bridged.length} 个工具已装配` +
-        `（${readCount} 个 read 档自动放行，${bridged.length - readCount} 个 execute 档逐次审批）\n` +
+        `（${readCount} 个 read 档自动放行，${bridged.length - readCount} 个执行工具逐次审批` +
+        (reconcileCount ? `，其中 ${reconcileCount} 个 execute-reconcile 遇未知结果暂停核实` : "") + "）\n" +
         /**
          * 【定】这一行必须打出来，因为它是一条**用户看不见、但会咬人**的事实。
          *

@@ -989,7 +989,7 @@ async function main(): Promise<void> {
     [
       "不认识的档位",
       { servers: { a: { type: "local", command: ["x"], tools: { t: "allow" } } } },
-      '只有 "read" 与 "execute"',
+      '"read"、"execute" 和 "execute-reconcile"',
     ],
     ["空 command", { servers: { a: { type: "local", command: [] } } }, "非空的字符串数组"],
     ["remote（尚未实现）", { servers: { a: { type: "remote", url: "https://x" } } }, "尚未实现"],
@@ -1094,12 +1094,12 @@ async function main(): Promise<void> {
   // ══════════════════════════════════════ L. 起步价（记录用，不判定）
   section("L. 工具面与固定开销（记录用）");
   console.log(
-    "   §16.1【定·实测】每工具约 180 token。这个数是随时可读的过拟合警报 ——\n" +
+    "   短工具基线每项约 180 token，长描述和嵌套定义可能更高。此处仅读基线下限 ——\n" +
       "   但注意它落在**缓存前缀**里（protocol.ts 实测 cacheRead 恒为 tools＋system\n" +
       "   那一段），所以增量按 cache-read 计价，不是全价。",
   );
-  fact("Atlas 自家工具", `${DEFAULT_TOOLS.length} 个 ≈ ${DEFAULT_TOOLS.length * 180} token`);
-  fact("夹具 MCP 带来", `${plain.snapshots.length} 个 ≈ ${plain.snapshots.length * 180} token`);
+  fact("Atlas 自家工具", `${DEFAULT_TOOLS.length} 个 ≥ ${DEFAULT_TOOLS.length * 180} token`);
+  fact("夹具 MCP 带来", `${plain.snapshots.length} 个 ≥ ${plain.snapshots.length * 180} token`);
 }
 
 /** 仅检查本次启动的进程。并行验收不能用全局进程名计数或清理。 */

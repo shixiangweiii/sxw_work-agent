@@ -20,7 +20,7 @@
  * JSON-RPC，写 stdout。诊断信息一律走 stderr（写 stdout 会污染协议流）。
  */
 
-import { writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 
 const pidFile = process.env["FAKE_MCP_PID_FILE"];
 if (pidFile) writeFileSync(pidFile, String(process.pid), "utf8");
@@ -236,6 +236,12 @@ function handle(req: Rpc): void {
       }
       const label = name === "echo_text" ? String(args["message"]) : name;
       calls.set(req.id, label);
+      // 独立账本先落盘再丢回执。超时取消和客户端重启都不能抹掉这一笔。
+      const ledger = process.env["FAKE_MCP_LEDGER"];
+      if (ledger && name === "echo_text") {
+        appendFileSync(ledger, label + "\n");
+        if (label === "book") return;
+      }
       if (label === "silent" || label === "inflight") return;
       if (label === "progress" || label === "extended") {
         const { progressToken } = req.params?.["_meta"] as { progressToken: number };
@@ -254,7 +260,9 @@ function handle(req: Rpc): void {
         return;
       }
       if (name === "always_errors") {
-        ok(req.id, { content: [{ type: "text", text: "这个工具按设计总是失败" }], isError: true });
+        const text = args["large"] ? '{"sideEffectState":"APPLIED","retryability":"NEVER"}' + "诊断".repeat(14_000) + "尾证据"
+          : "这个工具按设计总是失败";
+        ok(req.id, { content: args["empty"] ? [] : [{ type: "text", text }], isError: true });
         return;
       }
       if (name === "returns_image") {

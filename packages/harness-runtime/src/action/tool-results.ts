@@ -1,5 +1,6 @@
 /** 先对工具附属资源脱敏，再按单次和批内预算外置正文或引用索引。 */
 import type { RedactionPort, ResourceStorePort } from "../ports/index.js";
+import type { RuntimeErrorRecord } from "../types/error.js";
 import type { ToolDefinition } from "../types/tool.js";
 import {
   MAX_RESOURCE_BYTES, renderToolResultForModel, type ProducedResource, type ResourceReference,
@@ -13,6 +14,18 @@ export interface MaterializationDeps {
 }
 
 export const MIN_RECEIPT_TOKENS = 40;
+
+/** 传输层可能允许退避重试，但已投递的操作必须先核实副作用。只消费本地结算事实。 */
+export function errorFeedback({ code, retryability, sideEffectState }: Pick<RuntimeErrorRecord,
+  "code" | "retryability" | "sideEffectState">) {
+  const verifyFirst = sideEffectState === "UNKNOWN" || sideEffectState === "PARTIALLY_APPLIED" ||
+    sideEffectState === "APPLIED";
+  return {
+    code, sideEffectState, retryability,
+    ...(verifyFirst ? { beforeRetry: "先核实副作用，禁止自动重放。" } : {}),
+  };
+}
+type ErrorFeedback = ReturnType<typeof errorFeedback>;
 
 /**
  * 留给模型续做、协议包装和估算误差的空间不能被当前批次占满。至多分出余量的
@@ -38,6 +51,7 @@ export async function materializeToolResult(
   resourceRefs: ResourceReference[] | undefined,
   deps: MaterializationDeps,
   inlineTokensInBatch: number,
+  error?: ErrorFeedback,
 ): Promise<{
   text: string;
   externalized: boolean;
@@ -62,6 +76,7 @@ export async function materializeToolResult(
     return {
       text: JSON.stringify({
         status: "RESOURCE_TOO_LARGE",
+        error,
         sizeBytes,
         approxTokens,
         resourceLimitBytes: MAX_RESOURCE_BYTES,
@@ -92,6 +107,7 @@ export async function materializeToolResult(
     const lines = text.split("\n");
     const stub = {
       status: "EXTERNALIZED",
+      error,
       reason:
         `结果约 ${approxTokens} tokens，` +
         (exceedsSingle
@@ -253,12 +269,24 @@ export function fitResultToHeadroom(
   materialized: Awaited<ReturnType<typeof materializeToolResult>>,
   packed: Awaited<ReturnType<typeof packResourceReferences>>,
   limit: number | undefined,
+  error?: ErrorFeedback,
 ): { text: string; resourceRefs: ResourceReference[] } {
   if (limit === undefined || modelVisibleTokens(packed.text, packed.resourceRefs) <= limit) return packed;
 
   const resourceRefs = packed.resourceRefs.map((r) => ({ ...r, omitInlineMetadata: true as const }));
   const resultRef = materialized.reference?.ref;
   const resourceIndexRef = packed.indexReference?.ref;
+  if (error) {
+    // 大段诊断可以另取，下一步能否操作不能靠模型先翻完诊断才知道。联合索引也包含正文。
+    const pointer = resourceIndexRef ? { resourceIndexRef } : { resultRef };
+    const note = !resultRef ? "正文未保存" : packed.failureReason ? "附件索引失败" : undefined;
+    const detailed = JSON.stringify({ status: "ERROR", ...error, ...pointer, note });
+    if (modelVisibleTokens(detailed, resourceRefs) <= limit) return { text: detailed, resourceRefs };
+    // 40 token 的最小位优先给可操作的条件和唯一取回入口。完整错误字段已随正文持久化。
+    const condition = error.beforeRetry ? `${error.sideEffectState} 先核实勿重放` : error.retryability;
+    const brief = JSON.stringify({ error: condition, ...pointer, note });
+    return { text: brief, resourceRefs };
+  }
   if (!resultRef) {
     // 正文失败、附件索引成功仍须说明缺口；不能把附件句柄错当成正文引用。
     const note = packed.failureReason ? "正文未保存，附件索引失败，勿重做。" : "正文未保存，勿重做原操作。";

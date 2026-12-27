@@ -2,7 +2,7 @@
 import type { ModelContent } from "../types/context.js";
 import type { ToolRegistry } from "../tool-runtime/index.js";
 import type {
-  ArtifactCheckFact, CompletionSignalFact, GoalCheckpoint, GoalSnapshot, GoalStep, ResumableRunFacts, RunSpec, RunStatus,
+  ArtifactCheckFact, CompletionSignalFact, GoalCheckpoint, GoalReceipt, GoalSnapshot, GoalStep, ResumableRunFacts, RunSpec, RunStatus,
 } from "../types/run.js";
 
 const STOP_LIMIT = 3;
@@ -15,6 +15,55 @@ export function assertGoalMode(spec: RunSpec) {
   if (tools.length !== (spec.input.goal === true ? 1 : 0) ||
       (spec.input.goal !== undefined && spec.input.goal !== true)) {
     throw new Error("目标模式与冻结的验收工具不一致，请检查执行规格。");
+  }
+}
+
+/** 只接受本段已配对的真实工作观察。模型只能引用编号，工具名取自实际调用。
+ * 不写整份索引到每轮 RunFacts。恢复一律要求新观察，只持久化已解析的申请。 */
+export class WorkReceipts {
+  private readonly work = new Map<string, { tool: string; turn: number }>();
+  private readonly tail: string[] = [];
+  private current: string[] = [];
+  private turn = -1;
+
+  add(turn: number, index: number, tool: string) {
+    const ref = `T${turn}.${index + 1}`;
+    this.work.set(ref, { tool, turn });
+    if (this.turn !== turn) {
+      this.turn = turn;
+      this.current = [];
+    }
+    this.current.push(ref);
+    this.tail.push(ref);
+    if (this.tail.length > 12) this.tail.shift();
+  }
+
+  clear() { this.work.clear(); this.tail.length = 0; this.current = []; }
+
+  labels(turn?: number): string | undefined {
+    // 压缩摘要仅提示最近 12 项，整批首次回传时每项必须有编号。
+    if (turn !== undefined && turn !== this.turn) return;
+    const refs = turn === undefined ? this.tail : this.current;
+    return refs.map((ref) => ref + "=" + this.work.get(ref)!.tool.slice(0, 64)).join(" ") || undefined;
+  }
+
+  resolve(requested: string[][], count: number, failedTurn?: number) {
+    if (requested.length !== count) {
+      return { issue: `需要 ${count} 行工作回执编号，实际收到 ${requested.length} 行，请按最新计划逐项列出` };
+    }
+    const sources: GoalReceipt[][] = [];
+    let fresh = !failedTurn;
+    for (const [index, refs] of requested.entries()) {
+      const row: GoalReceipt[] = [];
+      for (const ref of refs) {
+        const match = this.work.get(ref);
+        if (!match) return { issue: `第 ${index + 1} 项引用的 ${ref} 不是当前有效工作回执，请核实后重新提交` };
+        if (match.turn > (failedTurn ?? 0)) fresh = true;
+        row.push({ ref, tool: match.tool });
+      }
+      sources.push(row);
+    }
+    return fresh ? { sources } : { issue: "请引用最近失败之后重新核实的工作回执" };
   }
 }
 
@@ -31,9 +80,10 @@ function planSteps(json: string): GoalStep[] {
 export function goalAfterResults(
   prior: GoalCheckpoint, results: ModelContent[], turn: number,
   calls: readonly { name: string; toolCallId: string }[], registry: ToolRegistry,
+  receipts?: WorkReceipts,
 ): GoalCheckpoint {
   const goal: GoalCheckpoint = { ...prior, report: undefined };
-  for (const result of results) {
+  for (const [index, result] of results.entries()) {
     if (result.type !== "tool_result") continue;
     if (result.deniedByHuman || result.approvalMissing) {
       goal.denied = { turn, byHuman: !!result.deniedByHuman || (goal.denied?.turn === turn && goal.denied.byHuman) };
@@ -49,15 +99,22 @@ export function goalAfterResults(
     } else if (result.goalCheckpoint !== undefined) {
       // 同批的其他操作尚未向模型反馈，不能提前替它们签收。
       if (calls.length !== 1) continue;
-      const { status, evidence } = JSON.parse(result.goalCheckpoint);
+      const { status, evidence, receipts: requested } = JSON.parse(result.goalCheckpoint);
       if ((status === "complete" || status === "blocked") && typeof evidence === "string" && evidence.trim()) {
-        goal.report = { status, evidence };
+        // 补配对时没有当前段的工作依据。保留申请事实，继续由收尾检查反馈缺口。
+        goal.report = { status, evidence, ...(status === "complete" && receipts
+          ? receipts.resolve(requested, goal.steps?.length ?? 1, goal.failedTurn) : {}) };
       }
     } else if (result.goalEvidence) {
       // 人工接管改变的外部状态需要事后核实。辅助查询不能洗掉失败或代替一次实际工作。
       const call = calls.find((c) => c.toolCallId === result.toolCallId);
-      if (call && registry.get(call.name)?.definition.waitsForHumanInteraction) goal.observationTurn = undefined;
-    } else if (!result.stillWaiting && !result.skillActivation) {
+      if (call && registry.get(call.name)?.definition.waitsForHumanInteraction) {
+        goal.observationTurn = undefined;
+        receipts?.clear();
+      }
+    } else if (!result.stillWaiting && !result.skillActivation && !result.notesCheckpoint) {
+      const call = calls[index];
+      if (call?.toolCallId === result.toolCallId) receipts?.add(turn, index, call.name);
       goal.observationTurn = turn;
       if (goal.denied && turn > goal.denied.turn) goal.denied = undefined;
       goal.misses = 0;
@@ -67,6 +124,7 @@ export function goalAfterResults(
 }
 
 export function hasMissingDelivery(signals: CompletionSignalFact[], checks: ArtifactCheckFact[]): boolean {
+  if (!signals.length) return false;
   const delivered = new Map(checks.filter((check) => check.role === "DELIVERABLE" && check.ok)
     .map((check) => [check.logicalId, check.at]));
   return signals.some((signal) => (signal.kind === "UNDECLARED_FILE_WRITE" && !delivered.size) ||
@@ -97,6 +155,10 @@ export function reviewGoal(goal: GoalCheckpoint, check: StopCheck): GoalCheckpoi
     gaps.push("最近的工作有失败项，请检查错误并用新的成功回执核实结果");
   } else if (!goal.observationTurn) gaps.push("缺少成功的工作回执，请实际执行并核实结果");
   if (!goal.report) gaps.push("尚未单独提交有效的目标验收申请");
+  if (goal.report?.issue) gaps.push(goal.report.issue);
+  if (goal.report?.status === "complete" && !goal.report.sources && !goal.report.issue && goal.observationTurn) {
+    gaps.push("缺少可核对的回执编号，请按当前计划重新申请");
+  }
   if (check.truncated) gaps.push("最后回复不完整，请提供完整且简洁的总结");
   if (!gaps.length) return { ...goal, reason: undefined };
 
@@ -135,6 +197,6 @@ export function goalSnapshot(objective: string, status: RunStatus, facts?: Resum
     : status === "CANCELLED" ? "执行已取消，可恢复原目标。" : goal?.reason;
   return {
     objective, status: state, continuations: goal?.continuations ?? 0,
-    reason, steps: goal?.steps, evidence: goal?.report?.evidence,
+    reason, steps: goal?.steps, evidence: goal?.report?.evidence, sources: goal?.report?.sources,
   };
 }

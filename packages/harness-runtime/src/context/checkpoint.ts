@@ -103,12 +103,16 @@ export function checkpointEvidence(
       if (c.type === "tool_result") contents.set(c.toolCallId, c.content);
     }
   }
+  // 笔记由独立的最新版本承接。仍可查原回执，避免把已撤回结论作为近期观察再提示。
+  const notesIds = new Set(dropped.flatMap((m) => m.content.flatMap((c) =>
+    c.type === "tool_result" && c.notesCheckpoint ? [c.toolCallId] : [])));
   const previews: string[] = [];
   // 留一半目标给摘要、协议和估算差异。字符预算只做选择，完整候选帧还要重计。
   let left = Math.max(400, Math.floor(target * 1.25));
   const tail = entries.at(-1)!.turn;
   for (let i = entries.length - 1; i >= 0 && left > 100; i--) {
     const e = entries[i]!;
+    if (notesIds.has(e.toolCallId)) continue;
     const { toolCallId, turn, toolName, resultRef, isError, deniedByHuman } = e;
     const label = labels.get(toolCallId);
     const recent = e.turn >= tail - 1;

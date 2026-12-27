@@ -144,7 +144,7 @@ export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
       ok,
       observation,
       external: read && def.stateOutsideTranscript,
-      plan: def.contextCheckpoint === "PLAN",
+      plan: def.contextCheckpoint === "PLAN" || def.contextCheckpoint === "NOTES",
       ...(ok && def.contextCheckpoint === "GOAL" && { goal: true }),
     };
   });

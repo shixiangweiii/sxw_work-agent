@@ -6,62 +6,37 @@
  *   代码：读源文件、读配置
  *   聊天：读消息导出、读附件正文
  *
- * 形态：只读、幂等 → §18.2 分支一；**本阶段第一个可能产大结果的工具**
- *       → 触发 §11.4 的 Blob 外置（批 2 S6）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 三条契约，每条都有具体的失败形态在后面顶着：
- *
- * ① **按行分页，不按字节。**
- *    字节分页会在 UTF-8 多字节字符边界劈断，产生乱码 —— 而中文正文里
- *    每个字符都是 3 字节，劈断不是边缘情况，是必然事件。
- *
- * ② **【定】工具内部不得为了「结果太大」而自行截断内容。**
- *    超限交给 §11.4 的 Materialization。工具只如实上报大小。
- *    分页 ≠ 截断：分页是**模型可控**的（它知道还有多少、可以再取），
- *    截断是**模型不可见**的。阶段 1 的血泪：`list_dir` 曾 `slice(0,200)`
- *    静默截断而 output 写「共 350 项」—— 模型会以为自己盘点完了。
- *
- * ③ **防御超长单行。**
- *    单行 JSON、压缩后的 JS 可以有几 MB 在一行里。按行分页对它无效，
- *    整行灌进 Context 会直接撞上下文墙，甚至爆内存。
- *    所以单行有安全长度上限，超出时**显式标记**该行被截断 ——
- *    这是唯一允许截断的地方，而且它必须在返回值里说出来。
- * ══════════════════════════════════════════════════════════════════════
+ * 普通多行页可以整体外置。超长行按可见正文的行内位置续取，不能截掉尾部：
+ * 外置和恢复只能找回工具实际返回的内容。
  */
 
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import type {
   ToolDefinition,
   ToolExecutionOutcome,
   ToolSnapshot,
 } from "@workagent/harness-runtime";
-import { asId } from "@workagent/harness-runtime";
+import { asId, DEFAULT_CONTEXT_POLICY, makeError, MAX_RESOURCE_BYTES } from "@workagent/harness-runtime";
 import { cancelledError, classifyFsError, openTextSource, type FileToolContext } from "./fs-common.js";
 
 /** 单次返回的行数上限。超出走分页，不截断。 */
 const DEFAULT_LIMIT = 2_000;
 const MAX_LIMIT = 20_000;
 
-/**
- * 单行安全长度。超出的部分被截掉并显式标记。
- *
- * 取 4000 字符：足够容纳任何人写的一行，又拦得住 minified 文件与单行 JSON。
- */
-const MAX_LINE_CHARS = 4_000;
+// 最坏时每个 UTF-16 单元转义成六个 ASCII 字节。再为元数据留余量，
+// 防止多条宽行合计超出单个资源限制，导致外置时只剩预览。
+const MAX_PAGE_CHARS = Math.floor(MAX_RESOURCE_BYTES / 8);
 
 export const readFileDefinition: ToolDefinition = {
   id: asId("tool_read_file"),
-  version: "1.0.0",
+  version: "2.0.0",
   name: "read_file",
   description:
-    "读取一个文本文件的内容。只读，不修改任何内容。" +
-    "按**行**分页：start_line 从 1 起（默认 1），limit 是最多返回多少行（默认 2000）。" +
-    '返回 JSON：{"path","startLine","endLine","totalLines","truncated","bytes","content"}，' +
-    '还有后续内容时带 "nextStartLine"。' +
-    "content 里每一行前面**不加**行号，需要行号时用 startLine 加偏移自己算；" +
-    "某一行过长被截断时，返回里会出现 truncatedLines 列出那些行号。" +
-    "读之前建议先用 stat 确认大小；要在很多文件里找东西用 search，不要逐个读。",
+    "只读文本。start_line 从 1 起，limit 是最多行数。content 不加行号、保留换行，连续页可直接拼接。" +
+    "返回 startLine、lineOffset、endLine、totalLines、bytes、sourceHash、truncated。" +
+    "若 truncated=true，将 nextStartLine、nextLineOffset、sourceHash 原样传给 start_line、line_offset、source_hash。" +
+    "长行可能仍在同一行。版本变化须从头重读。跨文件定位请先用 search。",
   inputSchema: {
     type: "object",
     // 【定】显式严格：未声明的键丢弃。见 validateAndNormalize 的标准语义那段。
@@ -69,6 +44,8 @@ export const readFileDefinition: ToolDefinition = {
     properties: {
       path: { type: "string", description: "相对 workspace 根的文件路径，也接受绝对路径" },
       start_line: { type: "number", description: "从第几行开始读，1 起。默认 1" },
+      line_offset: { type: "number", description: "行内续页位置，首读 0，续页照抄 nextLineOffset" },
+      source_hash: { type: "string", description: "续页时照抄原始字节版本 sourceHash，行内续页必填" },
       limit: { type: "number", description: `最多返回多少行。默认 ${DEFAULT_LIMIT}，上限 ${MAX_LIMIT}` },
     },
     required: ["path"],
@@ -91,12 +68,27 @@ export const readFileDefinition: ToolDefinition = {
   recoveryObservation: { requiresPreFingerprint: false },
 };
 
+function invalidCursor(message: string): ToolExecutionOutcome {
+  return {
+    ok: false, output: "", sideEffectState: "NO_EFFECT",
+    error: makeError({
+      code: "TOOL_FILE_CURSOR_INVALID", source: "TOOL_INPUT", category: "VALIDATION",
+      retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT", safeMessage: message,
+    }),
+  };
+}
+
 export async function executeReadFile(
-  input: { path: string; start_line?: number; limit?: number },
+  input: { path: string; start_line?: number; line_offset?: number; source_hash?: string; limit?: number },
   ctx: FileToolContext,
 ): Promise<ToolExecutionOutcome> {
-  const startLine = Math.max(1, Math.trunc(input.start_line ?? 1));
-  const limit = Math.min(MAX_LIMIT, Math.max(1, Math.trunc(input.limit ?? DEFAULT_LIMIT)));
+  const startLine = input.start_line ?? 1;
+  const lineOffset = input.line_offset ?? 0;
+  const limit = Math.min(MAX_LIMIT, input.limit ?? DEFAULT_LIMIT);
+  if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(limit) || limit < 1 ||
+      !Number.isSafeInteger(lineOffset) || lineOffset < 0 || (lineOffset > 0 && !input.source_hash)) {
+    return invalidCursor("start_line、limit 须为正整数，line_offset 为非负整数。行内续读须同时传入 source_hash。");
+  }
 
   let handle;
   try {
@@ -104,59 +96,104 @@ export async function executeReadFile(
     if ("error" in opened) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: opened.error };
     handle = opened.handle;
     const buf = opened.bytes;
-    /**
-     * 【定】「按文本读到的东西可能不是文本」这件事必须如实上报。
-     *
-     * `toString("utf8")` 永远成功 —— 二进制不会抛错，只会变成一串乱码。
-     * 模型看到乱码时无从知道那是文件本来的样子还是解码坏了，于是会把它
-     * 当成内容去总结。NUL 字节是最可靠的判别信号：合法 UTF-8 文本里
-     * 不会有它，而几乎所有二进制格式里都有。
-     */
-    const text = buf.toString("utf8");
-    const looksBinary = text.includes("\u0000");
+    const sourceHash = createHash("sha256").update(buf).digest("hex");
+    if (input.source_hash !== undefined && input.source_hash !== sourceHash) {
+      return {
+        ok: false, output: "", sideEffectState: "NOT_STARTED",
+        error: makeError({
+          code: "TOOL_FILE_VERSION_CHANGED", source: "TOOL_HANDLER", category: "CONFLICT",
+          retryability: "AFTER_REOBSERVATION", sideEffectState: "NOT_STARTED",
+          safeMessage: "文件版本已改变，请丢弃旧游标，从第一行重新读取，勿混用两次结果。",
+        }),
+      };
+    }
 
-    // 单个文件可能有数千万条短行。统计总行数时只保留本页，避免 split 分配整份行数组。
+    // 必须先在完整文本上脱敏，否则跨分页边界的敏感片段会被分别放行。
+    // 游标使用脱敏后的 UTF-16 位置，版本始终对应实际读到的原始字节。
+    const raw = buf.toString("utf8");
+    const text = ctx.redactText ? ctx.redactText(raw) : raw;
+    // 诊断占位文案没有覆盖任何源字节，不能带上真实版本进入材料完整性检查。
+    if (text === undefined) return {
+      ok: false, sideEffectState: "NO_EFFECT", output: "",
+      error: makeError({
+        code: "REDACTION_FAILED", source: "TOOL_HANDLER", category: "REDACTION",
+        retryability: "NEVER", sideEffectState: "NO_EFFECT", safeMessage: "原文脱敏失败，未生成可读页面。",
+      }),
+    };
+    const warning = !isUtf8(buf) || raw.includes("\u0000") ? "非有效 UTF-8 文本或含 NUL，结果不可信" : undefined;
+    const budget = Math.floor((ctx.inlineResultLimitTokens ?? DEFAULT_CONTEXT_POLICY.inlineToolResultLimitTokens) * 2.5);
+    // 总行数沿用末尾换行不额外计一行的约定，只保存选中页的行尾，避免拆分数千万空行。
     let totalLines = 0;
-    const truncatedLines: number[] = [];
-    const rendered: string[] = [];
     let offset = 0;
+    let start = text.length;
+    const ends: number[] = [];
+    let wide = lineOffset > 0;
     do {
       const newline = text.indexOf("\n", offset);
-      const end = newline < 0 ? text.length : newline;
+      const end = newline < 0 ? text.length : newline + 1;
       totalLines++;
-      if (totalLines >= startLine && rendered.length < limit) {
-        if (end - offset > MAX_LINE_CHARS) {
-          truncatedLines.push(totalLines);
-          rendered.push(`${text.slice(offset, offset + MAX_LINE_CHARS)}…[本行超过 ${MAX_LINE_CHARS} 字符，已截断]`);
-        } else {
-          rendered.push(text.slice(offset, end));
-        }
+      if (totalLines === startLine) start = offset + lineOffset;
+      if (totalLines >= startLine && ends.length < limit && (end - start <= MAX_PAGE_CHARS || !ends.length)) {
+        ends.push(end);
+        // 保留普通多行页整页外置的语义。原先会丢尾部的宽行及单行编码已超额的页才提前收紧。
+        const length = end - offset;
+        if (length > 4_000 || (length * 6 > budget && JSON.stringify(text.slice(offset, end)).length > budget)) wide = true;
       }
-      offset = end + 1;
+      offset = end;
     } while (offset < text.length);
-    const from = Math.min(startLine - 1, totalLines);
-    const endLine = from + rendered.length;
-    return {
-      ok: true,
-      output: JSON.stringify({
-        path: input.path,
-        startLine: from + 1,
-        endLine,
-        totalLines,
-        bytes: buf.byteLength,
-        // 受限工作流按这次实际读到的字节核验页是否属于同一版本。
-        ...(ctx.singleLinkFiles ? { sourceHash: createHash("sha256").update(buf).digest("hex") } : {}),
-        // 契约 ②：这里说的是「还有没有后续页」，不是「内容被砍了」。
-        truncated: endLine < totalLines,
-        ...(endLine < totalLines ? { nextStartLine: endLine + 1 } : {}),
-        ...(truncatedLines.length > 0 ? { truncatedLines } : {}),
-        ...(looksBinary
-          ? { warning: "内容里含 NUL 字节，这多半是二进制文件，按文本读到的结果不可信" }
-          : {}),
-        content: rendered.join("\n"),
-      }),
-      sideEffectState: "NO_EFFECT",
+
+    if (lineOffset && (!ends.length || start >= ends[0]! || /[\uDC00-\uDFFF]/.test(text[start]!))) {
+      return invalidCursor("行内位置超出范围或拆开了字符，请使用上一页返回的完整游标。");
+    }
+
+    const render = (lines: number, partial = 0): string => {
+      const endLine = Math.min(startLine - 1, totalLines) + lines;
+      const truncated = partial > 0 || endLine < totalLines;
+      return JSON.stringify({
+        path: input.path, startLine, lineOffset, endLine, totalLines, bytes: buf.byteLength, sourceHash, warning,
+        truncated,
+        ...(truncated && {
+          nextStartLine: partial ? startLine : endLine + 1,
+          nextLineOffset: partial ? lineOffset + partial : 0,
+        }),
+        content: text.slice(start, partial ? start + partial : (ends[lines - 1] ?? start)),
+      });
     };
+    const ok = (output: string): ToolExecutionOutcome => ({ ok: true, output, sideEffectState: "NO_EFFECT" });
+    // 普通整行页继续走原有批量外置。宽行和续页先尝试在本次回执里放下完整行。
+    if (!wide && ends.length !== 1) return ok(render(ends.length));
+    let count = ends.length;
+    while (count > 0) {
+      if (ends[count - 1]! - start <= Math.min(MAX_PAGE_CHARS, budget)) {
+        const whole = render(count);
+        if (whole.length <= budget) return ok(whole);
+      }
+      count = Math.floor(count / 2);
+    }
+
+    // 第一行也放不下。计入 JSON 转义和游标本身，不切开代理对。
+    // 极窄预算连一字和元数据都放不下时，由 Runtime 外置一份有界的可续读页。
+    const remaining = ends[0]! - start;
+    let low = 1;
+    let high = Math.min(remaining - 1, budget, MAX_PAGE_CHARS);
+    let best: string | undefined;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const size = mid - Number(/[\uD800-\uDBFF]/.test(text[start + mid - 1]!));
+      if (!size) { low = mid + 1; continue; }
+      const part = render(1, size);
+      if (part.length <= budget) {
+        best = part;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    if (best) return ok(best);
+    // 既然必须外置，就保留这一页原有的完整行范围，勿把普通多行页降成第一行。
+    if (remaining <= MAX_PAGE_CHARS) return ok(render(ends.length));
+    const bounded = MAX_PAGE_CHARS - Number(/[\uD800-\uDBFF]/.test(text[start + MAX_PAGE_CHARS - 1]!));
+    return ok(render(1, bounded));
   } catch (err) {
     if (ctx.signal.aborted) {
       return { ok: false, output: "", sideEffectState: "NOT_STARTED", error: cancelledError("read_file") };

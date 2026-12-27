@@ -8,10 +8,10 @@ import { asId, makeError, type ToolDefinition, type ToolExecutionOutcome, type T
 
 const updateGoalDefinition: ToolDefinition = {
   id: asId("tool_update_goal"),
-  version: "1.0.0",
+  version: "2.0.0",
   name: "update_goal",
   description:
-    "对照用户原目标和后续要求，单独调用本工具提交验收申请。complete 需逐项给出已核实的证据，" +
+    "对照用户原目标和后续要求，单独调用本工具提交验收申请。complete 需逐项给出已核实的证据和对应回执编号，" +
     "blocked 仅用于确实无法继续时请求暂停，写清尝试、缺口和解除条件。收到回执后下一轮给出总结。" +
     "这条回执仅确认收到申请，系统会在收尾时检查。",
   inputSchema: {
@@ -19,6 +19,7 @@ const updateGoalDefinition: ToolDefinition = {
     additionalProperties: false,
     properties: {
       status: { type: "string", enum: ["complete", "blocked"] },
+      receipts: { type: "string", description: "complete 必填。按最新计划每个步骤一行，无计划时合为一行。每行列出 1 至 8 个实际工作回执编号，空格分隔，如 T2.1 T3.2。插话、人工交互或恢复前的回执已失效。" },
       evidence: { type: "string", description: "验证结果与证据位置，或阻塞依据及所需帮助，限 1500 字" },
     },
     required: ["status", "evidence"],
@@ -67,5 +68,19 @@ export function executeUpdateGoal(input: Record<string, unknown>): ToolExecution
       }),
     };
   }
-  return { ok: true, output: JSON.stringify({ status, evidence }), sideEffectState: "NO_EFFECT" };
+  if (status === "blocked") return { ok: true, output: JSON.stringify({ status, evidence }), sideEffectState: "NO_EFFECT" };
+  const raw = typeof input.receipts === "string" ? input.receipts.trim() : "";
+  const receipts = raw.length <= 2400 ? raw.split(/\r?\n/).map((line) => line.trim().split(/\s+/)) : [];
+  if (!receipts.length || receipts.length > 20 || receipts.some((row) =>
+    row.length > 8 || new Set(row).size !== row.length || row.some((id) => !/^T[1-9]\d*\.[1-9]\d*$/.test(id)))) {
+    return {
+      ok: false, output: "", sideEffectState: "NO_EFFECT",
+      error: makeError({
+        code: "TOOL_GOAL_RECEIPTS_INVALID", source: "TOOL_INPUT", category: "VALIDATION",
+        retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT",
+        safeMessage: "complete 的 receipts 按计划每步一行，无计划时一行。每行填 1 至 8 个不重复的工作回执编号，如 T2.1 T3.2，合计至多 2400 字符。",
+      }),
+    };
+  }
+  return { ok: true, output: JSON.stringify({ status, evidence, receipts }), sideEffectState: "NO_EFFECT" };
 }

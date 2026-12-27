@@ -31,7 +31,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
 /**
- * 一个 MCP 工具的档位。**一个词说三件事**（见 `tool-bridge.ts`）。
+ * 一个 MCP 工具的档位。execute-reconcile 的执行与审批同 execute，未知结果必须先暂停核实。
  *
  * 【定】用 `read` / `execute` 而不是 opencode 的 `allow` / `ask`。
  *
@@ -42,7 +42,7 @@ import { isAbsolute, resolve } from "node:path";
  * 想给某个写工具免审批，那时 Atlas 会跟着把它记成"没有副作用"，
  * 而那是在事实表里写假话。
  */
-export type ToolTier = "read" | "execute";
+export type ToolTier = "read" | "execute" | "execute-reconcile";
 
 export interface McpTimeout {
   /** 建连 ＋ initialize ＋ tools/list 的总上限。 */
@@ -81,7 +81,7 @@ export interface McpServerConfig {
   required?: boolean;
   timeout?: McpTimeout;
   /**
-   * 逐工具档位。**不写 = 全部 `execute`**（最保守）。
+   * 逐工具档位。不写则默认为 `execute`，需停下核实的非幂等操作显式选择 `execute-reconcile`。
    *
    * 值得写下来的是：跑几次之后你**应该**把只读工具标出来，
    * 而理由不是"审批问得烦"—— 是 `execute` 档报错时记 `UNKNOWN`，
@@ -225,11 +225,12 @@ function parseServer(
     if (!isPlainObject(toolsRaw)) throw new Error(`${where}.tools 必须是一个对象`);
     tools = {};
     for (const [toolName, tier] of Object.entries(toolsRaw)) {
-      if (tier !== "read" && tier !== "execute") {
+      if (tier !== "read" && tier !== "execute" && tier !== "execute-reconcile") {
         throw new Error(
-          `${where}.tools["${toolName}"] = ${JSON.stringify(tier)}，而档位只有 "read" 与 "execute"。\n` +
+          `${where}.tools["${toolName}"] = ${JSON.stringify(tier)}，可选档位为 "read"、"execute" 和 "execute-reconcile"。\n` +
             `  read    ：只读 ＋ 幂等 ＋ 自动放行 ＋ 报错时记「没有副作用」\n` +
-            `  execute ：非只读 ＋ 非幂等 ＋ 逐次审批 ＋ 报错时记「副作用未知」（默认）`,
+            `  execute ：非只读 ＋ 非幂等 ＋ 逐次审批 ＋ 报错时记「副作用未知」（默认）\n` +
+            `  execute-reconcile：沿用 execute 权限，副作用未知时暂停，等待人工核实`,
         );
       }
       tools[toolName] = tier;

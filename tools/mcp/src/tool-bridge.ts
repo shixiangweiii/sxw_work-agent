@@ -217,6 +217,8 @@ export function bridgeTools(conn: McpConnection): BridgedTool[] {
         tier === "read"
           ? { isIdempotent: true, isReadOnly: true }
           : { isIdempotent: false, isReadOnly: false },
+      // 由人给具体工具选择。档位已计入 identity，恢复时不能把核实要求静默改回普通执行。
+      ...(tier === "execute-reconcile" ? { pauseOnUncertainEffect: true } : {}),
       // 空闲时限由 MCP 进度续期。总时限在请求侧单独限制，避免同值的步骤信号抢跑。
       timeoutPolicy: { timeoutMs: 0 },
       /**

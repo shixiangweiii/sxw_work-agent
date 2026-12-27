@@ -12,7 +12,7 @@ const call = (name: string, input: object): ScriptedTurn =>
   ({ toolCalls: [{ toolCallId: "goal-" + ++serial, name, input }] });
 const end = { text: "已经完成", toolCalls: [] };
 const plan = () => call("update_plan", { goal: "核对", constraints: "只读", reason: "修订" + serial, pending: "读原文" });
-const report = (status = "complete") => call("update_goal", { status, evidence: "本轮说明 " + serial });
+const report = (status = "complete", receipts = "T1.1") => call("update_goal", { status, receipts, evidence: "本轮说明 " + serial });
 const repeat = (n: number, make: (index: number) => ScriptedTurn[]) => Array.from({ length: n }, (_, i) => make(i)).flat();
 
 /** 每段独立打开数据库。超过脚本长度即截断测试，防止被测循环本身没有上限。 */
@@ -119,7 +119,7 @@ await runVerify(async () => {
     "D1 没有总结时，四批相同观察重复三次也会止损");
 
   const live = await segment("同一原文每轮都有新编号", [
-    ...repeat(16, () => [call("read_file", { path: "live.txt" })]), report(), end,
+    ...repeat(16, () => [call("read_file", { path: "live.txt" })]), report("complete", "T16.1"), end,
   ], {
     beforeTurn(n) {
       if (n <= 16) writeFileSync(join(workspace.root, "live.txt"), "编号 " + n);
@@ -132,7 +132,7 @@ await runVerify(async () => {
   section("E. 等待与忙轮询");
   const waits = () => [
     ...repeat(14, () => [call("agenttool", { action: "wait", agentId: "test", timeoutMs: 2_000 })]),
-    call("read_file", { path: "a.txt" }), report(), end,
+    call("read_file", { path: "a.txt" }), report("complete", "T15.1"), end,
   ];
   const busy = await segment("未实际等待", waits(), { elapsedMs: 0 });
   const waited = await segment("每次实际等待一秒", waits(), { elapsedMs: 1_000 });

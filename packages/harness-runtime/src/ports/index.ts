@@ -297,8 +297,8 @@ export interface ToolExecutionContext {
   jobs?: ToolJobs;
   /** 可分页工具在生成结果前按此收紧页面，避免读取外置结果又产生一层外置。 */
   inlineResultLimitTokens?: number;
-  /** 在 JSON 编码前对有边界的原始文本脱敏，编码后仍会复核。 */
-  redactText?: (raw: string) => string;
+  /** 在 JSON 编码前对原始文本脱敏。undefined 表示失败，禁止回退原文或当作空内容。 */
+  redactText?: (raw: string) => string | undefined;
   activeSkills?: readonly SkillActivation[];
   /** 仅在这次动作的参数已获真人确认后签发，不从模型入参反序列化。 */
   humanApproval?: { actionId: string; inputDigest: string };

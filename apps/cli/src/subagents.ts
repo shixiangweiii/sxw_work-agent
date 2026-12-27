@@ -319,11 +319,16 @@ class Family implements DelegationSession {
     }
     const redact = ctx.redactText;
     if (!redact) return reject("缺少脱敏能力，不能转交材料。");
-    const input: RunSpec["input"] = { task: redact(task) };
+    const safeTask = redact(task);
+    if (safeTask === undefined) return reject("任务脱敏失败，未创建子任务。");
+    const input: RunSpec["input"] = { task: safeTask };
     if (file) {
       try {
         const source = await snapshotAttachment(ctx.workspaceRoot, file, this.config.excludedPaths, this.config.assertAttachmentPath);
-        input.attachment = { name: redact(source.name), text: redact(source.text) };
+        const name = redact(source.name);
+        const text = redact(source.text);
+        if (name === undefined || text === undefined) return reject("附件脱敏失败，未创建子任务。");
+        input.attachment = { name, text };
       } catch {
         return reject("无法交付该附件。请使用工作区内 128 KiB 以内的普通 UTF-8 文本，避开链接、凭证与内部状态。");
       }
@@ -351,6 +356,7 @@ class Family implements DelegationSession {
     const prior = this.received.get(id);
     if (!child || !prior || !ctx.redactText) return reject("请先在本次父任务中领取该子任务的终态。");
     const note = ctx.redactText(resolution);
+    if (note === undefined) return reject("处置说明脱敏失败，未改变缺口记录。");
     if (needsResolution(prior)) this.received.set(id, { ...prior, resolution: note });
     else if (prior.resolution !== note) return reject("该子任务没有待处置缺口或已有处理记录。");
     return receipt(child, { resolved: true, resolution: note });

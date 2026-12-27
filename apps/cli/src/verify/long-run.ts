@@ -34,7 +34,7 @@ function operation(turn: number) {
       [turn === 1 ? "pending" : "completed"]: "核对编号" },
   };
   if (goal && turn === 999) return {
-    toolCallId, name: "update_goal", input: { status: "complete", evidence: "已读 994 个编号，末页为页 994" },
+    toolCallId, name: "update_goal", input: { status: "complete", receipts: "T997.1", evidence: "已读 994 个编号，末页为页 994" },
   };
   const line = goal ? turn - 1 - Number(turn > 300) - Number(turn > 700) : turn;
   return { toolCallId, name: "read_file", input: { path: "pages.txt", start_line: line, limit: 1 } };

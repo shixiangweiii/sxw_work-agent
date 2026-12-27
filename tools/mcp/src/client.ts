@@ -469,7 +469,8 @@ function renderContent(result: Record<string, unknown>): {
    * （前者继续走，后者应该怀疑这次调用）。与 `read_resource` 那条
    * 「分页不是截断，得让它看得出还有下一页」同一条纪律。
    */
-  if (texts.length === 0) {
+  // 空失败保留空正文，交给 handler 生成“服务器没有给出说明”。这里不能反过来宣告成功。
+  if (texts.length === 0 && result["isError"] !== true) {
     texts.push("[Atlas] 这次调用成功了，但服务器没有返回任何内容块。");
   }
 

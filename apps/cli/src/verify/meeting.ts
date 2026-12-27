@@ -1,5 +1,6 @@
 /** Case 02 把外部世界和本地报告分开验收，模拟账号绝不接触宿主登录态。 */
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { CollectingTraceSink, DEFAULT_CONTEXT_POLICY, type ApprovalDecider, type RunEvent } from "@workagent/harness-runtime";
@@ -146,18 +147,29 @@ async function versions() {
   const planPath = join(workspaceRoot, "plan.md");
   const plan = readFileSync(planPath, "utf8");
   const rows: Record<string, number[]> = {};
-  for (const mode of ["paged", "external", "gap", "pastEnd", "mixed", "incomplete", "changeInput", "changePlan"]) {
+  for (const mode of ["paged", "external", "gap", "pastEnd", "mixed", "incomplete", "changeInput", "changePlan",
+    "longReverse", "longGap", "longMixed", "longHead"]) {
     const reset = (name: string, value: object) => writeFileSync(join(root, name), JSON.stringify(value));
     reset("state", { writes: 0, todos: [] });
     reset("control", { mode: mode === "incomplete" ? "partial" : "normal" });
-    writeFileSync(material, "更正 A\n更正 B\n更正 C");
+    const long = mode.startsWith("long");
+    const body = "更正".repeat(10_250);
+    const changed = body.slice(0, -2) + "撤销";
+    writeFileSync(material, long ? body : "更正 A\n更正 B\n更正 C");
     let approvals = 0;
     const page = (start_line: number, limit: number) =>
       ({ name: "read_file", input: { path: "corrections.md", start_line, limit } });
+    // 单行 20500 字超过单次预算。先取后半再取前半，重叠可合并；只取尾部 100 字则中间有缺口。
+    const tail = { name: "read_file", input: {
+      path: "corrections.md", start_line: 1, line_offset: mode === "longGap" ? 20_400 : 8_000,
+      source_hash: createHash("sha256").update(mode === "longMixed" ? changed : body).digest("hex"),
+    } };
+    const fragments = mode === "longReverse" ? [tail, page(1, 1)]
+      : mode === "longHead" ? [page(1, 1)] : [page(1, 1), tail];
     const open = { name: "dws_todo_open", input: {} };
     const calls = [
       { name: "read_file", input: { path: "minutes.md" } },
-      page(mode === "pastEnd" ? 99 : 1, mode === "gap" ? 1 : 2), page(3, 1),
+      ...(long ? fragments : [page(mode === "pastEnd" ? 99 : 1, mode === "gap" ? 1 : 2), page(3, 1)]),
       { name: "update_plan", input: { goal: "交接", constraints: "本人", reason: "核对资料", pending: "跟进" } },
       open, ...(mode === "incomplete" ? [open] : []),
       { name: "write_file", input: { path: "plan.md", content: plan, artifact_role: "DELIVERABLE" } },
@@ -183,6 +195,7 @@ async function versions() {
       for await (const e of c.runtime.start(c.makeRunSpec("模拟审批期间修改计划"))) {
         if (e.type !== "AttemptCompleted") continue;
         if (++reads === 2 && mode === "mixed") writeFileSync(material, "撤销 A\n更正 B\n更正 C");
+        if (reads === 2 && mode === "longMixed") writeFileSync(material, changed);
         if (mode === "incomplete" && e.payload.status === "FAILED") reset("control", { mode: "normal" });
       }
       rows[mode] = [approvals, JSON.parse(readFileSync(join(root, "state"), "utf8")).writes];
@@ -190,9 +203,11 @@ async function versions() {
   }
   fact("审批次数、实际创建笔数", JSON.stringify(rows));
   // 反例分别为取消缺页判断、去掉查询失败后的停写和取消批准后的复核。
+  // completeVersion 检查缺口时只按行号比较会漏掉 longGap，去掉同版过滤会放行 longMixed。
   verdict(isDeepStrictEqual(rows, {
     paged: [1, 1], external: [1, 1], gap: [0, 0], pastEnd: [0, 0], mixed: [0, 0],
     incomplete: [0, 0], changeInput: [1, 0], changePlan: [1, 0],
+    longReverse: [1, 1], longGap: [0, 0], longMixed: [0, 0], longHead: [0, 0],
   }), "完整分页和结果外置可提交，漏页、越过末页、混用版本、清单不全和审批中换文件均不写入");
 }
 

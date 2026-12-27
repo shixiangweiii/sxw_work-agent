@@ -452,7 +452,7 @@ export interface UiServiceInfo {
    */
   fullAccessWarning?: string;
   toolNames: string[];
-  /** 工具注册表估算的固定开销，包含工具数量及额外的枚举字符。 */
+  /** 工具注册表估算的固定开销，考虑短工具基线、枚举、描述与嵌套声明。 */
   fixedOverheadTokens: number;
   notices: UiNotice[];
   /**
@@ -644,6 +644,7 @@ export interface UiGoal {
   continuations: number;
   reason?: string;
   evidence?: string;
+  sources?: Array<Array<{ ref: string; tool: string }>>;
   steps?: Array<{ step: string; status: "pending" | "in_progress" | "blocked" | "completed" }>;
 }
 

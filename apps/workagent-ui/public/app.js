@@ -211,7 +211,7 @@ function renderService() {
   renderModelOptions(s);
   renderModelInfo();
   renderSkillOptions();
-  // 固定开销由工具注册表估算，包含工具数量及额外的枚举字符。
+  // 固定开销由工具注册表估算，考虑短工具基线、枚举、描述与嵌套声明。
   // 它是随时可读的过拟合警报 ——「一个 Case 一套工具」会直接反映在这个数字上。
   box.appendChild(item("工具", s.toolNames.length + " 个 / 起步价 ≈ " + s.fixedOverheadTokens + " token"));
   box.appendChild(item("workspace", s.workspaceRoot));

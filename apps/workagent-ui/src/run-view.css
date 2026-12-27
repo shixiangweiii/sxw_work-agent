@@ -84,6 +84,7 @@
 .rv-goal ol { margin: 4px 0 0; padding: 0; list-style: none; }
 .rv-goal li { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 7px; padding-block: 3px; }
 .rv-goal li bdi { color: var(--text); }
+.rv-goal .rv-goal-sources li { grid-template-columns: minmax(0, 1fr); gap: 2px; overflow-wrap: anywhere; }
 .rv-markdown, .rv-stream { font-size: 15px; line-height: 1.83; }
 .rv-markdown :is(h1, h2, h3, h4, h5, h6) {
   font-size: 1.06em;

@@ -399,6 +399,7 @@ function asNotice(ev: RunEvent): UiSystemNotice | undefined {
       return mk(`Run 开始：${ev.payload.modelId} @ ${ev.payload.endpointId}`);
     case "LoopContinued": {
       const t = ev.payload.transition;
+      if (t.reason === "INPUT_LIMIT_RECOVERY") return mk("模型端拒绝超长输入，正在检查能否缩小上下文后重试。", "WARN");
       return t.reason === "GOAL_CONTINUATION" ? mk(`目标检查 · 第 ${t.count} 次续跑 · ${t.detail}`, "WARN") : undefined;
     }
     case "LoopTerminated":

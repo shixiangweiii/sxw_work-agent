@@ -177,10 +177,16 @@ export interface GoalStep {
   status: "pending" | "in_progress" | "blocked" | "completed";
 }
 
+/** 轮号和批内序号能直接定位配对回执，不把原始参数、自由文本或文件路径复制进报告。 */
+export interface GoalReceipt {
+  ref: string;
+  tool: string;
+}
+
 /** 仅在目标模式记录。原目标始终从 RunSpec 取，工具不能改写。 */
 export interface GoalCheckpoint {
   steps?: GoalStep[];
-  report?: { status: "complete" | "blocked"; evidence: string };
+  report?: { status: "complete" | "blocked"; evidence: string; sources?: GoalReceipt[][]; issue?: string };
   observationTurn?: number;
   failedTurn?: number;
   /** 即使工具不要求 Verification，用户明确拒批也不能被更早的工作回执覆盖。 */
@@ -200,6 +206,7 @@ export interface GoalSnapshot {
   continuations: number;
   reason?: string;
   evidence?: string;
+  sources?: GoalReceipt[][];
   steps?: GoalStep[];
 }
 
@@ -231,6 +238,11 @@ export interface ResumableRunFacts {
   /** 跨执行段继承，不以重启清零压缩停滞。 */
   consecutiveNoGain?: number;
   compactionRetryTurn?: number;
+  /** 一次 Run 只尝试一次输入超窗恢复。崩在重发途中时不再补发一笔未知用量的请求。 */
+  inputRecovery?: {
+    phase: "PENDING" | "PREPARED" | "DISPATCHED" | "USED" | "EXHAUSTED";
+    rejectedTokens: number;
+  };
   turnCount: number;
   consecutiveFailures: number;
   budgetUsage: BudgetUsage;

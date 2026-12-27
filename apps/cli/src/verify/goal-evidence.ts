@@ -8,7 +8,7 @@ import { banner, fact, runVerify, ScriptedModelPort, section, tempWorkspace, ver
 
 const workspace = tempWorkspace();
 const call = (name: string, input: object, toolCallId = name): ScriptedTurn => ({ toolCalls: [{ name, input, toolCallId }] });
-const claim = (id = "claim") => call("update_goal", { status: "complete", evidence: "已经核实结果" }, id);
+const claim = (id = "claim", receipts = "T1.1") => call("update_goal", { status: "complete", receipts, evidence: "已经核实结果" }, id);
 const done = { text: "已完成", toolCalls: [] };
 let nextShellId = 0;
 const shell = (command: string, artifact_path?: string) =>
@@ -69,7 +69,7 @@ await runVerify(async () => {
     JSON.parse(lost.receipts[0].content).exitCode === 0 && !existsSync(join(workspace.root, "lost.txt")),
   "A2 退出码为零但声明的文件缺失也不能达成");
   const repaired = await trial("重新生成编号文件", [
-    shell("false"), claim(), done, shell("echo 42 > answer.txt", "answer.txt"), claim("fixed"), done,
+    shell("false"), claim(), done, shell("echo 42 > answer.txt", "answer.txt"), claim("fixed", "T4.1"), done,
   ]);
   // A3 去掉修复命令的写入，保留交付声明。
   verdict(repaired.goal.status === "COMPLETE" && repaired.goal.continuations === 1 &&
@@ -83,8 +83,8 @@ await runVerify(async () => {
   "A4 更新已有文件的覆盖说明不会阻止达成");
 
   const partial = await trial("交付两份文件", [
-    shell("true", "./missing.txt"), shell("echo 1 > first.txt", "first.txt"), claim(), done,
-    shell("echo 2 > missing.txt", "missing.txt"), claim("both"), done,
+    shell("true", "./missing.txt"), shell("echo 1 > first.txt", "first.txt"), claim("first", "T2.1"), done,
+    shell("echo 2 > missing.txt", "missing.txt"), claim("both", "T2.1 T5.1"), done,
   ]);
   // A5 去掉按逻辑路径匹配缺口的检查。第一份产物就会掩盖缺失的第二份。
   verdict(partial.goal.status === "COMPLETE" && partial.goal.continuations === 1 &&
