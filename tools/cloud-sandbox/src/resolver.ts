@@ -59,7 +59,7 @@ export class CloudShellEffectResolver implements TrustedEffectResolver {
       ...(uploads || net.kind !== "none"
         ? {
             dataMovement: {
-              destination: "云沙箱池（阿里云 FC Agent Sandbox）",
+              destination: "云沙箱池（阿里云 Agent Sandbox）",
               scope: [
                 uploads ? `上传 ${inputs.length} 个 workspace 文件` : "不上传文件",
                 net.kind === "none"
