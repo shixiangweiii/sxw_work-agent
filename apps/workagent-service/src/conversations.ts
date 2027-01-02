@@ -143,15 +143,15 @@ export class Conversations {
     // 模型最后一段正文可能正是被验收否决的“完成”声明。追问优先带回真实结算和已知缺口。
     const outcome = facts?.finalOutcome;
     const reply = row.agentSpecId === GOAL_AGENT && outcome?.kind !== "SUCCESS"
-      ? ["目标未达成", ...outcome?.incompleteItems.map((item) => item.what) ?? [],
-        note && "模型当时的说明（未经目标验收）\n" + note].filter(Boolean).join("\n")
+      ? ["目标未达成", note && "模型当时的说明（未经目标验收）\n" + note].filter(Boolean).join("\n")
       : note;
     const index = entries.findLast((e) => e.kind === "COMPACT_BOUNDARY" && e.compactSummary?.recoveryIndexRefs?.length);
     const progress = row.status === "FAILED"
       ? contextProgress(index?.compactSummary ? [...messages, index.compactSummary] : messages,
         facts?.contextStopIndexRef) : undefined;
     if (!user.length) user.push(row.task);
-    let truncated = user.length > 4 || artifacts.length > 4;
+    const gaps = outcome?.incompleteItems ?? [];
+    let truncated = user.length > 4 || artifacts.length > 4 || gaps.length > 3;
     const take = (text: string, limit: number): string => {
       truncated ||= text.length > limit;
       return clip(text, limit);
@@ -159,6 +159,8 @@ export class Conversations {
     return {
       runId: row.runId,
       status: row.status,
+      ...(outcome && { outcomeKind: outcome.kind }),
+      ...(gaps.length > 0 && { incompleteItems: gaps.slice(0, 3).map(({ what }) => take(what, 160)) }),
       user: [user[0]!, ...user.slice(1).slice(-3)].map((text) => take(text, 512)),
       reply: take(reply, 2048),
       ...(progress ? { progress } : {}),

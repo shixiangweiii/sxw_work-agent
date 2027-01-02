@@ -29,20 +29,22 @@ import {
   ensureHelperBuilt,
   parseComputerFlags,
 } from "@workagent/tools-computer";
-import { assertKnownArgs, argValue, parseSkillsDir } from "../../cli/src/entry-args.js";
+import { assertKnownArgs, argValue, parseReadScope, parseSkillsDir, MEMORY_HELP, MEMORY_SWITCHES, parseMemoryOptions } from "../../cli/src/entry-args.js";
 import { executionPlan, parseBudgetOptions } from "../../cli/src/execution-budgets.js";
 import { startService } from "./server.js";
 import { selectStartupWorkspace, WorkspaceRegistry } from "./workspace-registry.js";
 
 const serviceFlags = {
+  switches: MEMORY_SWITCHES,
   valueFlags: ["port", "budget-mode", "on-budget", "failure-guard"],
   // Web 审批在浏览器里，允许桌面工具点击浏览器会让模型触及自己的审批卡。
   rejected: new Map([["computer-allow-browsers",
     "Web 入口不接受 --computer-allow-browsers：审批卡显示在浏览器里。需要 GUI 操作浏览器请用 CLI 入口（npm run dev），见 ADR-0015。",
   ]]),
   help: "  --approval confirm|default|auto   审批档位（默认 default，界面上可随时改）\n" +
-    "  --skills-dir <目录>               仅在启动工作区使用已审阅的技能，任务开头可写 /名称1 /名称2\n" +
+    "  --skills-dir <目录>               仅在启动工作区使用已审阅的技能，任务开头可写 /名称1 /名称2\n" + MEMORY_HELP +
     "  --sandbox  on|off                 执行特权（默认 on，运行中不可改）\n" +
+    "  --read-scope host|workspace       本地文件工具读取范围（默认 host，不含 Shell、MCP）\n" +
     "  --computer off|view|control       本机屏幕（默认 off；ADR-0013）\n" +
     "  --computer-apps A,B               允许截图 / 操作的应用（名字或 bundle id）\n" +
     "  预算轴也可以在界面「新任务」栏里逐 Run 覆盖。",
@@ -51,6 +53,8 @@ const serviceFlags = {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   assertKnownArgs(argv, serviceFlags);
+  const memory = parseMemoryOptions(argv);
+  const readScope = parseReadScope(argv);
   const portArg = argValue(argv, "port");
   if (portArg !== undefined && (!/^\d+$/.test(portArg) || Number(portArg) > 65535)) {
     throw new Error("--port 应为 0 至 65535 的整数，0 表示自动选择。");
@@ -151,10 +155,12 @@ async function main(): Promise<void> {
       approvalMode,
       budgetOptions,
       executionPrivilege,
+      readScope,
       // `--max-turns` 等八条轴：这是**启动档**（每个新 Run 的默认预算）。
       // 界面「新任务」栏里的输入框压在它之上，逐 Run 生效。
       composeOverrides: {
         mcp, dws, skillsCatalog,
+        memory,
         budgetOverrides,
         ...(computerDriver ? { computer: { config: computerConfig, driver: computerDriver } } : {}),
         ...(cloudSandboxConfig ? { cloudSandbox: { config: cloudSandboxConfig } } : {}),

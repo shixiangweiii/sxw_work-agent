@@ -224,7 +224,7 @@ function renderToolActivity(box, head, e, expanded) {
     else expanded.delete(e.id);
   });
   details.appendChild(
-    el("pre", { text: e.input === undefined ? "（事件流里没有入参 —— 这条 Run 缺 transcript？）" : JSON.stringify(e.input, null, 2) }),
+    el("pre", { text: e.inputHidden ?? (e.input === undefined ? "（事件流里没有入参 —— 这条 Run 缺 transcript？）" : JSON.stringify(e.input, null, 2)) }),
   );
   if (e.result !== undefined) {
     details.appendChild(

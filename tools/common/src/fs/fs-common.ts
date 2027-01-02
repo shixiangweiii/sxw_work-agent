@@ -12,11 +12,12 @@
  * 方向是 cases → tools，不违反边界 6b（那条禁的是 tools → cases）。
  */
 
-import { constants } from "node:fs";
+import { constants, statSync } from "node:fs";
 import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { isAbsolute, resolve, sep } from "node:path";
 import {
   isPathInsideWorkspace,
+  safeRealpath,
   makeError,
   type RuntimeErrorRecord,
   type ToolExecutionContext,
@@ -90,8 +91,13 @@ export async function openTextSource(
 ): Promise<{ handle: FileHandle; bytes: Buffer } | { error: RuntimeErrorRecord }> {
   ctx.signal.throwIfAborted();
   const target = resolveToolPath(ctx.workspaceRoot, path);
+  // 编辑也会使用旧内容并在未匹配时展示候选行，执行与前后观察必须服从相同的读取范围。
+  const refusal = readScopeRefusal(ctx, target);
+  if (refusal) return { error: refusal };
   const actual = await resolveReadTarget(target);
   if (typeof actual !== "string") return { error: actual };
+  const changed = readScopeRefusal(ctx, actual);
+  if (changed) return { error: changed };
   const before = await stat(actual);
   if (before.isDirectory()) {
     return { error: classifyFsError(Object.assign(new Error("目标是目录"), { code: "EISDIR" }), `读取 "${path}"`) };
@@ -146,14 +152,24 @@ export async function readFileForVerification(path: string, ctx: FileToolContext
  * 目标不存在时对**最近的已存在祖先**做 realpath —— 写一个新文件时目标本身
  * 还没有，但它的父目录有，而链接就藏在父目录那一段路径上。
  *
- * 【定】阶段 3 起它**只约束写**（决 3）。读工具不再调用它 —— 但读放开
- * 换来的是另外三条护栏，见 read-guard.ts 的文件头。
+ * 工作区读取档使用相同的双重判定。host 档仍受内容黑名单限制。
  */
 export function isInsideWorkspace(root: string, target: string): boolean {
   const r = resolve(root);
   const abs = resolve(root, target);
   if (abs !== r && !abs.startsWith(r.endsWith(sep) ? r : r + sep)) return false;
   return isPathInsideWorkspace(r, abs);
+}
+
+/** Policy 判定后路径可能已经换链，文件工具读前必须再次核对。 */
+export function readScopeRefusal(ctx: ToolExecutionContext, target: string): RuntimeErrorRecord | undefined {
+  // macOS /var 与 /private/var 可能指向同一个工作区，沿用 Policy 的真实路径口径。
+  if (ctx.readScope !== "workspace" || isPathInsideWorkspace(ctx.workspaceRoot, target)) return;
+  return makeError({
+    code: "TOOL_READ_SCOPE", source: "POLICY", category: "AUTHORIZATION",
+    sideEffectState: "NO_EFFECT", retryability: "AFTER_MODEL_CORRECTION",
+    safeMessage: "文件工具仅可读取工作区内路径，请检查路径及符号链接。",
+  });
 }
 
 /**
@@ -296,12 +312,35 @@ export function classifyFsError(err: unknown, what: string): RuntimeErrorRecord 
  * 这里是第二道（V05 §22.1 要求两道都在）。变的只是「有没有第三种档位」。
  * ══════════════════════════════════════════════════════════════════════
  */
+/** 记忆写回由受限存储执行，通用工具即使在放开写范围后也不能取代人工审批。 */
+export function isProtectedFile(files: readonly string[] | undefined, target: string): boolean {
+  if (!files?.length) return false;
+  const key = (s: string) => s.normalize("NFKC").toLowerCase();
+  const actual = safeRealpath(target);
+  if (!actual) return true;
+  const info = statSync(actual, { throwIfNoEntry: false });
+  const candidates = [key(actual), key(resolve(target))];
+  return files.some((file) => {
+    // 父目录不能被普通文件占位，未建的专管文件也不能被递归 mkdir 变成目录。
+    const protectedPath = key(file);
+    if (candidates.some((path) => protectedPath === path || protectedPath.startsWith(path + sep) ||
+        path.startsWith(protectedPath + sep))) return true;
+    if (!info || info.nlink < 2) return false;
+    const other = statSync(file, { throwIfNoEntry: false });
+    return info.dev === other?.dev && info.ino === other?.ino;
+  });
+}
+
 export function writeBoundaryRefusal(
-  ctx: Pick<ToolExecutionContext, "workspaceRoot" | "executionPrivilege">,
+  ctx: Pick<ToolExecutionContext, "workspaceRoot" | "executionPrivilege" | "protectedFiles">,
   target: string,
   op: string,
   shownPath: string,
 ): RuntimeErrorRecord | undefined {
+  if (isProtectedFile(ctx.protectedFiles, target)) return makeError({
+    code: "PROTECTED_FILE", source: "POLICY", category: "AUTHORIZATION", sideEffectState: "NO_EFFECT",
+    retryability: "NEVER", safeMessage: "此文件受专门的写入审批保护，不能通过普通文件工具修改。",
+  });
   if (ctx.executionPrivilege === "UNRESTRICTED") return undefined;
   if (isInsideWorkspace(ctx.workspaceRoot, target)) return undefined;
   return outsideWorkspaceError(shownPath, op);
@@ -314,9 +353,7 @@ function outsideWorkspaceError(path: string, op: string): RuntimeErrorRecord {
     category: "AUTHORIZATION",
     retryability: "AFTER_MODEL_CORRECTION",
     sideEffectState: "NO_EFFECT",
-    safeMessage:
-      `路径 "${path}" 落在 workspace 之外，拒绝${op}。` +
-      `读操作可以越界，写操作不行 —— 读错文件是信息问题，写错文件是不可逆损失。`,
+    safeMessage: `路径 "${path}" 落在 workspace 之外，拒绝${op}。`,
   });
 }
 
@@ -356,4 +393,4 @@ export function cancelledError(toolName: string, detail?: string): RuntimeErrorR
   });
 }
 
-export { safeRealpath } from "@workagent/harness-runtime";
+export { safeRealpath };

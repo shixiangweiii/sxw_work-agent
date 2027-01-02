@@ -54,6 +54,7 @@ import type {
   UiExecutionPreferences,
   UiPending,
   UiRunListItem,
+  UiRunPaused,
   UiServiceInfo,
 } from "../../web-api.js";
 import type { ModelCatalog } from "./model-catalog.js";
@@ -87,6 +88,7 @@ export interface RunHostOptions {
    * 服务这一层因此把它当成不可变配置 —— 要换得重启 `npm run ui`。
    */
   executionPrivilege?: ExecutionPrivilege;
+  readScope?: ComposeOptions["readScope"];
   /**
    * 验收脚本用：注入脚本化 ModelPort、子集工具、固定时区等。
    *
@@ -102,6 +104,7 @@ export interface RunHostOptions {
     | "contextPolicy"
     | "mcp"
     | "skillsCatalog"
+    | "memory"
     | "budgetOverrides"
     | "computer"
     | "cloudSandbox"
@@ -145,6 +148,7 @@ interface DriveResult {
 const STARTING = "\u0000starting";
 
 type EventListener = (e: RunEvent) => void;
+type Subscriber = { event: EventListener; paused?: (notice: UiRunPaused) => void };
 
 export class RunHost {
   readonly conversations: Conversations;
@@ -158,7 +162,7 @@ export class RunHost {
   private closing?: Promise<void>;
   private readonly streamClosers = new Set<() => void>();
   private readonly publications = new Set<Promise<unknown>>();
-  private readonly listeners = new Map<string, Set<EventListener>>();
+  private readonly listeners = new Map<string, Set<Subscriber>>();
   /** 一个前台槽位，开始和恢复都在第一个事件写 header 前绑定冻结规格。 */
   private foregroundSpec?: RunSpec;
   /**
@@ -238,6 +242,7 @@ export class RunHost {
       sharedDb: this.db,
       // ADR-0012：随 RunSpec 冻结的那一档。服务这一层视为不可变配置。
       executionPrivilege: opts.executionPrivilege ?? "SANDBOXED",
+      readScope: opts.readScope,
       // 【定】三条通道全部走浏览器，用的是与 CLI 同一批注入点（决 4）。
       approvalDecider: this.pendingHub.approvalDecider(
         // ADR-0018：与 CLI 入口读同一个字段（main.ts），两个入口的放行档位才一致
@@ -288,13 +293,14 @@ export class RunHost {
             child.segmentActive = false;
             this.finishSegment(child);
             this.remember(child);
+            this.notifyPaused(child.runId);
           },
         };
       },
       ...(opts.composeOverrides ?? {}),
       // 只复用已绑定的 DWS。服务本身的 MCP 进程生命周期保持不变。
       ...(meeting ? {
-        meeting, mcp: undefined, skillsCatalog: undefined, computer: undefined, cloudSandbox: undefined, tools: undefined,
+        meeting, mcp: undefined, skillsCatalog: undefined, memory: undefined, computer: undefined, cloudSandbox: undefined, tools: undefined,
       } : {}),
     });
     this.environments.set(key, composed);
@@ -394,7 +400,8 @@ export class RunHost {
        * 档位改了它会悄悄漂移，而漂移的形态是「界面上写着一句关于闸门的、
        * 听起来很确定的假话」。现在两个入口读的是同一个 `describeModes()`。
        */
-      approvalMode: describeModes(effective, privilege),
+      approvalMode: describeModes(effective, privilege, this.opts.readScope ?? "host"),
+      readScope: this.opts.readScope ?? "host",
       elevatedRunId: this.elevatedRunId,
       approvalModeId: this.approvalMode,
       executionPrivilege: privilege,
@@ -507,6 +514,7 @@ export class RunHost {
         const gen = stopPausedRun({
           workspaceRoot: this.opts.workspaceRoot,
           currentExecutionPrivilege: this.executionPrivilege(),
+          currentReadScope: this.opts.readScope ?? "host",
           ports: this.defaultEnvironment.ports,
         }, asId<RunId>(runId), { ...options, signal });
         return await this.drive(gen, runId);
@@ -555,7 +563,7 @@ export class RunHost {
   }
 
   /** SSE 订阅。先补发 `since` 之后的缓冲事件，再挂上实时监听。 */
-  subscribe(runId: string, since: number, fn: EventListener, tail?: number): () => void {
+  subscribe(runId: string, since: number, fn: EventListener, tail?: number, paused?: Subscriber["paused"]): () => void {
     if (this.closing) return () => {};
     for (const e of this.history.eventsFor(runId, since, tail)) fn(e);
     let set = this.listeners.get(runId);
@@ -563,11 +571,41 @@ export class RunHost {
       set = new Set();
       this.listeners.set(runId, set);
     }
-    set.add(fn);
+    const subscriber = { event: fn, paused };
+    set.add(subscriber);
+    if (paused) this.notifyPaused(runId, [subscriber]);
     return () => {
-      set.delete(fn);
+      set.delete(subscriber);
       if (!set.size && this.listeners.get(runId) === set) this.listeners.delete(runId);
     };
+  }
+
+  /** 暂停是当前段的状态，不属于可重放事件。重连时只查 SQLite，绝不从旧段的预算预警推断。 */
+  private notifyPaused(runId: string, targets = [...this.listeners.get(runId) ?? []]): void {
+    const segment = this.runs.get(runId);
+    if (this.closing || segment?.segmentActive || !targets.some((s) => s.paused)) return;
+    void this.currentPause(asId<RunId>(runId)).then((notice) => {
+      // 查库期间可能已恢复、切换项目或断开连接。不能把过期检查点发给新订阅者。
+      if (!notice || this.closing || this.runs.get(runId) !== segment) return;
+      const listeners = this.listeners.get(runId);
+      for (const target of targets) {
+        if (!listeners?.has(target)) continue;
+        try { target.paused?.(notice); } catch { listeners.delete(target); }
+      }
+    }).catch(() => {
+      if (!this.closing) console.warn("无法读取暂停状态，请重新读取执行详情。");
+    });
+  }
+
+  private async currentPause(runId: RunId): Promise<UiRunPaused | undefined> {
+    const status = await this.defaultEnvironment.ports.runs.getStatus(runId);
+    if (status === "PAUSED") return { runId, status };
+    if (status !== "BUDGET_REQUIRED" && status !== "RECOVERY_REQUIRED") return;
+    const entries = await this.defaultEnvironment.ports.transcript.readForInspection?.(runId);
+    const snapshot = await this.history.inspectFor(runId, entries);
+    if (snapshot?.status !== status) return;
+    const checkpointId = status === "BUDGET_REQUIRED" ? snapshot.budget.checkpoint?.checkpointId : snapshot.recoveryCheckpointId;
+    if (checkpointId) return { runId, status, checkpointId };
   }
 
   /**
@@ -710,6 +748,7 @@ export class RunHost {
         record.aborter.abort();
         this.finishSegment(record);
         this.releaseForeground(runId);
+        this.notifyPaused(runId);
       }
     })();
 
@@ -772,8 +811,8 @@ export class RunHost {
     // Trace 写失败只保留一次脱敏告警，执行与 SSE 仍按原流程继续。
     this.sinkFor(rec, spec).emit(e);
     const listeners = this.listeners.get(runId);
-    for (const fn of listeners ?? []) {
-      try { fn(e); } catch { listeners?.delete(fn); }
+    for (const subscriber of listeners ?? []) {
+      try { subscriber.event(e); } catch { listeners?.delete(subscriber); }
     }
   }
 

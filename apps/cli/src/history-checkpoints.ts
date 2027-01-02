@@ -120,9 +120,11 @@ export function experiment(options: ExperimentOptions) {
   if (!options.readOnly) {
     allowed.add("write_file");
     allowed.add("edit_file");
+    allowed.add("register_artifact");
   }
   const env = compose({
     workspaceRoot: root, endpoint: options.endpoint, preparedEndpoint: options.preparedEndpoint,
+    readScope: "workspace",
     modelPortOverride: options.modelPortOverride, trace: new NullTraceSink(),
     captureFiles: options.files ? () => captureFiles(root) : undefined,
     // agenttool 的作用域是子任务，附件不经过下方的文件工具检查。
@@ -201,6 +203,7 @@ export async function createFork(options: ExperimentOptions & {
     // 启动时已带入的摘录不在本次 transcript 中。仅沿用冻结内容，切勿读取原会话后续追问。
     const inherited = point.history.map((item) => ({
       ...item, user: item.user.map(redact), reply: redact(item.reply),
+      ...(item.incompleteItems && { incompleteItems: item.incompleteItems.map(redact) }),
       progress: item.progress && redact(item.progress), artifacts: item.artifacts.map(redact),
     }));
     spec.input.historyOmitted = point.historyOmitted;

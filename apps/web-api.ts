@@ -77,6 +77,8 @@ export interface UiToolActivity extends UiEntryBase {
   toolName: string;
   /** 规范化前的模型原始入参。来自 transcript 的 tool_call 块。 */
   input?: unknown;
+  /** 长期记忆修订含完整正文。普通时间线隐藏入参，逐次审批和原始调用审计保留。 */
+  inputHidden?: string;
   /** 工具结果原文（已脱敏 —— 落 transcript 时就已经过 RedactionPort）。 */
   result?: string;
   resultIsError?: boolean;
@@ -443,6 +445,7 @@ export interface UiServiceInfo {
   elevatedRunId?: string;
   /** 同上，第二条轴。**界面上只读** —— 它随 Run 冻结，改它要重启服务。 */
   executionPrivilege: "SANDBOXED" | "UNRESTRICTED";
+  readScope: "host" | "workspace";
   /**
    * 边界让渡的警告（`fullAccessWarning()`）。没有就不出现。
    *
@@ -588,6 +591,8 @@ export interface UiConversation {
 export interface UiHistoryEntry {
   runId: string;
   status: string;
+  outcomeKind?: string;
+  incompleteItems?: string[];
   user: string[];
   reply: string;
   progress?: string;
@@ -648,8 +653,16 @@ export interface UiGoal {
   steps?: Array<{ step: string; status: "pending" | "in_progress" | "blocked" | "completed" }>;
 }
 
+/** /events 的命名事件 RunPaused。不分配 sequence，重连只补发当前暂停，决策前重读详情。 */
+export type UiRunPaused = { runId: string } & (
+  | { status: "PAUSED" }
+  | { status: "BUDGET_REQUIRED" | "RECOVERY_REQUIRED"; checkpointId: string }
+);
+
 export interface UiRunDetail {
   runId: string;
+  /** 本次执行冻结的来源与版本。记忆正文不进入详情投影。 */
+  memoryDigests?: { scope: "project" | "user"; label: string; contentHash: string; bytes: number }[];
   goal?: UiGoal;
   parentRunId?: string;
   subagents?: UiSubagent[];
@@ -696,6 +709,7 @@ export interface UiRunDetail {
      * 去解释一条历史 Run，答案会是错的 —— 而那个错看起来完全正常。
      */
     executionPrivilege: string;
+    readScope: UiServiceInfo["readScope"];
     toolCount: number;
     createdAt: number;
     /** 冻结的 system prompt。白盒的一部分：模型到底被告知了什么。 */

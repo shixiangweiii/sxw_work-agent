@@ -117,7 +117,7 @@ export function settleOutcome(input: SettleInput): RunOutcome {
  * 措辞写死、点名，不写成一句「有东西没完成」。
  *
  * 【定】B1 的边界，每一条都有一个正确完成的真实 Run 撑着（离线回放 27 个 Run 量过）：
- *   · 只要有**任何一个** DELIVERABLE 事实（含检查失败的）就不触发 —— 交付物声明过了，
+ *   · 只要有**任何一个**最终版本有效的 DELIVERABLE 就不触发 —— 有交付物时，
  *     顺手写的中间文件不该把它拉下来（`run_3415405644f9` 的 progress.md）；
  *   · 声明为 INTERMEDIATE 的写入不算「未声明」（【议】CG-1 推荐的「算已声明」）——
  *     模型明确说了「这不是交付物」，结算不替它改口；它根本不发 UNDECLARED_FILE_WRITE；
@@ -127,7 +127,7 @@ export function settleOutcome(input: SettleInput): RunOutcome {
  * 【定】不读任何自然语言：信号是工具在返回那一刻给的结构化陈述（见 ToolExecutionOutcome）。
  * ══════════════════════════════════════════════════════════════════════
  */
-function completionGaps(
+export function deliveryGaps(
   signals: CompletionSignalFact[],
   artifactFacts: ArtifactCheckFact[],
 ): IncompleteItem[] {
@@ -136,14 +136,38 @@ function completionGaps(
   const undeclared = [
     ...new Set(signals.filter((s) => s.kind === "UNDECLARED_FILE_WRITE").map((s) => s.detail)),
   ];
-  const anyDeliverable = artifactFacts.some((f) => f.role === "DELIVERABLE");
+  const latest = new Map(artifactFacts.map((f, i) => [f.logicalId, i]));
+  const aliases = new Map<string, string>();
+  for (const f of artifactFacts) {
+    for (const alias of f.deliveryAliases ?? []) aliases.set(alias, f.logicalId);
+  }
+  const delivered = (f: ArtifactCheckFact) => f.ok && f.role === "DELIVERABLE";
+  const anyDeliverable = Array.from(latest.values()).some((i) => delivered(artifactFacts[i]!));
   if (undeclared.length > 0 && !anyDeliverable) {
     gaps.push({
-      what: `写了 ${undeclared.join("、")}，没有一份声明为交付物`,
-      why: "第二层 Artifact 检查没有运行 —— 交付了什么、交付物是否完整，事实表上都没有记录（ADR-0019 B1）",
+      what: `写了 ${undeclared.join("、")}，没有一份声明为交付物且通过最终核验`,
+      why: "没有可确认的交付版本，请先核实文件来源和完整性（ADR-0019 B1）。",
     });
   }
 
+  // 明确声明过的某个路径必须独立补齐。检查序号在同毫秒及恢复重放时仍有确定顺序。
+  const missing = new Map<string, IncompleteItem>();
+  for (const s of signals) {
+    if (s.kind !== "MISSING_DELIVERY") continue;
+    const index = latest.get(aliases.get(s.detail) ?? s.detail);
+    if (index !== undefined && delivered(artifactFacts[index]!) &&
+        (s.priorChecks === undefined ? artifactFacts[index]!.at > s.at : index >= s.priorChecks)) continue;
+    missing.set(s.detail, {
+      what: "声明的交付物未核实：" + s.detail,
+      why: "声明后没有同路径的有效交付版本。请先核实已有文件，勿为补登记重复执行操作。",
+      actionId: s.actionId as IncompleteItem["actionId"],
+    });
+  }
+  return [...gaps, ...missing.values()];
+}
+
+function completionGaps(signals: CompletionSignalFact[], artifactFacts: ArtifactCheckFact[]): IncompleteItem[] {
+  const gaps = deliveryGaps(signals, artifactFacts);
   /**
    * B2 按发生顺序扫：一次被应答的接管抵消它**之前**所有没人接的请求 ——
    * 模型请人做、没人来、后来又请一次、这次有人做了，那件事最终是做了的。

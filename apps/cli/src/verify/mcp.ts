@@ -264,11 +264,13 @@ async function main(): Promise<void> {
 
   const readVerdict = evaluatePolicy({
     action: { resolvedEffect: readEffect } as unknown as PreparedAction,
+    readScope: "workspace",
     approvalPolicy: TRUSTED_PERSONAL,
     executionPrivilege: "SANDBOXED",
   });
   const execVerdict = evaluatePolicy({
     action: { resolvedEffect: execEffect } as unknown as PreparedAction,
+    readScope: "workspace",
     approvalPolicy: TRUSTED_PERSONAL,
     executionPrivilege: "SANDBOXED",
   });

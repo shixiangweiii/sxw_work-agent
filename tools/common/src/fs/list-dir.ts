@@ -21,7 +21,7 @@ import type {
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId } from "@workagent/harness-runtime";
-import { classifyFsError, resolveToolPath } from "./fs-common.js";
+import { classifyFsError, readScopeRefusal, resolveToolPath } from "./fs-common.js";
 
 /** 单次返回的条目上限。超出时如实标 truncated ＋ 给 nextCursor，不静默截断。 */
 const MAX_ENTRIES = 200;
@@ -80,13 +80,13 @@ export async function executeListDir(
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionOutcome> {
   /**
-   * 【定】不再判 workspace 边界（决 3：读放开）。
-   *
-   * 也不接读黑名单：本工具只返回**条目名与大小**，不返回内容。
+   * host 档允许越界。这里不接读黑名单：本工具只返回**条目名与大小**，不返回内容。
    * 黑名单的判据是「会不会把内容带进上下文」（见 read-guard.ts 文件头），
    * 按名字挡一个只回元数据的工具，换不来保密性，只会让合法问题失败。
    */
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
+  const error = readScopeRefusal(ctx, target);
+  if (error) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error };
 
   try {
     /**
@@ -126,7 +126,12 @@ export async function executeListDir(
        * 现在如实标一个 `unreadable`，其余条目照常返回。
        */
       try {
-        const s = await stat(join(target, name));
+        const child = join(target, name);
+        if (readScopeRefusal(ctx, child)) {
+          entries.push({ name, kind: "unreadable", reason: "TOOL_READ_SCOPE" });
+          continue;
+        }
+        const s = await stat(child);
         entries.push(
           s.isDirectory()
             ? // 【定】目录不返回 sizeBytes。

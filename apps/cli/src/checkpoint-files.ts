@@ -12,7 +12,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { checkReadAllowed } from "@workagent/tools-common";
 
-const ignored = new Set([".workagent", ".workagent-state", ".workagent-eval", ".git", "node_modules"]);
+const ignored = new Set([".workagent", ".workagent-state", ".workagent-eval", ".atlas", ".git", "node_modules"]);
 const hashPattern = /^[a-f0-9]{64}$/;
 const sensitiveName = /^(?:id_dsa|id_ecdsa|credentials\.json|\.pypirc|\.gitconfig)$|\.(?:pem|key|p12|pfx|jks|kdbx|sqlite3?|db)(?:-wal|-shm|-journal)?$/u;
 const secret = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{24}|gh[pousr]_[A-Za-z0-9]{32}|AKIA[A-Z0-9]{16})/u;

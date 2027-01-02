@@ -6,7 +6,7 @@ import {
   makeError, type PreparedAction, type ProducedArtifact, type ToolExecutionContext,
   type ToolExecutionOutcome, type ToolHandlerPort,
 } from "@workagent/harness-runtime";
-import { checkReadAllowed, isInsideWorkspace, openSingleLinkFile, readStableBytes, resolveToolPath, safeRealpath } from "@workagent/tools-common";
+import { checkReadAllowed, isInsideWorkspace, isProtectedFile, openSingleLinkFile, readStableBytes, resolveToolPath, safeRealpath } from "@workagent/tools-common";
 import { PoolClient, PoolError, type CloudSession, type EgressEcho, type EgressRequest } from "./client.js";
 import { DEFAULT_TIMEOUT_MS, isNasAction, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS, nasWorkdir, SANDBOX_WORKDIR } from "./definitions.js";
 import type { CloudShellEffectResolver } from "./resolver.js";
@@ -67,6 +67,8 @@ async function prepare(input: CloudShellInput, ctx: ToolExecutionContext): Promi
   if (!input.command.trim()) return refused("TOOL_CLOUD_EMPTY_COMMAND", "command 不能为空。");
   for (const path of input.outputs) {
     if (!target(ctx.workspaceRoot, path)) return refused("TOOL_PATH_ESCAPE", "输出必须是工作区内的相对路径。");
+    if (isProtectedFile(ctx.protectedFiles, resolveToolPath(ctx.workspaceRoot, path)))
+      return refused("PROTECTED_FILE", "云端输出不能替换专管文件。");
   }
   if (!validArtifactRole(input)) {
     return refused("TOOL_CLOUD_INVALID_ARTIFACT", "artifact_role 只能是 DELIVERABLE 或 INTERMEDIATE。");
@@ -126,6 +128,7 @@ async function saveOutput(ctx: ToolExecutionContext, rel: string, data: Uint8Arr
       const destination = diskKey(path);
       if (!declared || !destination || declared === destination) throw new Error("输出与声明的交付物路径冲突");
     }
+    if (isProtectedFile(ctx.protectedFiles, path)) throw new Error("云端输出不能替换专管文件");
     await rename(temp, path);
   } finally {
     await rm(temp, { force: true });

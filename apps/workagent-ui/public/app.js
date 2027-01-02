@@ -252,6 +252,7 @@ function renderService() {
    * 「此刻这台机器上没有闸门」，那不是一次性通知。
    */
   if (s.fullAccessWarning) box.appendChild(item("⚠️", s.fullAccessWarning, "warn"));
+  box.appendChild(item("文件读取", (s.readScope ?? "未记录") + "（不含 Shell、MCP）"));
   if (s.elevatedRunId) {
     const scope = commandScope();
     box.appendChild(item("本次临时自动批准一般操作，逐次人工确认仍生效", s.elevatedRunId, "warn"));
@@ -769,6 +770,16 @@ function renderView() {
 // ── 逐轮解剖
 
 function renderTurns(view, d) {
+  if (d.memoryDigests?.length) {
+    const sources = el("section", { class: "memory-digests" }, [el("h4", { text: "本次带入的记忆" })]);
+    for (const item of d.memoryDigests) {
+      sources.append(
+        el("p", { text: item.label + " · " + item.bytes + " 字节" }),
+        el("pre", { text: "SHA-256 " + item.contentHash }),
+      );
+    }
+    view.appendChild(sources);
+  }
   const table = el("table", {}, [
     el("thead", {}, [
       el("tr", {}, [
@@ -1256,6 +1267,7 @@ function renderBudget(view, d) {
    */
   const frozenPriv = d.spec.executionPrivilege;
   const currentPriv = S.service && S.service.executionPrivilege;
+  view.appendChild(el("p", { text: "文件工具读取范围（不含 Shell、MCP） " + (d.spec.readScope ?? "未记录") }));
   view.appendChild(el("h4", { text: "执行特权（随 RunSpec 冻结）" }));
   view.appendChild(
     el("p", {
@@ -2527,6 +2539,9 @@ function connectSSE(runId, since) {
     S.stream = "";
     scheduleRefresh();
   };
+  es.addEventListener("RunPaused", () => {
+    if (current()) scheduleRefresh();
+  });
   es.addEventListener("pending", (m) => {
     if (!current()) return;
     try {

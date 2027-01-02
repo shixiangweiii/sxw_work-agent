@@ -187,7 +187,8 @@ function scriptedTurns() {
       ],
     },
     { text: "盘点完成，清单与日志都已写好。", toolCalls: [] },
-  ];
+  // 脚本工具轮同样要满足保留推理块的端点契约。仅提供合成占位，实际调用仍使用供应商返回的原块。
+  ].map((turn) => turn.toolCalls.length ? { ...turn, reasoning: "脚本协议占位" } : turn);
 }
 
 async function runTrial(

@@ -50,7 +50,7 @@ export interface EffectScope {
    * 而这里要解析 —— inputs 要过读黑名单、outputs 要判边界。
    * 审批面要展示的是「哪些东西上云、跑什么、哪些东西回来、有没有网」。
    */
-  kind: "FILE" | "DIRECTORY" | "URL" | "PROCESS" | "EXTERNAL_TOOL" | "GUI" | "REMOTE_SANDBOX" | "EXTERNAL_ACCOUNT" | "NONE";
+  kind: "FILE" | "DIRECTORY" | "URL" | "PROCESS" | "EXTERNAL_TOOL" | "GUI" | "REMOTE_SANDBOX" | "EXTERNAL_ACCOUNT" | "MEMORY" | "NONE";
   /** 规范化语义对象，不以自由文本作为授权边界。 */
   value: string;
 }
@@ -73,6 +73,14 @@ export interface ResolvedEffect {
   dataMovement?: DataMovementDescriptor;
   /** 受信任解析器提供本次动作的完整确认内容，自动批准不满足此约束。 */
   humanApproval?: { summary: string; details: string[] };
+  /** 受信任解析器在请求审批前拒绝无效内容，不把不应展示的原文送进审批卡。 */
+  refusal?: RuntimeErrorRecord;
+  /** 受信解析器已核对当前状态，目标没有变化。仅 NONE 效果可以免派发。 */
+  unchanged?: true;
+  /** 受信解析器核对跨字段约束。安全诊断可直接反馈给模型，不发起无效审批。 */
+  invalidInput?: string;
+  /** 两种角色都可能触发重复操作。只有最终交付物产生按路径核对的交付义务。 */
+  declaredArtifact?: { path: string; role: "INTERMEDIATE" | "DELIVERABLE" };
   riskFacts: string[];
   digest: string;
 }
@@ -80,6 +88,8 @@ export interface ResolvedEffect {
 export interface DeclarativeScopeRule {
   /** JSON Pointer 指向输入里的目标字段。 */
   pointer: string;
+  /** 读改写动作会按旧内容计算新值或返回诊断，须同时满足文件读取范围。 */
+  readsTarget?: true;
   effectType: EffectType;
   scopeKind: EffectScope["kind"];
   reversibility: ResolvedEffect["reversibility"];
@@ -244,6 +254,8 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: JsonSchema;
+  /** 只读补登记失败时仍能确定目标文件，就保留可补齐的交付缺口。不会据此授权或执行。 */
+  registrationPathField?: string;
   effectResolution: EffectResolutionDescriptor;
   /** 必填（V05 §12.3）。 */
   redaction: RedactionDescriptor;

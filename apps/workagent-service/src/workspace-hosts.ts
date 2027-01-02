@@ -23,6 +23,7 @@ export interface WorkspaceHostsOptions {
    */
   approvalMode?: RunHostOptions["approvalMode"];
   executionPrivilege?: RunHostOptions["executionPrivilege"];
+  readScope?: RunHostOptions["readScope"];
   composeOverrides?: RunHostOptions["composeOverrides"];
   budgetOptions?: RunHostOptions["budgetOptions"];
   /**
@@ -175,6 +176,7 @@ export class WorkspaceHosts {
       budgetOptions: this.opts.budgetOptions,
       ...(this.opts.approvalMode ? { approvalMode: this.opts.approvalMode } : {}),
       ...(this.opts.executionPrivilege ? { executionPrivilege: this.opts.executionPrivilege } : {}),
+      readScope: this.opts.readScope,
       composeOverrides: {
         ...this.opts.composeOverrides,
         skillsCatalog: entry.realPath === this.bootstrapRealPath ? this.opts.composeOverrides?.skillsCatalog : undefined,

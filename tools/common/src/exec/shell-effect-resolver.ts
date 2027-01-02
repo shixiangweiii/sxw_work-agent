@@ -79,6 +79,12 @@ export class ShellEffectResolver implements TrustedEffectResolver {
 
     const effect: ResolvedEffect = {
       effectType: readOnly ? "READ" : "EXECUTE",
+      ...(typeof input.artifact_path === "string" && input.artifact_path.trim() && {
+        declaredArtifact: {
+          path: input.artifact_path.trim(),
+          role: input.artifact_role === "INTERMEDIATE" ? "INTERMEDIATE" : "DELIVERABLE",
+        },
+      }),
       operation: readOnly ? "shell.read" : "shell.exec",
       /**
        * `PROCESS` scope 的第一个消费者 —— 它从阶段 1 起就在

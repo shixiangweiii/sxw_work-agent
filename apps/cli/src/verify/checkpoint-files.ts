@@ -34,6 +34,7 @@ async function main() {
     for (const skip of [".workagent", ".git", "node_modules", ".workagent-state", ".workagent-eval"]) {
       writeFileSync(join(make("source/" + skip), ".env"), "不进入文件快照");
     }
+    writeFileSync(join(make("source/.atlas"), "MEMORY.md"), "分支不自动继承项目记忆");
     const script = join(root, "a.sh");
     writeFileSync(script, "echo ok\n", { mode: 0o755 });
     const data = Buffer.alloc(200_001, 0xff);
@@ -51,7 +52,7 @@ async function main() {
     const manifests = join(store, "manifests");
     const list = readdirSync(dest).sort();
     fact("两版清单 / 去重后对象 / 还原条目", [readdirSync(manifests).length, readdirSync(blobs).length, list]);
-    // 单行反例 C1：captureFiles 把 executable 固定为 false。
+    // 单行反例 C1：captureFiles 把 executable 固定为 false，或从 ignored 移除 .atlas。
     verdict(original === same && original !== later && readdirSync(blobs).length === 3 &&
       list.join() === "a.sh,copy.bin,empty,子目录" && readFileSync(script, "utf8") === "第二版" &&
       readFileSync(join(dest, "a.sh"), "utf8") === "echo ok\n" && readFileSync(join(dest, "子目录/raw.bin")).equals(data) &&

@@ -32,8 +32,8 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, normalize, relative } from "node:path";
+import { stat } from "node:fs/promises";
+import { isAbsolute, join, normalize } from "node:path";
 import type {
   ProducedArtifact,
   ToolDefinition,
@@ -43,6 +43,7 @@ import type {
 } from "@workagent/harness-runtime";
 import { asId, effectiveTimeoutMs, makeError } from "@workagent/harness-runtime";
 import { artifactKindOf } from "../artifact-checks/index.js";
+import { readArtifactFile } from "../mech/register-artifact.js";
 import { isInsideWorkspace, resolveToolPath } from "../fs/fs-common.js";
 import { SHELL_RESOLVER_REF } from "./shell-effect-resolver.js";
 import { SANDBOX_EXEC, buildSandboxProfile, isSandboxAvailable } from "./sandbox.js";
@@ -136,7 +137,7 @@ export const runShellDefinition: ToolDefinition = {
    *
    * 版本是冻结工具快照的显式身份之一；入参或执行语义变化就必须升版。
    */
-  version: "2.0.0",
+  version: "2.2.0",
   name: "run_shell",
   backgroundControl: "manage_process",
   defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
@@ -252,7 +253,8 @@ export const runShellDefinition: ToolDefinition = {
           "登记这个文件并按类型做结构检查（zip 的头尾结构完整、JSON 能解析、" +
           "图片等二进制的文件头与扩展名相符、登记内容与磁盘一致），" +
           "检查通过才会计入本次任务的交付物。**打包、导出、生成文件这类任务请填它** —— " +
-          "不填的话系统无法证明你交付的东西是好的，只能相信你的自述。" +
+          "只读核验已有文件请用 register_artifact 的 verify_only。不得为补登记重跑同步、发送等操作。" +
+          "已成功的命令后补任意角色的产物声明都可能要求逐次确认。" +
           "注意这些是**结构**检查，不解压也不解码 —— 内容对不对仍然由你负责。",
       },
       // 【定】取值写进 description，不写 `enum` —— `JsonSchemaProperty` 里没有那个字段，
@@ -351,6 +353,7 @@ interface ShellOutput {
 export async function executeRunShell(
   input: ShellInput,
   ctx: ToolExecutionContext,
+  operationDigest?: string,
 ): Promise<ToolExecutionOutcome> {
   // 两档都需要 Seatbelt。UNRESTRICTED 仍限制凭证文件读取。
   if (!isSandboxAvailable()) {
@@ -387,15 +390,24 @@ export async function executeRunShell(
   const output: ShellOutput = { stdout: "", stderr: "", stdoutBytes: 0, stderrBytes: 0, truncated: false };
   // 仅传说明，不把可能含凭证的命令正文复制进进度事件或进程列表。
   const description = input.description?.trim() || "本地命令";
+  // 放在作业闭包内。即使后续由进程工具收取结果，登记的也必须是原操作的身份。
+  const run = async (context: ToolExecutionContext) => {
+    const result = await runProcess(input, context, timeoutMs, output);
+    // 进程成功与产物取得是两个事实。路径写错时也不能自动重跑已经成功的命令。
+    if (operationDigest && result.ok && output.exitCode === 0 && !result.artifact) {
+      result.completionSignal = { kind: "COMPLETED_WITHOUT_ARTIFACT", detail: operationDigest };
+    }
+    return result;
+  };
   // 产物核验必须与发起它的 Action 配对。后台句柄只能在装配了管理工具的执行段中签发。
   if (ctx.jobs && !input.artifact_path?.trim()) {
     return ctx.jobs.start({
       description, timeoutMs,
       snapshot: () => ({ ...output }),
-      run: (signal, onProgress) => runProcess(input, { ...ctx, signal, onProgress }, timeoutMs, output),
+      run: (signal, onProgress) => run({ ...ctx, signal, onProgress }),
     }, yieldMs);
   }
-  return runProcess(input, ctx, timeoutMs, output);
+  return run(ctx);
 }
 
 async function runProcess(
@@ -456,6 +468,7 @@ async function runProcess(
 
   return await new Promise<ToolExecutionOutcome>((resolveOutcome) => {
     const profile = buildSandboxProfile({
+      protectedFiles: ctx.protectedFiles,
       workspaceRoot: ctx.workspaceRoot,
       tmpDir,
       allowNetwork,
@@ -720,13 +733,6 @@ async function runProcess(
         ok: true,
         // 成功覆盖旧文件也会带说明。核对声明和实际登记对象，不从说明文案推断。
         ...((signal || exitCode !== 0 || missing) && { goalEvidence: "NEGATIVE" as const }),
-        // 一份已登记的文件不能替另一份缺失的交付物过关。使用与登记时相同的路径口径。
-        ...(missing && input.artifact_role !== "INTERMEDIATE" && {
-          completionSignal: {
-            kind: "MISSING_DELIVERY" as const,
-            detail: relative(ctx.workspaceRoot, resolveToolPath(ctx.workspaceRoot, missing)),
-          },
-        }),
         output: JSON.stringify(body),
         /**
          * 【定】只要进程真的跑过，就是 APPLIED —— 哪怕退出码非零。
@@ -791,6 +797,7 @@ async function collectDeclaredArtifact(
   }
 
   let bytes: Buffer;
+  if (!pre) return { note: "无法确认声明文件的执行前状态，未登记，请先核实，勿为登记重跑命令。" };
   try {
     const info = await stat(abs);
     if (!info.isFile()) return { note: `声明的交付物 ${rel} 不是一个普通文件，未登记。` };
@@ -805,11 +812,19 @@ async function collectDeclaredArtifact(
      * 或者承认自己那条命令什么都没做。反过来（默默登记）没有任何东西会说话。
      */
     if (pre?.existed === true && pre.size === info.size && pre.mtimeMs === info.mtimeMs) {
+      // 只读命令可能只是在复核本次的已知文件。只有字节和已核验的同路径来源都一致才可复用。
+      const known = ctx.fileEvidence?.(rel);
+      if (known?.contentHash && role === "DELIVERABLE") {
+        const checked = await readArtifactFile(rel, ctx);
+        if (checked.contentHash === known.contentHash) return {
+          note: "已按本次写入证据复核同一版本，当前命令未重新生成文件。",
+          artifact: { logicalId: rel, path: rel, kind: artifactKindOf(rel), role, content: checked.content },
+        };
+      }
       return {
         note:
           `声明的交付物 ${rel} 在命令执行前就存在，且执行前后大小与修改时间完全没变 —— ` +
-          `这条命令没有产出它，未登记。要交付它就先真的生成一次；` +
-          `如果它确实是上一步产出的，请在产出它的那条命令上声明。`,
+          "这条命令没有产出它，未登记。请用 register_artifact 只读核实。缺少来源时如实说明，不要为登记重新执行命令或重写文件。",
       };
     }
     if (info.size > MAX_ARTIFACT_BYTES) {
@@ -819,7 +834,7 @@ async function collectDeclaredArtifact(
           `文件本身还在，只是这次没有产物级检查。`,
       };
     }
-    bytes = await readFile(abs);
+    bytes = (await readArtifactFile(rel, ctx)).content;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code ?? "未知错误";
     /**
@@ -867,9 +882,7 @@ interface PreSnapshot {
  * 执行**前**给声明的产物路径拍一张快照。
  *
  * 【定】任何失败都返回 `undefined`（＝「没拍到」），不抛也不猜。
- * 拍不到时 `collectDeclaredArtifact` 会退回到「只要文件在就登记」的老行为 ——
- * 那是**放松**的方向，所以这里的失败必须是可解释的：越界路径在下游还会
- * 被 `isInsideWorkspace` 拦一次，其余情形（权限、竞态）拍不到就是拍不到。
+ * 拍不到时不能把现存文件当成本次生成，交由回执明确告知。
  */
 async function snapshotForArtifact(
   artifactPath: string | undefined,

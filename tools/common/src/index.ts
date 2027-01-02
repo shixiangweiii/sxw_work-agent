@@ -37,7 +37,7 @@ import type {
   VerificationResult,
 } from "@workagent/harness-runtime";
 import { makeError } from "@workagent/harness-runtime";
-import { editFileSnapshot, executeEditFile, planEdit } from "./fs/edit-file.js";
+import { editEvidence, editFileSnapshot, executeEditFile, planEdit } from "./fs/edit-file.js";
 import { executeListDir, listDirSnapshot } from "./fs/list-dir.js";
 import { executeReadFile, readFileSnapshot } from "./fs/read-file.js";
 import { executeSearch, searchSnapshot } from "./fs/search.js";
@@ -47,6 +47,7 @@ import { executeNow, nowSnapshot } from "./time/now.js";
 import { executeFetchUrl, fetchUrlSnapshot } from "./net/fetch-url.js";
 import type { FetchTransport } from "./net/fetch-url.js";
 import { executeReadResource, readResourceSnapshot } from "./mech/read-resource.js";
+import { executeRegisterArtifact, registerArtifactSnapshot } from "./mech/register-artifact.js";
 import {
   executeMaterializeResource,
   materializeResourceSnapshot,
@@ -70,7 +71,7 @@ import { artifactKindOf } from "./artifact-checks/index.js";
 import type { ResourceStorePort } from "@workagent/harness-runtime";
 
 export {
-  cancelledError, classifyFsError, isInsideWorkspace, openSingleLinkFile, readStableBytes,
+  cancelledError, classifyFsError, isInsideWorkspace, isProtectedFile, openSingleLinkFile, readStableBytes,
   resolveToolPath, safeRealpath, writeBoundaryRefusal, type FileToolContext,
 } from "./fs/fs-common.js";
 export { checkReadAllowed, isReadDeniedPath } from "./fs/read-guard.js";
@@ -79,6 +80,7 @@ export { artifactKindOf, CommonArtifactChecker } from "./artifact-checks/index.j
 export { diskDeliveryCheck } from "./artifact-checks/recheck.js";
 export { fetchUrlSnapshot, executeFetchUrl, renderText, type FetchTransport } from "./net/fetch-url.js";
 export { readResourceSnapshot, executeReadResource } from "./mech/read-resource.js";
+export { ARTIFACT_RESOLVER_KEY, ArtifactEffectResolver, registerArtifactSnapshot } from "./mech/register-artifact.js";
 export { materializeResourceSnapshot, executeMaterializeResource } from "./mech/materialize-resource.js";
 export { runShellDefinition, runShellSnapshot, executeRunShell } from "./exec/run-shell.js";
 export { manageProcessDefinition, manageProcessSnapshot } from "./exec/manage-process.js";
@@ -92,6 +94,8 @@ export type { QuestionChannel } from "./mech/ask-user.js";
 export { declareUnmetSnapshot } from "./mech/declare-unmet.js";
 export { updatePlanSnapshot } from "./mech/update-plan.js";
 export { updateNotesSnapshot } from "./mech/update-notes.js";
+export { createMemoryStore, MemoryError, type MemoryOptions } from "./memory/store.js";
+export { memoryTools } from "./mech/update-memory.js";
 export { updateGoalSnapshot } from "./mech/update-goal.js";
 export { agentToolSnapshot, type SubagentChannel } from "./mech/subagents.js";
 export { attachmentSnapshot, AttachmentHandler, snapshotAttachment } from "./mech/attachment.js";
@@ -146,6 +150,7 @@ export const commonSceneTools: ToolSnapshot[] = [
  */
 export const commonMechanismTools: ToolSnapshot[] = [
   readResourceSnapshot,
+  registerArtifactSnapshot,
   materializeResourceSnapshot,
   requestHandoffSnapshot,
   /**
@@ -332,6 +337,7 @@ export class CommonToolHandler implements ToolHandlerPort {
               : { artifact_role: String(input["artifact_role"]) }),
           },
           ctx,
+          action.resolvedEffect?.effectType === "EXECUTE" ? action.resolvedEffect.digest : undefined,
         );
       case "manage_process":
         return executeManageProcess({
@@ -424,12 +430,20 @@ export class CommonToolHandler implements ToolHandlerPort {
           ctx,
           this.deps.resources,
         );
+      case "register_artifact":
+        return executeRegisterArtifact({
+          path: String(input["path"] ?? ""),
+          verify_only: input["verify_only"] as boolean | undefined,
+          source_hash: input["source_hash"] as string | undefined,
+          adopt_reason: input["adopt_reason"] as string | undefined,
+        }, action, ctx);
       case "edit_file":
         return executeEditFile(
           {
             path: String(input["path"] ?? ""),
             old_string: String(input["old_string"] ?? ""),
             new_string: String(input["new_string"] ?? ""),
+            ...(input["artifact_role"] === undefined ? {} : { artifact_role: String(input["artifact_role"]) }),
           },
           ctx,
         );
@@ -542,6 +556,9 @@ export class CommonVerifier implements VerificationPort {
       if (action.toolName === "write_file") {
         return { ...reached, ...writeEvidence({ path, content: input.content!, artifact_role: input.artifact_role }) };
       }
+      if (action.toolName === "edit_file") {
+        return { ...reached, ...editEvidence(path, now.content, pre.sha256, input.artifact_role) };
+      }
       if (action.toolName === "materialize_resource") {
         const role = input.artifact_role;
         if (role !== "DELIVERABLE" && role !== "INTERMEDIATE") return undefined;
@@ -569,6 +586,13 @@ export class CommonVerifier implements VerificationPort {
   ): Promise<VerificationResult> {
     const base = { id: `ver_${action.id}`, actionId: action.id, at: Date.now() };
 
+    if (action.toolName === "register_artifact") {
+      // 查询得到「没有本次产出证据」也是有效观察。对应交付缺口由同路径后续成功登记解除。
+      return {
+        ...base, mode: "NONE", required: true, status: outcome.ok ? "PASSED" : "FAILED",
+        detail: outcome.ok ? "已取得文件核验回执，实际交付以登记结果为准。" : "没有取得安全有效的文件核验回执。",
+      };
+    }
     if (!OBSERVED_TOOLS.has(action.toolName)) {
       return { ...base, mode: "NONE", required: false, status: "SKIPPED", detail: "该工具无需验证" };
     }
@@ -645,7 +669,7 @@ function isWriteFingerprint(value: unknown): value is FileFingerprint & { expect
 async function snapshotFile(
   action: PreparedAction, ctx: ToolExecutionContext,
 ): Promise<{ fingerprint: FileFingerprint; content?: Buffer } | undefined> {
-  if (!OBSERVED_TOOLS.has(action.toolName)) return undefined;
+  if (!OBSERVED_TOOLS.has(action.toolName) || action.resolvedEffect?.refusal) return undefined;
   const input = action.normalizedInput as Record<string, string> & { path: string };
   if (!input.path || ctx.signal.aborted) return undefined;
   if (action.toolName !== "materialize_resource" && textFileInputRefusal(input)) return undefined;

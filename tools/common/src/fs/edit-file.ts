@@ -26,6 +26,8 @@
  */
 
 import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
+import { artifactKindOf } from "../artifact-checks/index.js";
 import type { FileHandle } from "node:fs/promises";
 import type {
   ToolDefinition,
@@ -40,14 +42,14 @@ import {
 
 export const editFileDefinition: ToolDefinition = {
   id: asId("tool_edit_file"),
-  version: "1.2.0",
+  version: "1.4.0",
   name: "edit_file",
   description:
     "把文件里的一段文本替换成另一段。old_string 必须在文件中**恰好出现一次**，" +
     "否则不做任何修改并返回诊断（零匹配给出最接近的候选行，多重匹配给出全部命中行号）。" +
-    "路径必须落在 workspace 内。源文件必须是有效的 UTF-8 文本，编辑前后均不超过 32 MiB。" +
+    "路径须同时满足读取与写入范围。源文件必须是有效的 UTF-8 文本，编辑前后均不超过 32 MiB。" +
     "多带几行上下文让 old_string 唯一，比反复重试同一个短串有效得多；" +
-    "整份文件重写用 write_file，不要用本工具。",
+    "编辑前版本同时匹配最近核验和交付登记时自动续签。未声明覆盖写后请显式声明或用 register_artifact 补登记。",
   inputSchema: {
     type: "object",
     // 【定】显式严格：未声明的键丢弃。见 validateAndNormalize 的标准语义那段。
@@ -56,6 +58,7 @@ export const editFileDefinition: ToolDefinition = {
       path: { type: "string", description: "相对 workspace 根的文件路径" },
       old_string: { type: "string", description: "要被替换的原文，必须在文件中唯一出现" },
       new_string: { type: "string", description: "替换成的新文本。传空串表示删除那一段" },
+      artifact_role: { type: "string", description: "可显式声明 DELIVERABLE 或 INTERMEDIATE。仅补登记用 register_artifact。" },
     },
     required: ["path", "old_string", "new_string"],
   },
@@ -63,6 +66,7 @@ export const editFileDefinition: ToolDefinition = {
     kind: "DECLARATIVE",
     rule: {
       pointer: "/path",
+      readsTarget: true,
       effectType: "WRITE",
       scopeKind: "FILE",
       // 旧内容被新内容盖掉，找不回来 —— 与覆盖写同档。
@@ -97,13 +101,28 @@ export function planEdit(bytes: Buffer, oldText: string, newText: string) {
   return { original, hits, updated: original.slice(0, at) + newText + original.slice(at + oldText.length) };
 }
 
-type EditInput = { path: string; old_string: string; new_string: string };
+type EditInput = { path: string; old_string: string; new_string: string; artifact_role?: string };
+
+/** 正常编辑与恢复观察共用。相同字节的空操作不能把旧文件变成本次交付物。 */
+export function editEvidence(path: string, content: string | Buffer, beforeHash: string, role?: string) {
+  if (role !== undefined && role !== "DELIVERABLE" && role !== "INTERMEDIATE") return {};
+  if (role && beforeHash === createHash("sha256").update(content).digest("hex")) return {};
+  return { fileRevision: { path, kind: artifactKindOf(path), content, beforeHash, role } } satisfies Pick<ToolExecutionOutcome, "fileRevision">;
+}
 
 export async function executeEditFile(
   input: EditInput,
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionOutcome> {
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
+  const role = input.artifact_role;
+  if (role !== undefined && (role !== "DELIVERABLE" && role !== "INTERMEDIATE" || input.old_string === input.new_string)) {
+    return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: makeError({
+      code: "TOOL_EDIT_ARTIFACT_INVALID", source: "TOOL_INPUT", category: "VALIDATION",
+      retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NO_EFFECT",
+      safeMessage: "artifact_role 仅允许 DELIVERABLE 或 INTERMEDIATE，且须实际修改内容。只需补登记请用 register_artifact。",
+    }) };
+  }
 
   // 【定】与另外三个写工具共用同一份判定（见 `writeBoundaryRefusal`）。
   const refusal = textFileInputRefusal(input) ?? writeBoundaryRefusal(ctx, target, "编辑", input.path);
@@ -218,6 +237,7 @@ async function applyEdit(
         bytesAfter,
       }),
       sideEffectState: "APPLIED",
+      ...editEvidence(input.path, updated, createHash("sha256").update(bytes).digest("hex"), input.artifact_role),
     };
   } catch (err) {
     return {

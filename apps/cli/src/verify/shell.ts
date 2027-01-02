@@ -105,6 +105,7 @@ function policyFor(command: string, allowNetwork = false) {
       action,
       approvalPolicy: TRUSTED_PERSONAL,
       executionPrivilege: "SANDBOXED",
+      readScope: "host",
     }).decision,
   };
 }

@@ -21,6 +21,11 @@ node_modules
 # 跨 workspace 的注册表与 MCP 启动配置，不是源码。
 .workagent-state
 
+# 本地项目记忆、持久写锁及异常中断的临时文件。
+.atlas/MEMORY.md
+.atlas/MEMORY.md.tmp-*
+*.[mM][dD].memory-lock*
+
 # eval:suite 的 trial artifact（trace / manifest / report.json）。
 # 是证据不是源码 —— 要留档请显式复制到 评测/ 下。
 .workagent-eval

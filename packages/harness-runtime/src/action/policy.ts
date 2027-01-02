@@ -18,7 +18,7 @@
  */
 
 import type { PreparedAction } from "../types/tool.js";
-import type { ApprovalPolicySnapshot, ExecutionPrivilege } from "../types/run.js";
+import type { ApprovalPolicySnapshot, ExecutionPrivilege, ReadScope } from "../types/run.js";
 import { makeError, type RuntimeErrorRecord } from "../types/error.js";
 
 export type PolicyVerdict =
@@ -37,20 +37,23 @@ export interface PolicyInput {
    * 相反的裁决，而盘上看不出来（§18.3 那两维闸门是同一条理由）。
    */
   executionPrivilege: ExecutionPrivilege;
+  readScope: ReadScope;
 }
 
 export function evaluatePolicy(input: PolicyInput): PolicyVerdict {
   const { action, approvalPolicy, executionPrivilege } = input;
   const effect = action.resolvedEffect;
+  if (effect.refusal) return { decision: "DENY", error: effect.refusal };
 
   /**
-   * ── 决 3（阶段 3）：workspace 边界对「写」保留，对「读」放开 ──────────
+   * 默认 host 保留办公跨目录读取。workspace 只限制显式的文件/目录读取，
+   * 不从自由文本推测进程命令、第三方服务器会读哪些路径。
    *
    * 【定】越界**写**一律拒绝，不给审批机会。
    * Workspace 外写入必须由新的明确授权覆盖，而不是由一次性审批放行 ——
    * 否则「授权边界」就变成了「每次问一下」。
    *
-   * 【定】越界**读**放行。阶段 1–2 一律拒绝，代价是 Agent 的射程被锁死在
+   * host 档越界读放行。阶段 1–2 一律拒绝，代价是 Agent 的射程被锁死在
    * 一个空目录里 —— 办公场景要读的文档、代码场景要读的仓库，
    * 天然不在 `.workagent-workspace/` 下面。
    *
@@ -65,6 +68,19 @@ export function evaluatePolicy(input: PolicyInput): PolicyVerdict {
    *
    * 【定】改这一段之前先确认那三条还在。少了任何一条，这里就该改回一律拒绝。
    */
+  if (input.readScope === "workspace" &&
+      (effect.effectType === "READ" || effect.riskFacts.includes("READS_TARGET")) &&
+      (effect.scope.kind === "FILE" || effect.scope.kind === "DIRECTORY") &&
+      effect.riskFacts.includes("OUTSIDE_WORKSPACE")) {
+    return {
+      decision: "DENY",
+      error: makeError({
+        code: "POLICY_READ_SCOPE", source: "POLICY", category: "AUTHORIZATION",
+        retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NOT_STARTED",
+        safeMessage: "当前文件工具仅可读取工作区内路径。请改用工作区内材料，缺件时向用户说明。",
+      }),
+    };
+  }
   const mutates =
     effect.effectType === "WRITE" ||
     effect.effectType === "DELETE" ||
@@ -105,7 +121,6 @@ export function evaluatePolicy(input: PolicyInput): PolicyVerdict {
           sideEffectState: "NOT_STARTED",
           safeMessage:
             `写入目标 "${effect.scope.value}" 落在 workspace 授权范围之外，拒绝执行。` +
-            `读操作可以越界，写不行 —— 读错文件是信息问题，写错文件是不可逆损失。` +
             `扩大写入范围需要新的明确授权，不能通过单次审批放行。`,
         }),
       };

@@ -84,6 +84,7 @@ function Tool({ tool }: { tool: UiToolActivity }) {
       {tool.dataMovement && <p className="rv-warning">数据外发至 {tool.dataMovement.destination} · {tool.dataMovement.scope}</p>}
       {tool.resumeBranch && <p>恢复 · {tool.resumeBranch.branch} · {tool.resumeBranch.hasPreFingerprint ? "有" : "无"}执行前指纹</p>}
       {tool.progress.map((message, i) => <p key={i}>{message}</p>)}
+      {tool.inputHidden && <p className="rv-muted">{tool.inputHidden}</p>}
       {tool.input !== undefined && <pre>{JSON.stringify(tool.input, null, 2)}</pre>}
       {tool.result !== undefined && <pre className={tool.resultIsError ? "rv-danger" : ""}>{tool.result}</pre>}
       {tool.jobCloseout && <>
@@ -391,6 +392,7 @@ export function RunDrawer({ detail, onClose, inspect, executionPrivilege }: Draw
             <dt>执行权限</dt><dd className={spec.executionPrivilege === "UNRESTRICTED" ? "rv-warning" : ""}>
               {spec.executionPrivilege === "UNRESTRICTED" ? "无沙箱" : "沙箱内"}
             </dd>
+            <dt>文件工具读取</dt><dd>{spec.readScope ?? "未记录"}（不含 Shell、MCP）</dd>
           </dl>
           {executionPrivilege && executionPrivilege !== spec.executionPrivilege &&
             <p className="rv-warning">当前服务权限为 {executionPrivilege}，与这次执行不同。</p>}
@@ -403,6 +405,16 @@ export function RunDrawer({ detail, onClose, inspect, executionPrivilege }: Draw
           <h3>产物 · {detail.artifacts.length}</h3>
           <Artifacts all detail={detail} />
         </section>}
+        {!!detail.memoryDigests?.length && <section data-testid="run-memory">
+          <h3>本次带入的记忆 · {detail.memoryDigests.length}</h3>
+          {detail.memoryDigests.map((item) => <details className="rv-memory-source" key={item.scope}>
+            <summary><ChevronRight size={14} className="rv-caret" />
+              <span title={item.label}>{item.label}</span>
+              <span>{item.bytes} 字节</span>
+            </summary>
+            <pre>SHA-256 {item.contentHash}</pre>
+          </details>)}
+        </section>}
         {(history.length > 0 || historyOmitted > 0) && <section>
           <h3>带入本次的对话 · {history.length}</h3>
           {historyOmitted > 0 && <p className="rv-warning">更早的 {historyOmitted} 次执行未带入。</p>}
@@ -412,6 +424,9 @@ export function RunDrawer({ detail, onClose, inspect, executionPrivilege }: Draw
               {entry.truncated && <span className="rv-warning">已截断</span>}
             </summary>
             <p>{entry.user.join("\n")}</p>
+            {entry.outcomeKind && entry.outcomeKind !== "SUCCESS" &&
+              <p className="rv-warning">上次未全部完成 · {entry.outcomeKind}</p>}
+            {entry.incompleteItems?.map((item, i) => <p key={i}>未完成 · {item}</p>)}
             {entry.reply && <p>{entry.reply}</p>}
             {entry.progress && <p>{entry.progress}</p>}
             {entry.artifacts.length > 0 && <p>产物 · {entry.artifacts.join("、")}</p>}

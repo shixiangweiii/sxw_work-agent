@@ -1,6 +1,6 @@
 /** CLI 和 Web 共享审批判定。执行权限在启动时设置，逐次人工确认优先于通用自动批准。 */
 import { resolve } from "node:path";
-import type { BudgetAxis, ExecutionPrivilege, PreparedAction } from "@workagent/harness-runtime";
+import type { BudgetAxis, ExecutionPrivilege, PreparedAction, ReadScope } from "@workagent/harness-runtime";
 import { isInsideWorkspace } from "@workagent/tools-common";
 import { isNasAction, isProvablyContained } from "@workagent/tools-cloud-sandbox";
 
@@ -68,7 +68,7 @@ export function parseBudgetFlags(argv: readonly string[]): Record<string, string
   return out;
 }
 
-export function describeModes(approval: ApprovalMode, privilege: ExecutionPrivilege): string {
+export function describeModes(approval: ApprovalMode, privilege: ExecutionPrivilege, readScope: ReadScope): string {
   const a =
     approval === "AUTO"
       ? "AUTO：自动批准一般操作，逐次人工确认仍生效"
@@ -79,7 +79,7 @@ export function describeModes(approval: ApprovalMode, privilege: ExecutionPrivil
     privilege === "UNRESTRICTED"
       ? "UNRESTRICTED：run_shell 可写工作区外并联网，仍保留凭证读取限制"
       : "SANDBOXED：run_shell 只能写 workspace 与本次调用的 $TMPDIR；越界写直接拒绝";
-  return `审批 ${a}｜执行 ${s}`;
+  return `审批 ${a}｜执行 ${s}｜本地文件工具读取 ${readScope}（不含 Shell、MCP）`;
 }
 
 export function fullAccessWarning(

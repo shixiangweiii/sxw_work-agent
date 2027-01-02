@@ -74,8 +74,12 @@ export type ModelContent =
       isError: boolean;
       /** 由决策人事实产生，不信任工具自行声称的拒绝原因。 */
       deniedByHuman?: true;
-      /** 未获授权和明确的人工拒绝分别记录，均不能由工具正文伪造。 */
+      /** 已在解析阶段确认无需执行。恢复时没有需要追认的写入。 */
+      unchanged?: true;
+      /** 已请求审批但未取得决定，不能归因为策略拒绝或真人否决。 */
       approvalMissing?: true;
+      /** 执行前被 Policy 拦截，没有投递给工具。只信任批结算写入的事实。 */
+      policyDenied?: true;
       /** 本次调用已配对，后台工作仍未交付结果。 */
       stillWaiting?: true;
       /** 仅由 Runtime 写入，保留脱敏后的完整计划。正文可能已被批量外置成 stub。 */
@@ -112,6 +116,7 @@ export interface ContextItem {
 export interface ContextFrame {
   modelParameters?: import("./run.js").ModelConfigurationSnapshot["parameters"];
   skills?: SkillUsage;
+  memoryDigests?: import("./run.js").MemoryDigest[];
   /** 一次性收尾请求。协议层省略全部工具，Runtime 仍在执行前拒绝任何工具块。 */
   summaryOnly?: boolean;
   id: ContextFrameId;

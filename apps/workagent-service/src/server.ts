@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { BudgetDecisionConflict, RecoveryDecisionConflict, type BudgetDecision } from "@workagent/harness-runtime";
 import { parseExecution, type NewRunBudget } from "../../cli/src/execution-budgets.js";
 import { parseApprovalMode } from "../../cli/src/execution-policy.js";
+import { MemoryError } from "@workagent/tools-common";
 import { GoalInputError, isGoalCommand, ResumeToolsetMismatchError, SkillSelectionError } from "../../cli/src/compose.js";
 import { workspaceStorage } from "../../cli/src/paths.js";
 import { type EndpointChoice } from "../../cli/src/endpoints.js";
@@ -88,6 +89,7 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
     registryFile: opts.registryFile ?? join(opts.workspaceRoot, ".workagent", "workspaces.json"),
     ...(opts.approvalMode ? { approvalMode: opts.approvalMode } : {}),
     ...(opts.executionPrivilege ? { executionPrivilege: opts.executionPrivilege } : {}),
+    readScope: opts.readScope,
     ...(opts.composeOverrides ? { composeOverrides: opts.composeOverrides } : {}),
     bootstrap: {
       path: opts.workspaceRoot,
@@ -115,7 +117,8 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
       // 【定】错误原文交给界面，不翻译成某个状态码之外的语义（决 6）。
       const conflict = err instanceof ResumeToolsetMismatchError || err instanceof ConversationConflict ||
         err instanceof BudgetDecisionConflict || err instanceof RecoveryDecisionConflict;
-      const invalid = err instanceof InvalidCommand || err instanceof SkillSelectionError || err instanceof GoalInputError;
+      const invalid = err instanceof InvalidCommand || err instanceof SkillSelectionError ||
+        err instanceof GoalInputError || err instanceof MemoryError;
       sendJson(res, conflict ? 409 : invalid ? 400 : 500, { error: (err as Error).message });
     });
   });
@@ -649,7 +652,9 @@ function streamEvents(
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
-    unsubscribe = host.subscribe(runId, since, (e) => write(`id: ${e.sequence}\ndata: ${JSON.stringify(e)}\n\n`), tail);
+    // 暂停提示不占用序号，Last-Event-ID 继续指向最后一条 Runtime 事件。
+    unsubscribe = host.subscribe(runId, since, (e) => write(`id: ${e.sequence}\ndata: ${JSON.stringify(e)}\n\n`), tail,
+      (notice) => write(`event: RunPaused\ndata: ${JSON.stringify(notice)}\n\n`));
     // subscribe 会同步回放历史，写失败可能发生在取得退订函数之前。
     if (closed) return unsubscribe();
     const pending = () => write(`event: pending\ndata: ${JSON.stringify(host.pending(runId))}\n\n`);

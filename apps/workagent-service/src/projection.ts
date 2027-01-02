@@ -130,7 +130,9 @@ export function projectTimeline(input: ProjectionInput): UiTranscriptEntry[] {
         if (c.type !== "tool_call") continue;
         const a = touch(c.toolCallId, seq, e.createdAt, "TRANSCRIPT");
         a.toolName = c.name;
-        a.input = c.input;
+        // 入参先于校验入库。即使调用被拒或 Trace 缺失，也不得把整份记忆复制到时间线。
+        if (c.name === "update_memory") a.inputHidden = "已隐藏记忆修订参数，可在调用审计中核对。";
+        else a.input = c.input;
         a.turn = m.turn;
         // 入参来自 transcript —— 证据等级比事件流高一档，如实标注。
         a.source = { track: "TRANSCRIPT", sequence: seq };

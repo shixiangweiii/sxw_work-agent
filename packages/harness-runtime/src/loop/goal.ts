@@ -1,5 +1,6 @@
 /** 目标只约束自然收尾。永远不解析模型正文来获得操作权限或完成信号。 */
 import type { ModelContent } from "../types/context.js";
+import { deliveryGaps } from "../verification/settle-outcome.js";
 import type { ToolRegistry } from "../tool-runtime/index.js";
 import type {
   ArtifactCheckFact, CompletionSignalFact, GoalCheckpoint, GoalReceipt, GoalSnapshot, GoalStep, ResumableRunFacts, RunSpec, RunStatus,
@@ -85,7 +86,7 @@ export function goalAfterResults(
   const goal: GoalCheckpoint = { ...prior, report: undefined };
   for (const [index, result] of results.entries()) {
     if (result.type !== "tool_result") continue;
-    if (result.deniedByHuman || result.approvalMissing) {
+    if (result.deniedByHuman || result.approvalMissing || result.policyDenied) {
       goal.denied = { turn, byHuman: !!result.deniedByHuman || (goal.denied?.turn === turn && goal.denied.byHuman) };
     }
     if (result.isError || result.goalEvidence === "NEGATIVE") {
@@ -124,11 +125,7 @@ export function goalAfterResults(
 }
 
 export function hasMissingDelivery(signals: CompletionSignalFact[], checks: ArtifactCheckFact[]): boolean {
-  if (!signals.length) return false;
-  const delivered = new Map(checks.filter((check) => check.role === "DELIVERABLE" && check.ok)
-    .map((check) => [check.logicalId, check.at]));
-  return signals.some((signal) => (signal.kind === "UNDECLARED_FILE_WRITE" && !delivered.size) ||
-    (signal.kind === "MISSING_DELIVERY" && (delivered.get(signal.detail) ?? -Infinity) < signal.at));
+  return signals.length > 0 && deliveryGaps(signals, checks).length > 0;
 }
 
 interface StopCheck {
@@ -148,7 +145,7 @@ export function reviewGoal(goal: GoalCheckpoint, check: StopCheck): GoalCheckpoi
   const gaps: string[] = [];
   if (check.jobs) gaps.push(`有 ${check.jobs} 个后台作业未收取，请检查并收取结果`);
   if (check.delegationGaps) gaps.push("有子任务未收取或有待处理的缺口，请核实并处理");
-  if (check.missingDelivery) gaps.push("仍有交付物未登记，请逐项核实文件并补交缺失的版本");
+  if (check.missingDelivery) gaps.push("仍有交付物未登记，请先只读核实来源。不得为补登记重跑副作用，无法核实请说明阻碍");
   const open = goal.steps?.filter(({ status }) => status !== "completed").length;
   if (open) gaps.push(`计划还有 ${open} 项未完成，请执行或根据事实调整计划`);
   if (goal.failedTurn && goal.failedTurn >= (goal.observationTurn ?? 0)) {

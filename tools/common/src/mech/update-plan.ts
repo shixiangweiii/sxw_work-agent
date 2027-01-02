@@ -13,7 +13,7 @@ export const updatePlanDefinition: ToolDefinition = {
   description:
     "多步任务开始或步骤、约束发生变化时，保存一份完整计划。每次替换上一份，压缩与续跑后仍可读取。" +
     "按状态分组，每行一个步骤，至少一项，空组省略。记录实际进展，无变化时不要重复提交。" +
-    "计划不代替批准和结果核验。用户要求未满足时仍须调 declare_unmet。",
+    "只列实质工作和核验，不把提交验收申请列为步骤。计划不代替批准和结果核验。",
   inputSchema: {
     type: "object",
     additionalProperties: false,

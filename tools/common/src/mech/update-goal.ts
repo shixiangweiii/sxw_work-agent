@@ -11,7 +11,7 @@ const updateGoalDefinition: ToolDefinition = {
   version: "2.0.0",
   name: "update_goal",
   description:
-    "对照用户原目标和后续要求，单独调用本工具提交验收申请。complete 需逐项给出已核实的证据和对应回执编号，" +
+    "对照用户原目标和后续要求，单独提交验收申请。complete 前若有计划，先核实并将各步更新为 completed，验收申请本身不列入计划。逐项给出已核实的证据和对应回执编号。" +
     "blocked 仅用于确实无法继续时请求暂停，写清尝试、缺口和解除条件。收到回执后下一轮给出总结。" +
     "这条回执仅确认收到申请，系统会在收尾时检查。",
   inputSchema: {

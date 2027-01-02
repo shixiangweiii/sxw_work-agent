@@ -26,7 +26,7 @@ import type { EndpointCapabilityProfile } from "../types/endpoint.js";
 import type { RuntimeErrorRecord } from "../types/error.js";
 import type { RunEvent } from "../types/event.js";
 import type { ContextMessage, TranscriptEntry } from "../types/transcript.js";
-import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, ModelUsage, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
+import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, ModelUsage, ReadScope, ResumableRunFacts, RunSpec, RunStatus } from "../types/run.js";
 import type {
   EffectResolutionDescriptor,
   ExecutionAttempt,
@@ -294,6 +294,10 @@ export interface ToolJobs {
 }
 
 export interface ToolExecutionContext {
+  /** 仅查本 Run 确认过的同一路径。读到文件本身不能产生写入证据。 */
+  fileEvidence?: (path: string) => { contentHash?: string; deliveryHash?: string };
+  /** 由宿主装配的专管文件。通用文件工具和本地进程不能代替专用审批路径写入。 */
+  protectedFiles?: readonly string[];
   jobs?: ToolJobs;
   /** 可分页工具在生成结果前按此收紧页面，避免读取外置结果又产生一层外置。 */
   inlineResultLimitTokens?: number;
@@ -328,9 +332,12 @@ export interface ToolExecutionContext {
    * 沙箱怎么落地是 `tools/common/src/exec/` 的事，边界 grep 第 7 条守着。
    */
   executionPrivilege: ExecutionPrivilege;
+  readScope?: ReadScope;
 }
 
 export interface ToolExecutionOutcome {
+  /** 显式报告局部修订，独立回读成功后才允许继承已有交付。 */
+  fileRevision?: FileRevision;
   /** 独立于 ok 和副作用。非零退出等有效反馈不意味着用户目标已经通过核实。 */
   goalEvidence?: GoalEvidence;
   /** 本轮只是查询，后台工作还在执行。同批后项可继续。 */
@@ -387,8 +394,10 @@ export interface ToolExecutionOutcome {
 
 export interface CompletionSignal {
   kind: CompletionSignalFact["kind"];
+  contentHash?: string;
   /**
    * UNDECLARED_FILE_WRITE / MISSING_DELIVERY：workspace 内的相对路径；HUMAN_STEP_*：请求里写的「做完是什么样」；
+   * COMPLETED_WITHOUT_ARTIFACT：已完成操作的效果摘要，不保存原始参数。
    * MODEL_DECLARED_UNMET：模型引用的那句用户要求（ADR-0019 C）。
    */
   detail: string;
@@ -415,8 +424,19 @@ export interface CompletionSignal {
  */
 export type ArtifactContent = string | Uint8Array;
 
+/** 修订字节只用于本次核验，不能进入回执、摘要事实或 Trace。 */
+export interface FileRevision {
+  path: string;
+  kind: string;
+  beforeHash: string;
+  content: ArtifactContent;
+  role?: ArtifactRole;
+}
+
 /** 工具产出的交付物。Runtime 拿它去 `ArtifactStorePort.register()`。 */
 export interface ProducedArtifact {
+  /** 需要把实际登记版本和检查结果一并反馈给模型。 */
+  reportRegistration?: boolean;
   /** 逻辑身份，通常就是 workspace 内的相对路径。同一个 logicalId 形成版本链。 */
   logicalId: string;
   role: ArtifactRole;
@@ -556,6 +576,7 @@ export interface VerificationPort {
 
 /** 仅在确认目标达成后，工具可重建与正常执行相同的产物和完成信号。 */
 export interface ObservedEffect {
+  fileRevision?: FileRevision;
   /** 本次调用可因明确声明交付目标而增加核验义务，不能降低工具原有要求。 */
   requiredForSuccess?: boolean;
   /** null 表示已观察到冲突，既不能认领为成功，也不能断言原操作未发生。 */

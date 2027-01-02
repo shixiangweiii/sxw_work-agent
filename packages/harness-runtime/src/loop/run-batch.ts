@@ -91,6 +91,7 @@ export async function* executeRunBatch(
   const now = () => ports.clock.now();
   let sequence = ctx.lastSequence;
   const batch = executeBatch(calls, {
+    priorEvidence: evidence,
     jobs: ctx.jobs, reapprove: ctx.reapprove, runId, invocationId, registry, signal, approvalDecider, workspaceRoot, now,
     skillSnapshots: agentSpec.skillSnapshots,
     activeSkills: agentSpec.skillSnapshots?.length
@@ -99,6 +100,7 @@ export async function* executeRunBatch(
     verification: ports.verification, ids: ports.ids,
     approvalPolicy: agentSpec.approvalPolicy, timezone: agentSpec.timezone,
     executionPrivilege: executionPrivilegeOf(agentSpec),
+    readScope: agentSpec.readScope,
     // 指纹和回执都必须先于本次调用的配对消息持久化。
     recordSettlement: async (call, outcome, halt) => {
       const result = outcome.results[0];

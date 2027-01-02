@@ -59,7 +59,7 @@ function registryMutex(path: string) {
   try {
     return acquireMutex(path, 500);
   } catch (error) {
-    if (sqliteCode(error) !== 26 || !path.endsWith(".mutex")) throw error;
+    if (sqliteCode(error) !== 26 || !(path.endsWith(".mutex") || /\.md\.memory-lock$/iu.test(path))) throw error;
     // 仅处理无业务数据的独立锁文件。串行复查，防止并发修复者移走刚建好的有效锁。
     using repair = acquireMutex(path + ".repair", 500);
     if (!repair) return;

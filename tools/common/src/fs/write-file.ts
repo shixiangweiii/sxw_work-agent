@@ -23,7 +23,7 @@
  * 而别名表是永久负担。
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type {
@@ -40,7 +40,7 @@ import {
 
 export const writeFileDefinition: ToolDefinition = {
   id: asId("tool_write_file"),
-  version: "1.3.0",
+  version: "1.4.0",
   name: "write_file",
   // 1.1.0：`kindOf` 改为共享的 `artifactKindOf`，`.png` 这类扩展名从
   // `text` 变成 `binary` —— **跑的检查器变了**，是语义变化。
@@ -56,7 +56,7 @@ export const writeFileDefinition: ToolDefinition = {
     'artifact_role 用来声明这份文件是本次任务的产物："DELIVERABLE" 表示它就是要交付的东西，' +
     '"INTERMEDIATE" 表示是中间产物。声明之后系统会对它做完整性检查（JSON 能否解析等）。' +
     "任务要你产出的那个文件，写最终版时一定要传 artifact_role: \"DELIVERABLE\" —— " +
-    "不传的话系统既不检查它，也不把它算作这次任务的交付。草稿和临时文件不要声明。",
+    "漏声明时用 register_artifact 对已核验的同版本补登记，不要重写。草稿和临时文件不要声明。",
   inputSchema: {
     type: "object",
     // 【定】显式严格：未声明的键丢弃。见 validateAndNormalize 的标准语义那段。
@@ -170,7 +170,9 @@ export function writeEvidence(
 ): Pick<ToolExecutionOutcome, "artifact" | "completionSignal"> {
   const { path, content, artifact_role: role } = input;
   if (role !== "DELIVERABLE" && role !== "INTERMEDIATE") {
-    return { completionSignal: { kind: "UNDECLARED_FILE_WRITE", detail: path } };
+    return { completionSignal: {
+      kind: "UNDECLARED_FILE_WRITE", detail: path, contentHash: createHash("sha256").update(content).digest("hex"),
+    } };
   }
   return { artifact: { logicalId: path, path, role, kind: artifactKindOf(path), content } };
 }

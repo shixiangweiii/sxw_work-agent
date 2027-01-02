@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, resolve, sep } from "node:path";
-import { canonicalWorkspacePath, type ArtifactRecord } from "@workagent/harness-runtime";
+import { canonicalWorkspacePath, fileLogicalId, type ArtifactRecord } from "@workagent/harness-runtime";
 import { openSingleLinkFile } from "../fs/fs-common.js";
 
 /** 仅从磁盘读取，不接触先前登记时的内存副本。拒绝目录换链、尾部链接和特殊文件。 */
@@ -13,7 +13,7 @@ export function diskDeliveryCheck(workspaceRoot: string) {
   const root = canonicalWorkspacePath(workspaceRoot);
   return async (record: ArtifactRecord): Promise<boolean> => {
     if (!record.path || isAbsolute(record.path)) return false;
-    const path = resolve(root, record.path);
+    const path = resolve(root, fileLogicalId(root, record.path));
     if (!path.startsWith(root + sep) || await realpath(workspaceRoot) !== root || await realpath(path) !== path) return false;
     const before = await lstat(path, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || Number(before.size) !== record.sizeBytes) return false;

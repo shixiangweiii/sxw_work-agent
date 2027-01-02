@@ -12,12 +12,16 @@ const end = { toolCalls: [], text: "正常完成" };
 const read = (id: string) => ({ name: "read_file", toolCallId: id, input: { path: id + ".txt" } });
 const list = (id: string) => ({ name: "list_dir", toolCallId: id, input: { path: "." } });
 const write = { name: "write_file", toolCallId: "write", input: { path: "output.txt", content: "禁止写入" } };
+const outside = (id: string) => ({ ...write, toolCallId: id, input: { ...write.input, path: "../" + id + ".txt" } });
 const note = "改为核对第四列";
 const stream = { toolCalls: [], text: "未提交的半句" };
 const scripts: Record<string, ScriptedTurn[]> = {
   failed: ["a", "b", "c"].map((id) => ({ toolCalls: [read(id)] })),
   cycle: ["a", "b", "c"].map((id) => ({ toolCalls: [list(id)] })),
   twice: [{ toolCalls: [read("a"), list("b")] }],
+  policy: [{ toolCalls: [outside("p1")] }, { toolCalls: [outside("p2")] },
+    { toolCalls: [outside("p3"), { name: "edit_file", toolCallId: "p4",
+      input: { path: "../p4.txt", old_string: "原文", new_string: "未授权" } }] }],
   denied: [{ toolCalls: [write] }], approved: [{ toolCalls: [write] }],
   answer: [{ toolCalls: [{ name: "ask_user", toolCallId: "q", input: { question: "按哪列？", options: "第三列\n第四列" } }] }],
   stream: [stream], limited: [stream], steer: [stream],
@@ -45,10 +49,11 @@ async function worker(root: string, key: string, retry: boolean) {
   if (key === "limited") spec.budgets.maxModelCalls = 1;
   const events = retry ? env.runtime.resume((await env.runtime.list())[0]!.runId) : env.runtime.start(spec);
   const target = retry ? "ResumeUnpairedToolUse" : key === "terminal" ? "LoopTerminated"
+    : key === "policy" ? "ActionRejected"
     : key === "answer" ? "InteractionCompleted"
     : ["denied", "approved"].includes(key) ? "ApprovalDecided" : ["stream", "limited", "steer"].includes(key)
       ? "ModelStreamDelta" : "ActionBatchPlanned";
-  let remaining = retry ? 2 : ["failed", "cycle"].includes(key) ? 3 : 1;
+  let remaining = retry ? 2 : key === "policy" ? 4 : ["failed", "cycle"].includes(key) ? 3 : 1;
   for await (const e of events) {
     if (e.type !== target || --remaining) continue;
     if (key === "steer" && !env.runtime.interject(e.runId, note)) throw new Error("插话未入队");
@@ -66,7 +71,7 @@ async function drive(events: AsyncGenerator<RunEvent, StartResult>) {
 async function exercise(dir: string, key: string, crash = true) {
   const root = join(dir, key + (crash ? "-killed" : "-control"));
   mkdirSync(root);
-  for (let i = 0; crash && i < (key === "twice" ? 2 : 1); i++) {
+  for (let i = 0; crash && i < (key === "twice" || key === "policy" ? 2 : 1); i++) {
     const p = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, "--worker", root, key, String(i)],
       { encoding: "utf8", timeout: 20_000 });
     if (p.signal !== "SIGKILL") throw new Error(key + " 未到达故障点 " + p.stderr);
@@ -145,5 +150,16 @@ if (process.argv[2] === "--worker") {
     // L10 去掉人机应答的 saveStep 调用。
     verdict(!answer.audit.answered && answer.body.includes("按已核实的口径") &&
       answer.facts.resumeBranchCounts?.SETTLED === 1, "L10 交互完成后强杀，已答复的提问不再重复询问");
+    // 第三批末次拒绝事件刚发出即强杀，恢复配对完该批首项后再强杀，末项仍须沿用拒绝事实。
+    const control = await exercise(temp.root, "policy", false);
+    const policy = await exercise(temp.root, "policy");
+    fact("策略拒绝两次强杀 / 已保存分支", [policy.before?.consecutiveFailures, policy.facts.resumeBranchCounts?.SETTLED]);
+    // L11 注入：去掉 Policy DENY 的 saveStep，末次拒绝会退化成未知副作用。
+    verdict(control.terminal === "BUDGET_EXHAUSTED" && policy.terminal === control.terminal &&
+      policy.before?.consecutiveFailures === 2 && policy.facts.consecutiveFailures === 3 && !policy.calls &&
+      policy.facts.resumeBranchCounts?.SETTLED === 2 && policy.facts.budgetUsage.toolCalls === 4 &&
+      policy.facts.verifications.filter((v) => v.unmetCause === "POLICY_DENIED").length === 4 &&
+      !policy.facts.recoveryItems.length && !policy.unpaired,
+    "L11 策略拒绝及批中恢复后分别强杀，四项拒绝完整配对，只累计三批，不误报未知副作用");
   }, temp.cleanup);
 }

@@ -10,6 +10,7 @@ const toolNames = new Map([
   ["list_dir", "查看目录"], ["stat", "查看文件信息"], ["search", "搜索文件"],
   ["fetch_url", "获取网页"], ["run_shell", "执行命令"], ["now", "获取当前时间"],
   ["manage_process", "管理进程"],
+  ["update_memory", "更新长期记忆"], ["register_artifact", "登记产物"],
   ["update_notes", "更新工作笔记"], ["agenttool", "管理子 Agent"], ["update_goal", "提交目标核验说明"],
   ["update_plan", "更新计划"], ["ask_user", "向你提问"], ["request_handoff", "请求接手"],
   ["activate_skill", "激活技能"], ["read_skill_resource", "读取技能资源"],
@@ -24,6 +25,7 @@ export function toolTitle(name: string) {
 
 const scopes: Record<string, string> = {
   FILE: "目标文件", DIRECTORY: "目标目录", URL: "目标地址", PROCESS: "本机程序",
+  MEMORY: "记忆范围",
   EXTERNAL_TOOL: "外部工具", GUI: "屏幕操作", REMOTE_SANDBOX: "云端环境", EXTERNAL_ACCOUNT: "外部账号",
 };
 const effects: Record<string, string> = {

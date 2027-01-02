@@ -211,11 +211,12 @@ async function exercise(page: Page) {
     await page.locator('[data-testid="run-goal"][data-status="UNMET"]').waitFor();
     await input.fill("上一轮完成了吗？");
     const last = await settled(service, (await send()).runId);
-    const excerpt = last.history?.find((item) => item.runId === attempt.runId)?.reply;
-    fact("后续模型收到的历史摘录", excerpt);
+    const excerpt = last.history?.find((item) => item.runId === attempt.runId);
+    fact("后续模型收到的历史摘录", [excerpt?.outcomeKind, excerpt?.incompleteItems, excerpt?.reply]);
     // F1 去掉 excerpt 的未达成提示，历史就只剩与事实相反的模型正文。
-    verdict(unmet.goal?.status === "UNMET" && !!excerpt?.startsWith("目标未达成") &&
-      excerpt.includes("取得附件") && JSON.stringify(next.requestBodies.at(-1)).includes("目标未达成"),
+    verdict(unmet.goal?.status === "UNMET" && !!excerpt?.reply.startsWith("目标未达成") &&
+      excerpt.incompleteItems?.some((gap) => gap.includes("取得附件")) === true &&
+      JSON.stringify(next.requestBodies.at(-1)).includes("目标未达成"),
     "F1 即使上次模型自称完成，追问仍能看到目标未达成和实际缺口");
     const active = unmet.turns[0]?.frame?.skills?.active;
     fact("追问目标 / 首帧激活", [unmet.goal?.objective, active?.map((s) => s.name + "/" + s.source)]);

@@ -180,11 +180,12 @@ async function normalFile(name: string, call: Call, before: string | Buffer, cha
 }
 
 /** 第一次核验通过并完成配对后再换掉目标，让复核必须独立读取磁盘。 */
-async function replaceBeforeDelivery(change: "原件" | "软链接" | "硬链接" | "管道" | "删除") {
+async function replaceBeforeDelivery(change: "原件" | "同长度改写" | "软链接" | "硬链接" | "管道" | "删除") {
   const tmp = tempWorkspace();
   try {
+    const trace = new CollectingTraceSink();
     const c = compose({
-      dbPath: ":memory:", workspaceRoot: tmp.root, trace: new CollectingTraceSink(),
+      dbPath: ":memory:", workspaceRoot: tmp.root, trace,
       modelPortOverride: new ScriptedModelPort([{ toolCalls: [{ ...write("同文", "DELIVERABLE"), toolCallId: "w" }] }, end]),
       approvalDecider: async () => ({ approved: true }),
     });
@@ -195,6 +196,7 @@ async function replaceBeforeDelivery(change: "原件" | "软链接" | "硬链接
       let step = await gen.next();
       while (!step.done) {
         if (step.value.type === "LoopContinued") {
+          if (change === "同长度改写") writeFileSync(target, "异文");
           if (change === "硬链接") linkSync(target, other);
           if (change === "软链接" || change === "管道" || change === "删除") unlinkSync(target);
           if (change === "软链接") {
@@ -207,7 +209,10 @@ async function replaceBeforeDelivery(change: "原件" | "软链接" | "硬链接
       }
       const result = step.value.outcome;
       fact("交付前" + change, [result?.kind, result?.deliveredArtifactIds.length]);
-      return result;
+      const runId = trace.events[0]!.runId;
+      const checks = readRunFacts(await c.ports.transcript.readAll(runId))?.artifactChecks ?? [];
+      const artifact = (await c.ports.artifacts.listByRun(runId))[0];
+      return { result, checks, artifact };
     } finally {
       c.db.close();
     }
@@ -304,16 +309,61 @@ async function main() {
   section("C. 收尾前再次核实交付版本");
   const changedAfterRegistration = await crash("交付登记后同批编辑", [write("First", "DELIVERABLE"),
     { name: "edit_file", input: { path, old_string: "First", new_string: "Other" } }], { killAt: "AttemptCompleted#2" });
-  const checks = changedAfterRegistration.facts.artifactChecks ?? [];
+  // F20 删除恢复观察对局部修订证据的回传，收尾只看到旧版。
+  verdict(changedAfterRegistration.observed && changedAfterRegistration.after?.toString() === "Other" &&
+    changedAfterRegistration.outcome?.kind === "SUCCESS" && changedAfterRegistration.artifacts.length === 2 &&
+    changedAfterRegistration.artifacts.every((a) => a.verified) &&
+    changedAfterRegistration.outcome.deliveredArtifactIds.join() ===
+      changedAfterRegistration.artifacts.find((a) => a.version === 2)?.artifactId,
+  "F20 同批编辑落盘后强杀，只观察补登记并交付 v2，保留 v1");
+  const recoveredRegistration = await crash("补登记完成前强杀，保留写入与声明缺口", [
+    write("First"),
+    { name: "run_shell", input: { command: "false", artifact_path: "./" + path } },
+    { name: "register_artifact", input: { path } },
+  ], { killAt: "AttemptCompleted#3" });
+  // F21 移除 run-batch 对 priorEvidence 的传递，恢复时会找不到前两项留下的证据。
+  verdict(recoveredRegistration.after?.toString() === "First" &&
+    recoveredRegistration.facts.completionSignals?.some((s) => s.kind === "MISSING_DELIVERY" && s.detail === path) === true &&
+    recoveredRegistration.outcome?.kind === "SUCCESS" && recoveredRegistration.artifacts.length === 1 &&
+    recoveredRegistration.outcome.deliveredArtifactIds.join() === recoveredRegistration.artifacts[0]?.artifactId,
+  "F21 恢复只读补登记时可见本次写入证据，保留旧缺口事实并按同路径消除");
+  const registeredThenEdited = await crash("同批补登记再编辑，编辑落盘后强杀", [
+    write("First"), { name: "register_artifact", input: { path } },
+    { name: "edit_file", input: { path, old_string: "First", new_string: "Other" } },
+  ], { killAt: "AttemptCompleted#3" });
+  // F22 去掉 saveStep 对 hasDelivery 的判断，旧版补登记被当成普通读取再次执行。
+  verdict(registeredThenEdited.observed && registeredThenEdited.outcome?.kind === "SUCCESS" &&
+    registeredThenEdited.artifacts.length === 2 && registeredThenEdited.after?.toString() === "Other" &&
+    registeredThenEdited.outcome.deliveredArtifactIds.join() ===
+      registeredThenEdited.artifacts.find((a) => a.version === 2)?.artifactId,
+  "F22 补登记在同批后项之前持久化，恢复不对已改变的文件重放旧登记");
+  // 以同一临时卷的实际行为决定是否使用大小写别名。区分大小写时必须操作同一名字。
+  const probe = tempWorkspace();
+  let alternate: string;
+  try {
+    writeFileSync(join(probe.root, path), "probe");
+    alternate = existsSync(join(probe.root, path.toUpperCase())) ? path.toUpperCase() : "./" + path;
+  } finally { probe.cleanup(); }
+  const resumedRevision = await crash("同批覆盖后局部修订，末次写入落盘后强杀", [
+    write("First", "DELIVERABLE"), write("Next"),
+    { name: "edit_file", input: { path: alternate, old_string: "Next", new_string: "Last", artifact_role: "DELIVERABLE" } },
+  ], { killAt: "AttemptCompleted#3" });
+  // F23 删除 CommonVerifier.observePost 对显式角色的透传，恢复只留修订证据，不再登记终版。
+  verdict(resumedRevision.observed && resumedRevision.statuses === "PASSED,PASSED,PASSED" &&
+    resumedRevision.outcome?.kind === "SUCCESS" && resumedRevision.artifacts.length === 2 &&
+    resumedRevision.after?.toString() === "Last" && resumedRevision.outcome.deliveredArtifactIds.join() ===
+      resumedRevision.artifacts.find((a) => a.version === 2)?.artifactId,
+  "F23 强杀后按同一文件身份核验最新覆盖写和显式编辑，补登记终版，不重投写入");
+  const { result, checks, artifact } = await replaceBeforeDelivery("同长度改写");
   // F10 去掉 recheckDeliverables 的 markVerified 会让登记状态仍为通过。
   // F10 去掉 diskDeliveryCheck 中的 SHA-256 比较，文件长度相同会被误判为相同内容。
-  verdict(changedAfterRegistration.after?.toString() === "Other" && noDelivery(changedAfterRegistration.outcome) &&
-    changedAfterRegistration.artifacts[0]?.verified === false && checks[0]?.ok === true && checks.at(-1)?.ok === false && checks[0].artifactId === checks.at(-1)?.artifactId,
+  verdict(noDelivery(result) && artifact?.verified === false &&
+    checks[0]?.ok === true && checks.at(-1)?.ok === false && checks[0].artifactId === checks.at(-1)?.artifactId,
   "F10 同长度改写保留原核验，收尾另记失效，不交付旧版 ID");
 
-  const original = await replaceBeforeDelivery("原件");
+  const original = (await replaceBeforeDelivery("原件")).result;
   const replaced = [];
-  for (const change of ["软链接", "硬链接", "管道", "删除"] as const) replaced.push(await replaceBeforeDelivery(change));
+  for (const change of ["软链接", "硬链接", "管道", "删除"] as const) replaced.push((await replaceBeforeDelivery(change)).result);
   // F11 compose 中去掉 deliveryCheck 装配，所有过期版本都会被放行。
   verdict(original?.kind === "SUCCESS" && original.deliveredArtifactIds.length === 1 && replaced.every(noDelivery),
     "F11 正常收尾保留原件交付，链接、管道和丢失的文件均不得交付");

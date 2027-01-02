@@ -24,6 +24,7 @@ import {
   cancelledError,
   classifyFsError,
   isInsideWorkspace,
+  isProtectedFile,
   resolveToolPath,
 } from "../fs/fs-common.js";
 
@@ -92,6 +93,9 @@ export async function executeMaterializeResource(
   }
   const role = input.artifact_role as ArtifactRole;
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
+  if (isProtectedFile(ctx.protectedFiles, target)) {
+    return failure("PROTECTED_FILE", "不能通过资源物化覆盖专管文件。", "TOOL_INPUT", "AUTHORIZATION", "NEVER");
+  }
   // Resource 物化的契约比 UNRESTRICTED 更窄：它只写 workspace。
   if (!isInsideWorkspace(ctx.workspaceRoot, target)) {
     return failure(
@@ -168,6 +172,7 @@ export async function executeMaterializeResource(
   try {
     await mkdir(dirname(target), { recursive: true });
     await writeFile(temp, resource.content, { flag: "wx" });
+    if (isProtectedFile(ctx.protectedFiles, target)) throw new Error("物化路径已改变");
     await rename(temp, target);
     committed = true;
     const written = await readFile(target);

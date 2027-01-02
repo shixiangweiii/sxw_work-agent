@@ -11,7 +11,7 @@ import {
 export { isLocalStop, readRecoveryDecisions, RecoveryDecisionConflict, stopPausedRun } from "./recovery.js";
 import type { RunEvent } from "../types/event.js";
 import type { Terminal } from "../types/loop.js";
-import { executionPrivilegeOf } from "../types/run.js";
+import { assertReadScopeMatches, executionPrivilegeOf, type ReadScope } from "../types/run.js";
 import type {
   ExecutionPrivilege,
   ResumableRunFacts,
@@ -23,7 +23,7 @@ import type {
 import type { ActionBatchId, ActionId, JsonValue, ModelInvocationId, RunId } from "../types/ids.js";
 import { asId, digest } from "../types/ids.js";
 import type { ObservedEffect, RunListItem, RunSegment, RuntimePorts, ToolExecutionContext } from "../ports/index.js";
-import { obligationKey, registerArtifact } from "../action/settle-batch.js";
+import { obligationKey, settleDelivery } from "../action/settle-batch.js";
 import { assertResumeEndpointMatches, freezeRunSpec } from "../model/capability/profile-loader.js";
 import {
   assertResumeExecutionPrivilegeMatches,
@@ -86,6 +86,7 @@ export interface HarnessRuntimeDeps {
    * `executionPrivilegeOf(spec.agentSpec)`；缺失或非法的盘上值会 fail-fast。
    */
   currentExecutionPrivilege: ExecutionPrivilege;
+  currentReadScope: ReadScope;
 }
 
 export interface StartResult {
@@ -174,6 +175,7 @@ export class HarnessRuntime {
       executionPrivilegeOf(spec.agentSpec),
       this.deps.currentExecutionPrivilege,
     );
+    assertReadScopeMatches(spec.agentSpec.readScope, this.deps.currentReadScope);
     const frozen = freezeRunSpec(spec);
     assertGoalMode(frozen);
     const budget = readBudgetState(frozen);
@@ -258,6 +260,7 @@ export class HarnessRuntime {
       this.deps.currentExecutionPrivilege,
     );
 
+    assertReadScopeMatches(spec.agentSpec.readScope, this.deps.currentReadScope);
     // 可恢复的取消和等待仍需服从原权限。已成功或失败的任务不可重复投递。
     const current = await this.deps.ports.runs.getStatus(runId);
     if (!current) {
@@ -507,6 +510,7 @@ export class HarnessRuntime {
         const message: ContextMessage = { role: "user", origin: "TOOL", turn, content };
         parts.push(part ?? {
           samples: [], waiting: false, waited: false, aborted: false, workReceipt: false,
+          cleanRead: false, readFailure: false, outsideReads: false,
           failed: content.some((c) => c.type === "tool_result" && c.isError),
           requiredPassed: false,
         });
@@ -557,6 +561,7 @@ export class HarnessRuntime {
       }
       // 逐项配对期间可能多次重启。只复核目标的最后一次写入，已被同批后项取代的前态不能复写。
       const verifyCommittedWrite = async (u: UnpairedToolUse, oldArtifacts: string[] = []) => {
+        if (settled.get(u.toolCallId)?.result.unchanged) return true;
         const def = registry.get(u.toolName)?.definition;
         if (!def?.recoveryObservation.observeBeforeRetry) return true;
         const pre = preFingerprints.get(u.toolCallId);
@@ -727,24 +732,18 @@ export class HarnessRuntime {
             verifications.push(observed.verification);
             const applied = observed.verification.status === "PASSED";
             // 目标已达成时只补交付核验和工具声明，不再写入外部目标。产物内容不得进入模型回执。
-            const { artifact, completionSignal } = observed.effect;
             let note = "";
-            if (applied && artifact) {
-              const registration = registerArtifact({
+            if (applied) {
+              const registration = settleDelivery({
                 artifacts: ports.artifacts, artifactChecks: ports.artifactChecks,
                 workspaceRoot: this.deps.workspaceRoot, runId, now: () => ports.clock.now(),
-              }, u.toolCallId, artifact, artifactChecks);
+              }, evidence, { toolCallId: u.toolCallId, name: u.toolName }, observed.verification, observed.effect);
               let step = await registration.next();
               while (!step.done) {
                 yield await emit(step.value.type, step.value.payload);
                 step = await registration.next();
               }
               note = step.value;
-            }
-            if (applied && completionSignal) {
-              completionSignals.push({
-                ...completionSignal, actionId: observed.verification.actionId, toolName: u.toolName, at: ports.clock.now(),
-              });
             }
             await appendAndPush(branch,
               [
@@ -954,6 +953,7 @@ export class HarnessRuntime {
         onProgress: () => {},
         timezone,
         executionPrivilege,
+        readScope: this.deps.currentReadScope,
       };
       // 崩溃后没有正常工具结果。观察不出结论时必须保持未知，不能拿空结果跑普通核验。
       const observed = await this.deps.ports.verification.observePost?.(action, ctx, (preFingerprint ?? null) as JsonValue);
@@ -963,7 +963,8 @@ export class HarnessRuntime {
         effect: observed,
         part: {
           waiting: false, waited: false, workReceipt: !!observed.applied, aborted: false, failed: !observed.applied,
-          requiredPassed: required && !!observed.applied,
+          cleanRead: false, readFailure: false, outsideReads: false,
+          requiredPassed: required && def.verification.mode === "REOBSERVE" && !!observed.applied,
           samples: [{ name: def.name, batchIndex: 0, input: action.inputDigest, effect: resolvedEffect.digest,
             ok: !!observed.applied, observation: undefined, external: false, plan: false }],
         },

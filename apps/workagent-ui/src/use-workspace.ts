@@ -137,6 +137,7 @@ export function useWorkspace() {
       }
     };
     es.addEventListener("pending", schedule);
+    es.addEventListener("RunPaused", schedule);
     return () => {
       closed = true;
       clearTimeout(timer);

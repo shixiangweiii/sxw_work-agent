@@ -18,6 +18,7 @@ import { loopbackModelCatalog } from "./web-model-catalog.js";
 export const minutes = "整理本周会议纪要";
 export const followup = "上一份纪要的首要行动是什么？";
 export const filename = "会议行动项.md";
+export const memoryRevision = "修订后的项目术语甲\n金额采用统一口径乙";
 const report = [
   "# 设计评审会议行动项",
   "",
@@ -76,6 +77,14 @@ class WorkspaceModel implements ModelPort {
       } else {
         text = "两次写入已处理。";
       }
+    } else if (task === "申请修订项目记忆") {
+      const memory = blocks.find((b) => b.text?.startsWith("[MEMORY_PROJECT "))?.text;
+      if (!memory) throw new Error("缺少项目记忆快照");
+      const { contentHash } = JSON.parse(memory.slice(memory.indexOf("\n") + 1));
+      text = "";
+      call("update_memory", { scope: "project", base_hash: contentHash, content: memoryRevision, reason: "更新项目术语" });
+    } else if (previous === "update_memory") {
+      text = last?.is_error ? "修订未通过" : "修订已核实";
     } else if (previous === "write_file") {
       text = last?.is_error ? "写入未完成，请检查操作记录。" :
         "整理了 **3 项行动**，首要任务是样品复核。\n\n" +
@@ -116,7 +125,7 @@ class WorkspaceModel implements ModelPort {
   }
 }
 
-export async function workspaceFixture(endpoint: "deepseek" | "bailian" = "bailian", slowCommand = false) {
+export async function workspaceFixture(endpoint: "deepseek" | "bailian" = "bailian", slowCommand = false, withMemory = false) {
   const { root, cleanup } = tempWorkspace();
   const service = await startService({
     workspaceRoot: join(root, "日常办公"),
@@ -127,6 +136,7 @@ export async function workspaceFixture(endpoint: "deepseek" | "bailian" = "baili
     }, { textOnly: true }),
     approvalMode: "CONFIRM",
     composeOverrides: {
+      ...(withMemory && { memory: { project: true, userFile: join(root, "用户偏好.md"), write: true } }),
       modelPortOverride: new WorkspaceModel(slowCommand),
       tools: DEFAULT_TOOLS.filter((t) => ["write_file", "ask_user", "request_handoff"].includes(t.definition.name)
         || (slowCommand && ["run_shell", "manage_process"].includes(t.definition.name))),

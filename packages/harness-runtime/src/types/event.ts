@@ -19,7 +19,7 @@ import type {
 import type { Continue, Terminal } from "./loop.js";
 import type { CompactionCompletion, CompactionEvaluation, ContextComposition, ContextFrame, TokenCount } from "./context.js";
 import type { AppliedBudgetDecision, BudgetCheckpoint } from "../budget/policy.js";
-import type { ExecutionPrivilege, ModelUsage, RunOutcome } from "./run.js";
+import type { ExecutionPrivilege, ModelUsage, ReadScope, RunOutcome } from "./run.js";
 import type { RuntimeErrorRecord } from "./error.js";
 import type { ApprovalDecidedBy, DataMovementDescriptor } from "./tool.js";
 import type { ResourceKind, ResourceRedactionDisposition } from "./resource.js";
@@ -46,7 +46,7 @@ export type RunEvent =
    * 而那个值在重启换档之后与历史 Run 无关。
    */
   | Ev<"RunStarted",
-      { task: string; endpointId: string; modelId: string; executionPrivilege: ExecutionPrivilege }>
+      { task: string; endpointId: string; modelId: string; executionPrivilege: ExecutionPrivilege; readScope: ReadScope }>
   | Ev<"TurnStarted", { turn: number }>
   | Ev<"LoopContinued", { transition: Continue }>
   | Ev<"LoopTerminated", { terminal: Terminal; outcome: RunOutcome }>
@@ -83,6 +83,7 @@ export type RunEvent =
         fixedOverheadTokens: number;
         compacted: boolean;
         history?: ContextFrame["history"];
+        memoryDigests?: ContextFrame["memoryDigests"];
         skills?: ContextFrame["skills"];
         trust: { hasExternalUntrusted: boolean; untrustedItems: number };
       }>

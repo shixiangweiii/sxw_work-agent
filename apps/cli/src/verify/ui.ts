@@ -49,7 +49,7 @@ import { OFFICE_BUDGETS } from "../execution-budgets.js";
 import { RandomIdGenerator } from "@workagent/testkit";
 import { SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
 import { commonTools } from "@workagent/tools-common";
-import type { UiServiceInfo, UiRunDetail } from "../../../web-api.js";
+import type { UiServiceInfo, UiRunDetail, UiRunPaused } from "../../../web-api.js";
 import { appendLogSnapshot, microCaseTools } from "@workagent/micro-cases";
 import { compose, DEFAULT_TOOLS, type Composed } from "../compose.js";
 import { REPO_ROOT, workspaceStorage } from "../paths.js";
@@ -306,14 +306,17 @@ async function nextPending(svc: RunningService, kind: string): Promise<PendingIt
   });
 }
 
-/** 读 SSE，收满 `want` 条或超时就断开。返回收到的 sequence 序列。 */
-async function readSse(svc: RunningService, runId: string, since: number): Promise<number[]> {
+/** 按完整帧消费，区分带游标的 Runtime 事件和无游标的暂停通知。 */
+async function readSse(svc: RunningService, runId: string, since: number, afterOpen?: () => Promise<unknown>) {
   const res = await fetch(
     `http://127.0.0.1:${svc.port}/api/runs/${runId}/events?since=${since}&t=${TOKEN}`,
   );
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   const seqs: number[] = [];
+  const pauses: UiRunPaused[] = [];
+  const types: string[] = [];
+  await afterOpen?.();
   const deadline = Date.now() + 1500;
   let buf = "";
   while (Date.now() < deadline) {
@@ -323,13 +326,23 @@ async function readSse(svc: RunningService, runId: string, since: number): Promi
     const chunk = await Promise.race([reader.read(), timeout]);
     if (chunk.done) break;
     buf += decoder.decode(chunk.value as Uint8Array, { stream: true });
-    for (const line of buf.split("\n")) {
-      if (line.startsWith("id: ")) seqs.push(Number(line.slice(4)));
+    const frames = buf.split("\n\n");
+    buf = frames.pop()!;
+    for (const frame of frames) {
+      const id = /^id: (\d+)/m.exec(frame);
+      const data = /^data: (.*)$/m.exec(frame)?.[1];
+      if (!data) continue;
+      if (/^event: RunPaused$/m.test(frame)) {
+        if (id) throw new Error("暂停通知不得覆盖 Runtime 的重连游标");
+        pauses.push(JSON.parse(data));
+      } else if (id) {
+        seqs.push(Number(id[1]));
+        types.push(JSON.parse(data).type);
+      }
     }
-    buf = "";
   }
   await reader.cancel().catch(() => {});
-  return seqs;
+  return { seqs, pauses, types };
 }
 
 /**
@@ -2255,7 +2268,8 @@ async function main(): Promise<void> {
         },
       });
       try {
-        await call(svcR, `/api/runs/${runIdR}/resume`, { method: "POST", body: {} });
+        const live = await readSse(svcR, runIdR, 0, () =>
+          call(svcR, `/api/runs/${runIdR}/resume`, { method: "POST", body: {} }));
         const d = await waitFor(async () => {
           const r = await call(svcR, `/api/runs/${runIdR}`);
           return String(r.body["status"]) === "RECOVERY_REQUIRED" ? r.body : undefined;
@@ -2305,6 +2319,15 @@ async function main(): Promise<void> {
         }>;
         const footers = lines.filter((line) => line.kind === "footer");
         const counts = footers.map((line) => line.recoveryItems?.length ?? 0);
+        const replay = await readSse(svcR, runIdR, 0);
+        const notice = live.pauses[0];
+        fact("核实暂停 / 恢复后历史重放的暂停通知数", [notice, replay.pauses.length]);
+        // I-SSE 删除 drive 释放前台后的 notifyPaused，预先连接的客户端收不到暂停。
+        verdict(live.pauses.length === 1 && notice?.status === "RECOVERY_REQUIRED" && notice.runId === runIdR &&
+          notice.checkpointId === (d?.recovery as UiRunDetail["recovery"]).checkpointId &&
+          live.types.includes("RecoveryRequired") && !live.types.includes("LoopTerminated") &&
+          replay.types.includes("RecoveryRequired") && replay.types.includes("LoopTerminated") && !replay.pauses.length,
+        "I-SSE 待核实时发当前检查点，不伪造终态，恢复完成后回放旧事件不会再次通知暂停");
         fact("人工继续前后，两个 Trace 段尾的待核实项数", counts.join(" → "));
         // 单行反例：settleRecord() 只在非空时更新恢复项，后一份 footer 会继续携带前一段的未销账项。
         verdict(ack.status === 200 && settled !== undefined && counts.join() === "1,0" &&
@@ -2734,6 +2757,35 @@ async function main(): Promise<void> {
               `turns=${dTurns?.limit}（期望 ${OFFICE_BUDGETS.maxTurns}）、` +
               `totalWallClockMs.limit=${dTotal?.limit}（期望 undefined）`,
         );
+        await svcB.close();
+        const cold = await startService({
+          workspaceRoot: wsB, endpoint: "bailian", token: TOKEN,
+          composeOverrides: {
+            tools: toolsFor(["now"]),
+            modelPortOverride: new ScriptedModelPort([
+              { toolCalls: [{ name: "update_goal", toolCallId: "block", input: { status: "blocked", evidence: "缺少附件" } }] },
+              { text: "请补充附件。", toolCalls: [] },
+            ]),
+          },
+        });
+        try {
+          const restored = await readSse(cold, bRunId, Number(settled.cursor));
+          const budgetPause = restored.pauses[0];
+          const goal = await cold.host.startRun("/goal 核实缺失附件");
+          await waitFor(async () => cold.host.hasLiveRun() ? undefined : true);
+          const blocked = await readSse(cold, goal.runId, 0);
+          const pause = blocked.pauses[0];
+          fact("冷启动预算通知 / 目标受阻通知", [budgetPause, pause]);
+          // L-SSE 去掉 subscribe 的当前暂停补发，带最新游标重连时没有旧事件可用。
+          verdict(restored.seqs.length === 0 && restored.pauses.length === 1 &&
+            budgetPause?.status === "BUDGET_REQUIRED" && budgetPause.runId === bRunId &&
+            budgetPause.checkpointId === checkpoint?.checkpointId &&
+            blocked.pauses.length === 1 && pause?.status === "PAUSED" && pause.runId === goal.runId &&
+            !("checkpointId" in pause) && !blocked.types.includes("LoopTerminated"),
+          "L-SSE 重启并使用最新游标仍可取得预算检查点，普通目标暂停没有虚构的检查点或终态");
+        } finally {
+          await cold.close();
+        }
       } finally {
         await svcB.close();
       }
@@ -3447,9 +3499,9 @@ async function main(): Promise<void> {
     // ══════════════════════════════════════════════ F. SSE 重连游标
     section("F. SSE 重连游标：不重不漏（§5.4）");
 
-    const all = await readSse(svc, runId, 0);
+    const { seqs: all } = await readSse(svc, runId, 0);
     const mid = all[Math.floor(all.length / 2)] ?? 0;
-    const tail = await readSse(svc, runId, mid);
+    const { seqs: tail } = await readSse(svc, runId, mid);
     const expected = all.filter((s) => s > mid);
     fact("since=0 收到", `${all.length} 条，序号 ${all[0]}…${all[all.length - 1]}`);
     fact("since=" + mid + " 收到", `${tail.length} 条`);

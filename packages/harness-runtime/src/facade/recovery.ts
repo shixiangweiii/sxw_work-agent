@@ -7,7 +7,7 @@ import { findUnpairedToolUses, readRunFacts, rebuildFromEntries } from "../trans
 import type { RunEvent } from "../types/event.js";
 import type { RunId } from "../types/ids.js";
 import type { Terminal } from "../types/loop.js";
-import { executionPrivilegeOf, type AppliedRecoveryDecision, type ExecutionPrivilege,
+import { assertReadScopeMatches, executionPrivilegeOf, type AppliedRecoveryDecision, type ExecutionPrivilege, type ReadScope,
   type ResumableRunFacts, type RunStatus } from "../types/run.js";
 import type { TranscriptEntry } from "../types/transcript.js";
 import { prepareDeliveryWithdrawals } from "../verification/recheck-deliverables.js";
@@ -57,6 +57,7 @@ export function isLocalStop(opts: ResumeOptions): boolean {
 interface LocalStopDeps {
   workspaceRoot: string;
   currentExecutionPrivilege: ExecutionPrivilege;
+  currentReadScope: ReadScope;
   ports: Pick<RuntimePorts, "runs" | "transcript" | "trace" | "artifacts" | "deliveryCheck"> & { clock: { now(): number } };
 }
 
@@ -71,6 +72,7 @@ export async function* stopPausedRun(
   if (!spec || !current || spec.origin.kind === "SUBAGENT") throw new Error("找不到可结束的父任务。");
   assertResumeWorkspaceMatches(spec.workspace, deps.workspaceRoot);
   assertResumeExecutionPrivilegeMatches(executionPrivilegeOf(spec.agentSpec), deps.currentExecutionPrivilege);
+  assertReadScopeMatches(spec.agentSpec.readScope, deps.currentReadScope);
   checkRecoveryOptions(current, opts);
   if (!isLocalStop(opts) || (current === "BUDGET_REQUIRED") !== !!opts.budgetDecision) {
     throw new BudgetDecisionConflict("该检查点已处理或不属于当前执行。");

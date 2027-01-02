@@ -27,7 +27,7 @@ import type {
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId } from "@workagent/harness-runtime";
-import { classifyFsError, resolveToolPath } from "./fs-common.js";
+import { classifyFsError, readScopeRefusal, resolveToolPath } from "./fs-common.js";
 
 export const statDefinition: ToolDefinition = {
   id: asId("tool_stat"),
@@ -69,9 +69,10 @@ export async function executeStat(
   input: { path: string },
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionOutcome> {
-  // 决 3：读放开，不判 workspace 边界。
-  // 也不接读黑名单 —— 它只回元数据，不回内容（见 read-guard.ts 文件头）。
+  // 元数据不走内容黑名单，但仍须服从冻结的文件读取范围。
   const target = resolveToolPath(ctx.workspaceRoot, input.path);
+  const error = readScopeRefusal(ctx, target);
+  if (error) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error };
 
   try {
     /**

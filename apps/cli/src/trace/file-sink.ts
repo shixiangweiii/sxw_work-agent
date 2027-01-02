@@ -28,7 +28,7 @@ import { dirname } from "node:path";
 import { backwards } from "./backwards.js";
 import { createSegment } from "./langfuse.js";
 import {
-  executionPrivilegeOf, isThinkingEffort,
+  executionPrivilegeOf, isThinkingEffort, memoryDigests,
   type ExecutionPrivilege, type RunEvent, type RunSpec, type TraceSinkPort,
 } from "@workagent/harness-runtime";
 
@@ -41,6 +41,7 @@ export function traceRunFields(spec: RunSpec) {
   const effort = agentSpec.model.parameters.thinkingEffort;
   return {
     contextDiagnosticsVersion: 1,
+    ...(spec.input.memory?.length && { memoryDigests: memoryDigests(spec.input.memory) }),
     contextPolicy: agentSpec.contextPolicy,
     reasoningBlockRule: endpointProfile.context.reasoningBlockRule,
     historyRotation: endpointProfile.context.historyRotation ?? null,
@@ -49,6 +50,7 @@ export function traceRunFields(spec: RunSpec) {
     endpointProfile: `${endpointProfile.id}@${endpointProfile.observedAt}`,
     modelId: agentSpec.model.modelId,
     executionPrivilege: executionPrivilegeOf(agentSpec),
+    readScope: agentSpec.readScope,
     task: spec.input.task,
     ...(spec.origin.kind === "SUBAGENT" ? {
       parentRunId: spec.origin.parentRunId,
@@ -64,6 +66,7 @@ export interface TraceHeader {
   toolCallId?: string;
   /** 生产入口总是携带。独立评测和旧版轨迹可能没有绑定冻结规格。 */
   contextDiagnosticsVersion?: number;
+  memoryDigests?: ReturnType<typeof memoryDigests>;
   contextPolicy?: RunSpec["agentSpec"]["contextPolicy"];
   reasoningBlockRule?: string;
   historyRotation?: string | null;
@@ -87,6 +90,7 @@ export interface TraceHeader {
    * 唯一看起来能替代它的东西（界面上的当前服务档位）在重启换档之后就是错的。
    */
   executionPrivilege: ExecutionPrivilege;
+  readScope?: RunSpec["agentSpec"]["readScope"];
   timezone: string;
   startedAt: string;
   /**

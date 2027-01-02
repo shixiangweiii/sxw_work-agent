@@ -36,7 +36,7 @@ import type {
   ToolSnapshot,
 } from "@workagent/harness-runtime";
 import { asId, makeError } from "@workagent/harness-runtime";
-import { classifyFsError, resolveToolPath } from "./fs-common.js";
+import { classifyFsError, readScopeRefusal, resolveToolPath } from "./fs-common.js";
 import { isReadDeniedPath, resolveReadTarget } from "./read-guard.js";
 
 /** 单页匹配数上限。超出给 nextCursor。 */
@@ -160,6 +160,8 @@ export async function executeSearch(
   const kind = input.kind === "name" ? "name" : "content";
   const rootArg = input.path ?? ".";
   const root = resolveToolPath(ctx.workspaceRoot, rootArg);
+  const error = readScopeRefusal(ctx, root);
+  if (error) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error };
   const cursor = Math.max(0, Math.trunc(input.cursor ?? 0));
   const needle = pattern.toLowerCase();
   // 只用字面量正则做整文件预判。长模式避开正则编译上限，逐行仍按原来的小写子串语义精确判定。
@@ -172,6 +174,8 @@ export async function executeSearch(
     const checked = await resolveReadTarget(root);
     if (typeof checked !== "string") return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: checked };
     actualRoot = checked;
+    const changed = readScopeRefusal(ctx, actualRoot);
+    if (changed) return { ok: false, output: "", sideEffectState: "NO_EFFECT", error: changed };
     const s = await stat(actualRoot);
     if (!s.isDirectory()) {
       return {
@@ -240,7 +244,7 @@ export async function executeSearch(
        * 【定】不能只在读内容前判 —— `kind:"name"` 同样会把 `.env` 这个
        * 文件名报出去，而「仓库根有个 .env」本身就是给攻击者的一条线索。
        */
-      if (isReadDeniedPath(full)) {
+      if (isReadDeniedPath(full) || readScopeRefusal(ctx, full)) {
         skippedDenied += 1;
         continue;
       }

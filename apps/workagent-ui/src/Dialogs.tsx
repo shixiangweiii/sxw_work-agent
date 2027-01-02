@@ -287,6 +287,7 @@ function Settings({ state, close, reload }: DialogProps) {
               <dt>执行记录</dt><dd>{service.traceDir}</dd>
               <dt>审批模式</dt><dd>{service.approvalMode}</dd>
               <dt>执行权限</dt><dd>{service.executionPrivilege === "UNRESTRICTED" ? "无沙箱" : "沙箱内"}</dd>
+              <dt>文件读取</dt><dd>{service.readScope === "workspace" ? "仅工作区" : "允许工作区外路径"}（文件工具，不含 Shell、MCP）</dd>
               <dt>可用工具</dt><dd>{service.toolNames.join("、") || "无"}</dd>
             </dl>
             {service.notices.map((notice, i) => <p key={i} className="dlg-warning">{notice.text} {notice.detail}</p>)}

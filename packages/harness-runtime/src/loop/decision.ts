@@ -10,6 +10,7 @@ interface DecisionState {
   failed: number;
   recovery: number;
   deliveryGap: boolean;
+  outsideReads?: boolean;
   checked: number;
 }
 
@@ -27,7 +28,7 @@ export class DecisionNotices {
       s.checked && `已登记产物检查 ${s.checked} 次`,
       s.deliveryGap && "仍有交付缺口",
       s.recovery && `待核实副作用 ${s.recovery} 项，先核对勿重放`,
-      s.failed && `连续失败 ${s.failed} 批`,
+      s.failed && `失败保护已计入 ${s.failed} 批`,
     ].filter(Boolean).join("，");
     const pending = [
       s.jobs.length && "待收作业 " + s.jobs.map(({ id, status }) => id + "=" + status).join("、"),
@@ -38,7 +39,7 @@ export class DecisionNotices {
     const changed = this.last !== key;
     this.last = key;
     const reset = this.resumed || changedByUser;
-    const emit = changed || reset || reviewed || (turn > 0 && turn % 12 === 0 && this.lastTurn !== turn);
+    const emit = s.outsideReads || changed || reset || reviewed || (turn > 0 && turn % 12 === 0 && this.lastTurn !== turn);
     const b = s.budgets;
     const remain = (limit: number | undefined, used: number) => limit === undefined ? "不限" : Math.max(0, limit - used);
     const limits = b ? `剩余轮次 ${remain(b.maxTurns, turn)}，模型调用 ${remain(b.maxModelCalls, s.usage.modelCalls)}，` +
@@ -50,7 +51,8 @@ export class DecisionNotices {
     const brief = `[运行状态 · 第 ${turn} 轮后] ${reason}${limits}。` + (counts ? counts + "。" : "");
     return {
       brief: counts || pending || turn >= 12 ? brief : undefined,
-      notice: emit ? brief + (pending || "无待收作业或子任务") + "。" : undefined,
+      notice: emit ? brief + (pending || "无待收作业或子任务") + "。" +
+        (s.outsideReads ? "已连续六批只读工作区外路径。请核对用户给出的范围，无关时停止外查并回到当前任务。" : "") : undefined,
     };
   }
 }

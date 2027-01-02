@@ -3,11 +3,12 @@
  * 从磁盘、Run 投影和下一次模型输入交叉验收，避免把前端回显当作执行成功。
  * 调试入口 --serve [--seed] 只提供临时工作区和替身，退出时删除测试数据。
  */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright";
 import { banner, fact, runVerify, section, verdict } from "./harness.js";
-import { filename, followup, minutes, workspaceFixture } from "./fixtures/workspace.js";
+import { filename, followup, memoryRevision, minutes, workspaceFixture } from "./fixtures/workspace.js";
 
 type Fixture = Awaited<ReturnType<typeof workspaceFixture>>;
 
@@ -125,6 +126,10 @@ async function exercise(page: Page, { service, root }: Fixture) {
     "批准前没有落盘，批准后观察到流式回复，Markdown 表格与验证通过的交付物可见，预览逐字匹配");
 
   section("C. 刷新后继续追问，打开白盒并返回");
+  const memory = ["项目正文仅用于请求 甲", "个人偏好原文仅用于请求 乙"];
+  mkdirSync(join(project, ".atlas"), { recursive: true });
+  writeFileSync(join(project, ".atlas", "MEMORY.md"), memory[0]!);
+  writeFileSync(join(root, "用户偏好.md"), memory[1]!);
   await page.reload({ waitUntil: "domcontentloaded" });
   await article.waitFor();
   const second = await send(followup);
@@ -137,10 +142,24 @@ async function exercise(page: Page, { service, root }: Fixture) {
     secondDetail?.history?.[0]?.runId === first.runId && await article.isVisible(),
     "同一对话新开执行，历史被实际传入模型，首条执行仍然可见");
   await ui("details").click();
+  for (const row of await ui("run-memory").locator("summary").all()) await row.click();
+  const memoryPanel = await ui("run-memory").innerText();
   await page.locator(".rv-history > summary").click();
   const carried = await page.locator(".rv-history").innerText();
   await button("打开白盒检查器").click();
   const inspected = await page.locator("#runbar .rid").textContent();
+  await button("逐轮解剖").click();
+  const inspectorMemory = await page.locator(".memory-digests").innerText();
+  const digests = secondDetail?.memoryDigests ?? [];
+  fact("记忆来源 / 字节", digests.map((item) => item.scope + "/" + item.bytes));
+  // C3 白盒 SHA-256 改成仅显示前缀，完整哈希比较即失败。
+  verdict(!detail?.memoryDigests && digests.map((item) => item.scope).join() === "project,user" &&
+    digests.every((item, i) => {
+      const text = memory[i]!;
+      return item.bytes === Buffer.byteLength(text) && item.contentHash === createHash("sha256").update(text).digest("hex") &&
+        !JSON.stringify(secondDetail).includes(text) && [memoryPanel, inspectorMemory].every((shown) =>
+          shown.includes(item.label) && shown.includes(item.bytes + " 字节") && shown.includes(item.contentHash) && !shown.includes(text));
+    }), "C3 新执行带入两个记忆来源，详情和检查器展示冻结的字节数和摘要，未复制正文");
   await page.locator("#back-to-atlas").click();
   await run(second.runId).waitFor();
   fact("检查器实际选中", inspected);
@@ -191,6 +210,39 @@ async function exercise(page: Page, { service, root }: Fixture) {
   verdict(saved?.archived === true && found.length === 1 && found[0]!.includes(renamed),
     "重命名与归档在切换项目后仍生效，不占侧栏，仍能通过标题搜索找回");
   await button("关闭").click();
+
+  section("D3. 记忆修订的逐次审批与时间线");
+  await ui("new-task").click();
+  const revision = await send("申请修订项目记忆");
+  const card = run(revision.runId).locator('[data-pending-kind="APPROVAL"]');
+  const diff = await card.locator("pre").innerText();
+  const once = !(await card.getByText("批准并在本次执行中自动放行一般操作").count());
+  const whitebox = await page.context().newPage();
+  let secondDiff;
+  try {
+    const url = new URL("/inspector.html", service.url);
+    url.search = new URL(service.url).search;
+    url.searchParams.set("run", revision.runId);
+    await whitebox.goto(url.href);
+    secondDiff = await whitebox.locator("#pending pre").innerText();
+  } finally {
+    await whitebox.close();
+  }
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await answer(revision.runId);
+  const revised = await service.host.history.detail(revision.runId);
+  const activity = revised?.timeline.find((entry) => entry.kind === "TOOL_ACTIVITY" && entry.toolName === "update_memory");
+  const invocation = revised?.turns.at(-1)?.modelCalls[0]?.invocationId;
+  const audit = invocation && await service.host.history.modelInvocationAudit(revision.runId, invocation);
+  const lines = memoryRevision.split("\n");
+  fact("双视图审批内容一致 / 结算 / 隐藏说明", [diff === secondDiff, revised?.outcome?.kind,
+    activity?.kind === "TOOL_ACTIVITY" && activity.inputHidden]);
+  // D3 将 projectTimeline 的记忆分支换回 a.input = c.input，时间线便会泄露完整修订。
+  verdict(once && diff === secondDiff && diff.includes("- " + memory[0]) && diff.includes("+ " + lines.join("\n+ ")) &&
+    revised?.outcome?.kind === "SUCCESS" && activity?.kind === "TOOL_ACTIVITY" && !!activity.inputHidden &&
+    activity.input === undefined && !!audit && lines.every((line) =>
+      !JSON.stringify(revised).includes(line) && JSON.stringify(audit.request?.body).includes(line)),
+  "D3 两个视图均逐行展示新旧记忆，只能逐次审批。审计保留原文，普通执行详情隐藏修订入参");
 
   section("E. 提问、接管、停止与恢复");
   await ui("new-task").click();
@@ -419,7 +471,7 @@ async function exercise(page: Page, { service, root }: Fixture) {
 
 async function verify() {
   banner("Atlas 工作台浏览器验收", "用户在真实页面上可以新建项目、审批、交付、续聊、检查执行及恢复吗？");
-  const fixture = await workspaceFixture("bailian", true);
+  const fixture = await workspaceFixture("bailian", true, true);
   try {
     const browser = await chromium.launch().catch((e) => {
       if (!String(e).includes("Executable doesn't exist")) throw e;

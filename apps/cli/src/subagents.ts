@@ -94,7 +94,7 @@ function childSpec(parent: Parent, ports: RuntimePorts, toolCallId: string, inpu
     workspace: { workspaceId: workspace.workspaceId, mounts: [] },
     agentSpec: {
       agentSpecId: CHILD_AGENT, version: "2.0.0", model: agentSpec.model, timezone: agentSpec.timezone,
-      systemPrompt: SUBAGENT_PROMPT, executionPrivilege: "SANDBOXED",
+      systemPrompt: SUBAGENT_PROMPT, executionPrivilege: "SANDBOXED", readScope: "workspace",
       toolSnapshots: childTools(!!input.attachment),
       contextPolicy: { ...policy, reservedOutputTokens: Math.min(8_192, policy.reservedOutputTokens) },
       loopPolicy: { maxModelErrorRetries: 1, maxOutputLimitRecoveries: 0 },
@@ -245,6 +245,7 @@ class Family implements DelegationSession {
     const common = new CommonToolHandler({ resources });
     const runtime = new HarnessRuntime({
       workspaceRoot, currentEndpointProfile: profile, currentExecutionPrivilege: "SANDBOXED",
+      currentReadScope: "workspace",
       approvalDecider: async () => ({ approved: false, decidedBy: "AUTO" }),
       assertResumeTools(agent) {
         const expected = childTools(!!attachment);

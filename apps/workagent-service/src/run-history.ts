@@ -107,6 +107,9 @@ export class RunHistory {
       ...(snapshot.goal && { goal: snapshot.goal }),
       history: spec.input.history,
       historyOmitted: spec.input.historyOmitted,
+      ...(spec.input.memory?.length && {
+        memoryDigests: spec.input.memory.map(({ scope, label, contentHash, bytes }) => ({ scope, label, contentHash, bytes })),
+      }),
       liveInThisProcess: this.runs.get(runId)?.segmentActive === true,
       jobs: snapshot.jobs,
       snapshot: {
@@ -132,6 +135,7 @@ export class RunHistory {
         timezone: spec.agentSpec.timezone,
         // 历史执行使用冻结的权限。
         executionPrivilege: executionPrivilegeOf(spec.agentSpec),
+        readScope: spec.agentSpec.readScope,
         toolCount: spec.agentSpec.toolSnapshots.length,
         createdAt: spec.createdAt,
         systemPrompt: spec.agentSpec.systemPrompt,

@@ -37,12 +37,13 @@ import {
   MIN_RECEIPT_TOKENS, resultLimits,
   type MaterializationDeps,
 } from "./tool-results.js";
-import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, RecoveryItem } from "../types/run.js";
+import type { ArtifactCheckFact, CompletionSignalFact, ExecutionPrivilege, ReadScope, RecoveryItem } from "../types/run.js";
 import type { RunEvent } from "../types/event.js";
 import { makeError, type RuntimeErrorRecord } from "../types/error.js";
 import { asId, digest, type ActionBatchId, type ActionId, type RunId } from "../types/ids.js";
-import { isAbsolute, relative, resolve } from "node:path";
-import { isPathInsideWorkspace } from "../workspace/index.js";
+import { isAbsolute, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { fileLogicalId, isPathInsideWorkspace } from "../workspace/index.js";
 import type {
   ProducedArtifact,
   ArtifactCheckerPort,
@@ -72,6 +73,7 @@ export interface BatchTokenUsage {
 }
 
 export interface BatchDeps extends MaterializationDeps, BatchTokenUsage {
+  priorEvidence?: DeliveryEvidence;
   jobs?: import("../loop/jobs.js").SegmentJobs;
   activeSkills?: readonly SkillActivation[];
   skillSnapshots?: readonly SkillSnapshot[];
@@ -91,6 +93,7 @@ export interface BatchDeps extends MaterializationDeps, BatchTokenUsage {
    * ② 交给 `evaluatePolicy` —— UNRESTRICTED 下越界写不再直接拒绝。
    */
   executionPrivilege: ExecutionPrivilege;
+  readScope: ReadScope;
   /**
    * 落一条逐 Action 事实（决 6）。由调用方接到 transcript 上。
    *
@@ -115,6 +118,20 @@ export interface ToolCallRequest {
   toolCallId: string;
   name: string;
   input: unknown;
+}
+
+/** 未通过 schema 的输入仅用于标记补交目标。不解析错误文案，不信任原型上继承的字段。 */
+function rejectedRegistrationPath(def: ToolDefinition, input: unknown, root: string) {
+  const field = def.registrationPathField;
+  if (!field || !def.idempotency.isReadOnly || !input || typeof input !== "object" || Array.isArray(input) ||
+      !Object.hasOwn(input, field)) return;
+  const proto = Object.getPrototypeOf(input);
+  if (proto !== Object.prototype && proto !== null) return;
+  const path = (input as Record<string, unknown>)[field];
+  if (typeof path !== "string" || !path.trim() || /[\u0000\uD800-\uDFFF]/u.test(path) ||
+      !isPathInsideWorkspace(root, path)) return;
+  const id = fileLogicalId(root, path);
+  return id && id !== ".." && !id.startsWith(".." + sep) ? id : undefined;
 }
 
 export interface BatchOutcome {
@@ -178,6 +195,7 @@ export async function* executeBatch(
     skillActivation?: SkillActivation,
     stillWaiting = false,
     goalEvidence?: ToolExecutionOutcome["goalEvidence"],
+    unchanged?: true,
   ): void => {
     if (ledger.has(toolCallId)) {
       // 重复结算是编码错误，不是运行时状况。直接抛，不静默覆盖 ——
@@ -190,6 +208,7 @@ export async function* executeBatch(
       content,
       isError,
       ...(stillWaiting && { stillWaiting: true }),
+      ...(unchanged && { unchanged }),
       ...(goalEvidence && { goalEvidence }),
       ...(skillActivation ? { skillActivation } : {}),
       ...(resourceRefs && resourceRefs.length > 0 ? { resourceRefs } : {}),
@@ -224,6 +243,16 @@ export async function* executeBatch(
    * 这正是不变量 12「结算依据必须来自事实表」要防的：表本身是残缺的。
    */
   const verifiedCallIds = new Set<string>();
+  // 声明了交付的原操作必须验证。仅修正登记参数、拒绝重复执行时，义务是核实文件，不再要求重做操作。
+  const deliveryObligations = new Map<string, "ACTION" | "FILE">();
+  const requireFile = (call: ToolCallRequest, actionId: ActionId, path: string) => {
+    deliveryObligations.set(call.toolCallId, "FILE");
+    completionSignals.push({
+      kind: "MISSING_DELIVERY", detail: fileLogicalId(deps.workspaceRoot, path),
+      actionId, toolName: call.name, at: deps.now(),
+      priorChecks: (deps.priorEvidence?.artifactChecks.length ?? 0) + artifactChecks.length,
+    });
+  };
   const actionIdByCall = new Map<string, ActionId>();
   /** 决 2：每个 call「为什么没完成」，在事情发生的那一刻记下。 */
   const causeByCall = new Map<string, UnmetCause>();
@@ -279,7 +308,8 @@ export async function* executeBatch(
       ...(checkpoint === "PLAN" ? { planCheckpoint: result.content } : {}),
       ...(checkpoint === "NOTES" ? { notesCheckpoint: result.content } : {}),
       ...(checkpoint === "GOAL" ? { goalCheckpoint: result.content } : {}),
-      ...((cause === "NO_APPROVAL" || cause === "POLICY_DENIED") && { approvalMissing: true as const }),
+      ...(cause === "NO_APPROVAL" && { approvalMissing: true as const }),
+      ...(cause === "POLICY_DENIED" && { policyDenied: true as const }),
       resourceRefs: visible.resourceRefs.length ? visible.resourceRefs : undefined,
     };
     return { materialized, packed, limit, visible, receipt };
@@ -299,11 +329,16 @@ export async function* executeBatch(
     offsets = { artifacts: artifactChecks.length, completion: completionSignals.length, recovery: recoveryItems.length };
     saved = index;
     // 纯观察、可重放的委派由原恢复策略处理。后台句柄若失联，必须继续走人工核实。
-    if (yielded || (!rejected && !def?.waitsForHumanInteraction && !def?.recoveryObservation.observeBeforeRetry &&
-        def?.idempotency.isIdempotent && !skipRemaining)) return;
+    // 只读复核也可能补登记。若重放时后项已改写文件，原版本和用于继承的证据就会丢失。
+    const hasDelivery = offsets.artifacts !== prev.artifacts || offsets.completion !== prev.completion;
+    // 入参拒绝时还没有 PreparedAction。只保存当前项并保留它在原始批次中的序号。
+    const lastInvalid = rejectedInputs.at(-1);
+    const inputRejected = lastInvalid?.batchIndex === index ? lastInvalid : undefined;
+    if (yielded || (!hasDelivery && !rejected && !inputRejected && !def?.waitsForHumanInteraction &&
+        !def?.recoveryObservation.observeBeforeRetry && def?.idempotency.isIdempotent && !skipRemaining)) return;
     if (rejected === "USER_REJECTED") result.deniedByHuman = true;
     const unmet: VerificationResult[] = [];
-    recordUnmetRequired([call], deps, ledger, verifiedCallIds, actionIdByCall, unmet, causeByCall);
+    recordUnmetRequired([call], deps, ledger, verifiedCallIds, actionIdByCall, unmet, causeByCall, deliveryObligations);
     const id = actionIdByCall.get(call.toolCallId);
     const { single, batch: batchLimit } = resultLimits(deps, available(), calls.length);
     const reserved = (calls.length - index - 1) * MIN_RECEIPT_TOKENS;
@@ -314,7 +349,7 @@ export async function* executeBatch(
       batch: { ...batch, actions: action ? [{ ...action, batchIndex: 0 }] : [] },
       results: [receipt], verifications: [...verifications.filter((v) => v.actionId === id), ...unmet],
       attempts: attempts.filter((a) => a.actionId === id),
-      rejectedInputs: rejectedInputs.filter((item) => item.batchIndex === index),
+      rejectedInputs: inputRejected ? [inputRejected] : [],
       recoveryItems: recoveryItems.slice(prev.recovery),
       artifactChecks: artifactChecks.slice(prev.artifacts),
       completionSignals: completionSignals.slice(prev.completion), aborted,
@@ -341,16 +376,20 @@ export async function* executeBatch(
 
       const actionId = asId<ActionId>(deps.ids.next("act"));
       actionIdByCall.set(call.toolCallId, actionId);
-      const rejectInput = (error: RuntimeErrorRecord): void => {
+      const snapshot = deps.registry.get(call.name);
+      const rejectInput = async (error: RuntimeErrorRecord) => {
         const input = digest(JSON.stringify(call.input, (_key, value: unknown) => {
           if (!value || typeof value !== "object" || Array.isArray(value)) return value;
           return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
         }) ?? "undefined");
         rejectedInputs.push({ batchIndex: i, name: call.name, input, code: error.code });
         settleError(call.toolCallId, error);
+        haltIfDeclared(snapshot?.definition);
+        // 已明确拒绝的调用不会执行。恢复时不能把缺少前态指纹解释成可能已投递。
+        await saveStep(i);
+        return ev(deps, "ActionRejected", { actionId, stage: "REJECTED_SCHEMA", reason: error.safeMessage });
       };
       // ── ① schema 校验。四端点全部放行不合 schema 的入参，这里是唯一一道。
-      const snapshot = deps.registry.get(call.name);
       if (!snapshot) {
         const e = makeError({
           code: "TOOL_NOT_FOUND",
@@ -360,18 +399,16 @@ export async function* executeBatch(
           sideEffectState: "NOT_STARTED",
           safeMessage: `没有名为 "${call.name}" 的工具。可用：${deps.registry.all().map((t) => t.definition.name).join(", ")}`,
         });
-        rejectInput(e);
-        yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_SCHEMA", reason: e.safeMessage });
+        yield await rejectInput(e);
         continue;
       }
 
       const def = snapshot.definition;
       const validation = validateAndNormalize(call.input, def.inputSchema, def.name);
       if (!validation.ok || validation.normalized === undefined) {
-        const e = validation.error!;
-        rejectInput(e);
-        yield ev(deps, "ActionRejected", { actionId, stage: "REJECTED_SCHEMA", reason: e.safeMessage });
-        haltIfDeclared(def);
+        const path = rejectedRegistrationPath(def, call.input, deps.workspaceRoot);
+        if (path) requireFile(call, actionId, path);
+        yield await rejectInput(validation.error!);
         continue;
       }
 
@@ -387,16 +424,32 @@ export async function* executeBatch(
         },
       );
       if (!resolveGuarded.ok) {
-        rejectInput(resolveGuarded.error);
-        yield ev(deps, "ActionRejected", {
-          actionId,
-          stage: "REJECTED_SCHEMA",
-          reason: resolveGuarded.error.safeMessage,
-        });
-        haltIfDeclared(def);
+        yield await rejectInput(resolveGuarded.error);
         continue;
       }
-      const resolvedEffect = resolveGuarded.value;
+      let resolvedEffect = resolveGuarded.value;
+      const declaration = resolvedEffect.declaredArtifact;
+      if (declaration?.role === "DELIVERABLE") deliveryObligations.set(call.toolCallId, "ACTION");
+      if (resolvedEffect.invalidInput && !resolvedEffect.refusal) {
+        const e = makeError({
+          code: "TOOL_INPUT_INVALID", source: "TOOL_INPUT", category: "VALIDATION",
+          retryability: "AFTER_MODEL_CORRECTION", sideEffectState: "NOT_STARTED",
+          safeMessage: resolvedEffect.invalidInput,
+        });
+        if (declaration?.role === "DELIVERABLE") requireFile(call, actionId, declaration.path);
+        yield await rejectInput(e);
+        continue;
+      }
+      // 重复执行的风险与产物角色无关。只匹配本 Run 确实已成功的同一操作，保留原有逐次确认要求。
+      const prior = (s: CompletionSignalFact) => s.kind === "COMPLETED_WITHOUT_ARTIFACT" && s.detail === resolvedEffect.digest;
+      const repeat = declaration && !resolvedEffect.humanApproval &&
+        (completionSignals.some(prior) || deps.priorEvidence?.completionSignals.some(prior));
+      if (repeat) {
+        resolvedEffect = { ...resolvedEffect, humanApproval: {
+          summary: "本次执行中相同操作已成功。再次执行可能重复写入或发送，请勿仅为登记产物而重跑。",
+          details: ["本次追加的产物声明 " + declaration.role + " " + declaration.path, "只有确实需要重复执行时才批准。"],
+        } };
+      }
 
       const action: PreparedAction = {
         id: actionId,
@@ -425,18 +478,35 @@ export async function* executeBatch(
       const verdict = evaluatePolicy({
         action,
         approvalPolicy: deps.approvalPolicy,
+        readScope: deps.readScope,
         executionPrivilege: deps.executionPrivilege,
       });
 
       if (verdict.decision === "DENY") {
         causeByCall.set(call.toolCallId, "POLICY_DENIED");
         settleError(call.toolCallId, verdict.error);
+        haltIfDeclared(def);
+        // 末项没有下一次循环代为保存。先记录未投递的事实，收到拒绝后立即退出也能补配对。
+        await saveStep(i);
         yield ev(deps, "ActionRejected", {
           actionId,
           stage: "REJECTED_POLICY",
           reason: verdict.error.safeMessage,
         });
-        haltIfDeclared(def);
+        continue;
+      }
+
+      // 已经一致的目标不派发、不请求审批，也不产生工作证据或清除既有失败。
+      // 先保存未执行的结算，避免中断后把无变化当作一次待确认的写入。
+      if (verdict.decision === "ALLOW" && resolvedEffect.effectType === "NONE" && resolvedEffect.unchanged) {
+        const detail = "当前内容已经一致，无需执行，未发生写入。";
+        const check = { actionId, mode: "NONE" as const, status: "SKIPPED" as const, required: false, detail };
+        verifiedCallIds.add(call.toolCallId);
+        verifications.push({ ...check, id: "ver_" + actionId, at: deps.now() });
+        settle(call.toolCallId, JSON.stringify({ status: "UNCHANGED", sideEffectState: "NO_EFFECT", detail }),
+          false, undefined, undefined, false, "AUXILIARY", true);
+        await saveStep(i);
+        yield ev(deps, "VerificationCompleted", { actionId, status: check.status, required: false, detail });
         continue;
       }
 
@@ -469,9 +539,18 @@ export async function* executeBatch(
         });
 
         if (!decision.approved) {
+          // 审批决定、拒绝原因和回执均保留。只有专门拦下的重复执行，才能以后续独立交付消除文件缺口。
+          // 原动作本身需要验证、原先已要求逐笔审批、取消或策略拒绝时，沿用原来的未满足事实。
+          const blockedRepeat = repeat && failure?.category !== "CANCELLED";
+          if (blockedRepeat && declaration.role === "DELIVERABLE" && !def.verification.requiredForSuccess) {
+            requireFile(call, actionId, declaration.path);
+          }
+          const guidance = blockedRepeat
+            ? "此前相同操作已成功，本次未重复执行。请只读核实已有文件及来源，勿为补登记重跑或覆盖文件。"
+            : undefined;
           if (failure) {
             causeByCall.set(call.toolCallId, failure.category === "CANCELLED" ? "CANCELLED" : "NO_APPROVAL");
-            settleError(call.toolCallId, failure);
+            settleError(call.toolCallId, failure, guidance);
             haltIfDeclared(def);
             await saveStep(i);
             yield approvalEvent;
@@ -494,7 +573,7 @@ export async function* executeBatch(
                 `${decision.reason ? `（${decision.reason}）` : ""}，按拒绝处置。` +
                 `这不是「用户拒绝」—— 没有人做过这个决定。`,
           });
-          settleError(call.toolCallId, e);
+          settleError(call.toolCallId, e, guidance);
           // 【D-21】默认 CONTINUE_REMAINING —— 与 query.ts 的 runTools() 一致：
           // 遍历全部 tool block，不 break、不短路。
           // 人拒了「点这里」，依赖它的「接着输入」不该照常执行（ADR-0013）。
@@ -515,15 +594,19 @@ export async function* executeBatch(
             workspaceRoot: deps.workspaceRoot,
             onProgress: () => {},
             timezone: deps.timezone,
+            readScope: deps.readScope,
             executionPrivilege: deps.executionPrivilege,
           });
           preFingerprint = pre?.fingerprint;
           if (pre && deps.recordActionFact) {
+            const scope = resolvedEffect.scope;
+            // 同批前后项可能用了不同大小写。恢复只复查最后一次写入，审批仍使用原始作用域。
+            const target = scope.kind === "FILE" ? { ...scope, value: fileLogicalId(deps.workspaceRoot, scope.value) } : scope;
             await deps.recordActionFact({
               toolCallId: call.toolCallId,
               toolName: call.name,
               fingerprint: pre.fingerprint,
-              targetId: def.recoveryObservation.observeBeforeRetry ? digest(JSON.stringify(resolvedEffect.scope)) : undefined,
+              targetId: def.recoveryObservation.observeBeforeRetry ? digest(JSON.stringify(target)) : undefined,
               at: pre.at,
             });
           }
@@ -549,6 +632,7 @@ export async function* executeBatch(
       const pageLimit = Math.min(pageLimits.single,
         Math.max(0, Math.floor((pageLimits.batch - previousCostBound) / (calls.length - i))));
       const ctx: ToolExecutionContext = {
+        fileEvidence: (path) => fileEvidence(deps, { artifactChecks, completionSignals }, path),
         activeSkills,
         ...(Number.isFinite(pageLimit) ? { inlineResultLimitTokens: pageLimit } : {}),
         signal: stepSignal,
@@ -558,6 +642,7 @@ export async function* executeBatch(
         onProgress: () => {},
         redactText: (s) => redactText(deps, def, s),
         timezone: deps.timezone,
+        readScope: deps.readScope,
         executionPrivilege: deps.executionPrivilege,
       };
 
@@ -803,18 +888,11 @@ export async function* executeBatch(
       });
 
       // 写入已经发生。拒绝登记时仍要留下检查失败的事实，不能让模型误以为该重写。
-      let artifactNote = "";
-      if (outcome.completionSignal) {
-        completionSignals.push({
-          ...outcome.completionSignal,
-          actionId: String(actionId),
-          toolName: call.name,
-          at: deps.now(),
-        });
+      // 声明本身建立交付义务。工具提前返回（包括进程未启动）时仍保留缺口，操作成功信号可与缺口共存。
+      if (declaration?.role === "DELIVERABLE" && !outcome.artifact && outcome.completionSignal?.kind !== "MISSING_DELIVERY") {
+        requireFile(call, actionId, declaration.path);
       }
-      if (outcome.artifact) {
-        artifactNote = yield* registerArtifact(deps, call.toolCallId, outcome.artifact, artifactChecks);
-      }
+      const artifactNote = yield* settleDelivery(deps, { artifactChecks, completionSignals }, call, vr, outcome);
 
       if (outcome.ok) {
         const detail = red.value + artifactNote + resourceNote;
@@ -871,7 +949,7 @@ export async function* executeBatch(
       if (!actionIdByCall.has(c.toolCallId)) actionIdByCall.set(c.toolCallId, asId<ActionId>(deps.ids.next("act")));
     }
     // 【定】result 补齐了，事实也必须补齐 —— 两者是同一条不变量的两面。
-    recordUnmetRequired(calls, deps, ledger, verifiedCallIds, actionIdByCall, verifications, causeByCall);
+    recordUnmetRequired(calls, deps, ledger, verifiedCallIds, actionIdByCall, verifications, causeByCall, deliveryObligations);
   }
 
   /**
@@ -973,12 +1051,79 @@ export async function* executeBatch(
   };
 }
 
+type DeliveryEvidence = Pick<BatchOutcome, "artifactChecks" | "completionSignals">;
+type DeliveryDeps = Pick<BatchDeps, "artifacts" | "artifactChecks" | "workspaceRoot" | "runId" | "now" | "priorEvidence">;
+
+/** 大小写折叠仅筛选候选，合并身份一定要文件系统确认。普通的其他文件不需要逐条访问磁盘。 */
+function matchesFile(root: string, key: string, candidate: string) {
+  return key === candidate || (key.normalize("NFD").toLowerCase() === candidate.normalize("NFD").toLowerCase() &&
+    fileLogicalId(root, candidate) === key);
+}
+
+/** 最新一条配对事实决定版本。不能用全库最新行，那里还可能有别的 Run 或登记后未结算的孤立行。 */
+function fileEvidence(deps: DeliveryDeps, batch: DeliveryEvidence, path: string) {
+  const key = fileLogicalId(deps.workspaceRoot, path);
+  const prior = deps.priorEvidence;
+  const same = (c: ArtifactCheckFact) => matchesFile(deps.workspaceRoot, key, c.logicalId);
+  const local = batch.artifactChecks.findLastIndex(same);
+  const index = local >= 0 ? local + (prior?.artifactChecks.length ?? 0)
+    : prior?.artifactChecks.findLastIndex(same) ?? -1;
+  const check = local >= 0 ? batch.artifactChecks[local] : prior?.artifactChecks[index];
+  const newer = (s: CompletionSignalFact) => !!s.contentHash && (s.priorChecks ?? 0) > index &&
+    matchesFile(deps.workspaceRoot, key, s.detail);
+  const write = batch.completionSignals.findLast(newer) ?? prior?.completionSignals.findLast(newer);
+  const hash = check?.ok ? check.contentHash : undefined;
+  return {
+    logicalId: check?.logicalId ?? key, path: key, contentHash: write?.contentHash ?? hash,
+    deliveryHash: check?.role === "DELIVERABLE" ? hash : undefined,
+  };
+}
+
+/** 正常执行与恢复观察走同一条登记路径。显式产物即使超时也保留，自动继承则必须有完整核验证据。 */
+export async function* settleDelivery(
+  deps: DeliveryDeps, batch: DeliveryEvidence, call: Pick<ToolCallRequest, "toolCallId" | "name">,
+  verification: VerificationResult, effect: Pick<ToolExecutionOutcome, "completionSignal" | "fileRevision" | "artifact">,
+): AsyncGenerator<RunEvent, string> {
+  const verified = verification.mode === "REOBSERVE" && verification.status === "PASSED";
+  const priorChecks = (deps.priorEvidence?.artifactChecks.length ?? 0) + batch.artifactChecks.length;
+  const signal = (s: NonNullable<ToolExecutionOutcome["completionSignal"]>) => {
+    const { contentHash, ...rest } = s;
+    const file = s.kind === "UNDECLARED_FILE_WRITE" || s.kind === "VERIFIED_FILE_EDIT" || s.kind === "MISSING_DELIVERY";
+    batch.completionSignals.push({
+      ...rest, actionId: verification.actionId, toolName: call.name, at: deps.now(),
+      ...(file && { priorChecks, detail: fileLogicalId(deps.workspaceRoot, s.detail) }),
+      ...(verified && contentHash && { contentHash }),
+    });
+  };
+  if (effect.completionSignal) signal(effect.completionSignal);
+  let artifact = effect.artifact;
+  const revision = effect.fileRevision;
+  if (revision && verified) {
+    const { path, kind, content, beforeHash } = revision;
+    const { deliveryHash, contentHash: latestHash } = fileEvidence(deps, batch, path);
+    // 未声明覆盖写会更新最新字节证据，但不能把旧的交付声明自动转给它。退回老版本同样属于漂移。
+    if (deliveryHash && latestHash !== beforeHash) {
+      return "\n[未续签] 编辑前文件与本次最近核验的版本不同。请核实外部变更，禁止为登记覆盖文件。";
+    }
+    const role = revision.role ?? (deliveryHash === beforeHash ? "DELIVERABLE" : undefined);
+    if (role) {
+      artifact = { logicalId: path, path, kind, content, role, reportRegistration: true };
+    } else {
+      const contentHash = createHash("sha256").update(content).digest("hex");
+      if (beforeHash !== contentHash) signal({ kind: "VERIFIED_FILE_EDIT", detail: path, contentHash });
+    }
+  }
+  if (!artifact) return "";
+  return yield* registerArtifact(deps, call.toolCallId, artifact, batch);
+}
+
 /** 写入权限与交付归属分别判定。登记失败时保留真实写入结果，同时给结算留下缺口。 */
-export async function* registerArtifact(
-  deps: Pick<BatchDeps, "artifacts" | "artifactChecks" | "workspaceRoot" | "runId" | "now">, callId: string, produced: ProducedArtifact, checks: ArtifactCheckFact[],
+async function* registerArtifact(
+  deps: DeliveryDeps, callId: string, produced: ProducedArtifact, batch: DeliveryEvidence,
 ): AsyncGenerator<RunEvent, string> {
   if (!deps.artifacts) return "";
   const { workspaceRoot, artifacts } = deps;
+  const checks = batch.artifactChecks;
   const { role, kind, content, sourceResourceRef, replacedBytes } = produced;
   const outside = [produced.path, isAbsolute(produced.logicalId) ? produced.logicalId : undefined]
     .find((path) => path !== undefined && !isPathInsideWorkspace(workspaceRoot, path));
@@ -992,8 +1137,10 @@ export async function* registerArtifact(
   }
 
   // 相对和绝对写法共享版本链。非文件产物保留工具定义的键。
-  const path = produced.path === undefined ? undefined : relative(workspaceRoot, resolve(workspaceRoot, produced.path));
-  const logicalId = path ?? produced.logicalId;
+  // 文件只改了大小写时仍沿用首次确认的版本链，但路径记录本次实际拼写。
+  const file = produced.path === undefined ? undefined : fileEvidence(deps, batch, produced.path);
+  const path = file?.path;
+  const logicalId = file?.logicalId ?? produced.logicalId;
   try {
     const record = await artifacts.register({ runId: deps.runId, logicalId, role, kind, path, content, sourceResourceRef });
     const { artifactId, version } = record;
@@ -1006,8 +1153,23 @@ export async function* registerArtifact(
     if (deps.artifactChecks) {
       const { ok, checksRun, detail } = await deps.artifactChecks.check(record, content);
       await artifacts.markVerified(artifactId, ok, detail);
-      checks.push({ artifactId, logicalId, role, ok, checksRun, detail, at: deps.now() });
+      // 声明缺口时目标可能还未创建。仅在文件确实存在时认定同一拼写，避免在大小写敏感卷上串账。
+      const aliases = new Set<string>();
+      if (ok && path && role === "DELIVERABLE") {
+        for (const signals of [deps.priorEvidence?.completionSignals, batch.completionSignals]) {
+          for (const s of signals ?? []) {
+            if (s.kind === "MISSING_DELIVERY" && s.detail !== logicalId && matchesFile(workspaceRoot, path, s.detail)) {
+              aliases.add(s.detail);
+            }
+          }
+        }
+      }
+      checks.push({ artifactId, logicalId, role, ok, checksRun, detail, at: deps.now(),
+        ...(aliases.size && { deliveryAliases: [...aliases] }),
+        ...(ok && path && { contentHash: record.contentHash }) });
       yield ev(deps, "ArtifactVerified", { artifactId, role, ok, checksRun, detail });
+      if (produced.reportRegistration) return "\n[登记] " + role + " v" + version +
+        (ok ? " 核验通过，收尾仍将复查。" : " 完整性检查未通过，请先核实文件内容。");
     }
   } catch {
     checks.push({
@@ -1081,13 +1243,16 @@ function recordUnmetRequired(
    * 会静默失效，且没有任何东西会告诉你。
    */
   causeByCall: Map<string, UnmetCause>,
+  deliveryObligations: ReadonlyMap<string, "ACTION" | "FILE">,
 ): void {
   for (const c of calls) {
     if (verifiedCallIds.has(c.toolCallId)) continue;
     const def = deps.registry.get(c.name)?.definition;
     // 工具不存在时无从知道它必不必需 —— 模型调了一个不存在的工具，
     // 那是 result 里的 TOOL_NOT_FOUND 要告诉它的事，不是完成判定的事。
-    if (!def?.verification.requiredForSuccess) continue;
+    // 可选声明也构成这一次调用的核验义务。被拒绝时处理器没有机会产生缺失交付信号。
+    const obligation = deliveryObligations.get(c.toolCallId);
+    if (!def || obligation === "FILE" || (!def.verification.requiredForSuccess && obligation !== "ACTION")) continue;
 
     const settled = ledger.get(c.toolCallId);
     const settledText = settled?.type === "tool_result" ? settled.content : "无结算记录";

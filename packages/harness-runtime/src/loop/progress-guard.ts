@@ -12,12 +12,17 @@ export const NO_PROGRESS_THRESHOLD = 3;
 const MAX_CYCLE = 3;
 const GOAL_MAX_CYCLE = 12;
 const MAX_IDLE_BATCHES = 12;
+const MAX_CONTROL_BATCHES = 6;
 const GOAL_STAMP = digest(JSON.stringify(["GOAL"]));
+const PLAN_STAMP = digest(JSON.stringify(["PLAN"]));
+const OUTSIDE_READ_NOTICE = 6;
 
 /** 随工具结果整批提交。只保存有界的摘要，不保留原始参数、正文或图像。 */
 export interface ProgressCheckpoint {
   recent: string[];
   idleBatches?: number;
+  outsideReadBatches?: number;
+  readFailures?: number;
   pending?: ProgressSignal;
 }
 
@@ -50,33 +55,53 @@ export class ProgressGuard {
   }
 
   /** 已取得验收反馈的申请不再算连续空调。真正的工具重复及无工作计数仍跨自动续跑保留。 */
-  afterGoalReview(userAction: boolean): ProgressCheckpoint {
-    if (userAction) this.state = { recent: [] };
+  afterGoalReview(userAction: boolean, openPlan = false): ProgressCheckpoint {
+    if (userAction) this.state = { recent: [], readFailures: this.state.readFailures };
     else if (this.state.recent.at(-1) === GOAL_STAMP) {
-      this.state = { ...this.state, recent: this.state.recent.slice(0, -1) };
+      // 只允许应反馈修订紧邻申请的一次计划，历史工作循环和累计空转次数照旧。
+      const remove = openPlan && this.state.recent.at(-2) === PLAN_STAMP ? 2 : 1;
+      this.state = { ...this.state, recent: this.state.recent.slice(0, -remove) };
     }
     return this.state;
+  }
+
+  get remindOutsideReads() {
+    return this.state.outsideReadBatches === OUTSIDE_READ_NOTICE;
   }
 
   settle(parts: BatchPart[], failures: number, blocked: boolean) {
     // 同一模型批可能分多次恢复。合并本批全部结果后才计一次失败和进展。
     const passed = parts.some((part) => part.requiredPassed);
     const failed = parts.some((part) => part.failed);
-    const consecutiveFailures = passed ? 0 : failures + Number(failed);
-    const checkpoint = blocked || parts.some((part) => part.aborted) ? undefined : this.observe(parts);
-    return { consecutiveFailures, checkpoint };
+    // 只读纠错只能冲销无副作用的路径/入参失败。高风险失败和模型失败沿用必需验证保护。
+    // 同批出现失败与成功时计一个失败，不允许添加一项成功动作来清除失败。
+    const previous = Math.min(failures, this.state.readFailures ?? 0);
+    const readFailure = failed && parts.every((part) => !part.failed || part.readFailure);
+    const interrupted = blocked || parts.some((part) => part.aborted);
+    const corrected = !failed && !interrupted && parts.every((part) => part.cleanRead);
+    const reset = passed && !failed && !interrupted;
+    const consecutiveFailures = reset ? 0 : failures + Number(failed) - (corrected ? previous : 0);
+    const readFailures = reset || corrected ? 0 : previous + Number(readFailure);
+    const outside = parts.every((part) => part.outsideReads)
+      ? Math.min(OUTSIDE_READ_NOTICE + 1, (this.state.outsideReadBatches ?? 0) + 1) : 0;
+    if (!interrupted) this.observe(parts);
+    this.state = { ...this.state, readFailures, outsideReadBatches: interrupted ? 0 : outside };
+    return { consecutiveFailures, checkpoint: this.state };
   }
 
   private observe(parts: BatchPart[]): ProgressCheckpoint {
     const all = parts.flatMap((part) => part.samples);
     const idle = this.state.idleBatches ?? 0;
     const result = this.observeCycle(parts, all);
-    if (!this.goal || parts.some((p) => p.workReceipt)) return result;
+    // 普通任务允许计划、笔记交替更新，连续同类走三次重复保护，任意混排也有独立上限。
+    const controlOnly = all.length > 0 && all.every((s) => s.plan);
+    if ((!this.goal && !controlOnly) || parts.some((p) => p.workReceipt)) return result;
     // 错误入参、只改计划或控制查询，即使每次换参数和排列，也有独立于预算的止损。
     // 实际在等待同一作业时不增加计数，零等待的忙轮询不享受此豁免。
     const idleBatches = idle + Number(!parts.some((p) => p.waited));
     this.state = { ...result, idleBatches };
-    if (idleBatches >= MAX_IDLE_BATCHES) {
+    if (idleBatches >= (this.goal ? MAX_IDLE_BATCHES : MAX_CONTROL_BATCHES) &&
+        (this.state.pending?.repeats ?? 0) < NO_PROGRESS_THRESHOLD) {
       this.state.pending = {
         toolName: all.map((s) => s.name).join("+") || "等待查询",
         inputDigest: digest(JSON.stringify(all.map((s) => s.input))),
@@ -89,14 +114,14 @@ export class ProgressGuard {
   private observeCycle(parts: BatchPart[], all: BatchPart["samples"]): ProgressCheckpoint {
     if (!all.length && parts.some((part) => part.waiting)) return this.state;
     const business = all.filter((s) => !s.plan && !("goal" in s)).map(({ batchIndex: _, ...sample }) => sample);
-    // 只读外部状态可能在等页面加载，沿用纯观察重置规则。只改计划则计作同一种动作。
+    // 只读外部状态可能在等页面加载，沿用纯观察重置规则。
     if (!all.length || (business.length > 0 && business.every((s) => s.external))) {
       this.state = { recent: [] };
       return this.state;
     }
     // 只换验收措辞不算新工作。计划和申请使用不同指纹，正常的「更新计划 → 提交申请」不会误报。
-    const control = all.some((s) => "goal" in s) ? "GOAL" : "PLAN";
-    const fingerprint = digest(JSON.stringify(business.length ? business : [control]));
+    const controls = [...new Set(all.map((s) => "goal" in s ? "GOAL" : "notes" in s ? "NOTES" : "PLAN"))].sort();
+    const fingerprint = digest(JSON.stringify(business.length ? business : controls));
     const limit = this.goal ? GOAL_MAX_CYCLE : MAX_CYCLE;
     const recent = [...this.state.recent, fingerprint].slice(-limit * NO_PROGRESS_THRESHOLD);
     this.state = { recent };
@@ -124,6 +149,15 @@ export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
   const waiting = new Set(outcome.attempts.filter((a) => a.status === "YIELDED" || a.stillWaiting).map((a) => a.actionId));
   const observed = outcome.batch.actions.filter((a) =>
     !waiting.has(a.id) || registry.get(a.toolName)?.definition.backgroundControl);
+  const files = new Set(observed.filter(({ toolName, resolvedEffect: effect }) =>
+    effect.effectType === "READ" && (effect.scope.kind === "FILE" || effect.scope.kind === "DIRECTORY") &&
+    registry.get(toolName)?.definition.idempotency.isReadOnly).map((a) => a.id));
+  const cleanRead = files.size > 0 && files.size === outcome.results.length &&
+    outcome.results.every((r) => r.type === "tool_result" && !r.isError && !r.goalEvidence);
+  const failed = outcome.attempts.filter((a) => a.status === "FAILED" &&
+    !(a.error?.retryability === "AFTER_REOBSERVATION" && a.sideEffectState === "NOT_STARTED"));
+  // 拒绝发生在派发前，没有 Attempt。按整批回执判定，不能用读写类型或审批是否有人应答推测。
+  const policyDenied = outcome.results.some((r) => r.type === "tool_result" && r.policyDenied);
   const samples = observed.map((action) => {
     const def = registry.get(action.toolName)!.definition;
     const result = outcome.results[action.batchIndex];
@@ -145,6 +179,7 @@ export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
       observation,
       external: read && def.stateOutsideTranscript,
       plan: def.contextCheckpoint === "PLAN" || def.contextCheckpoint === "NOTES",
+      ...(def.contextCheckpoint === "NOTES" && { notes: true }),
       ...(ok && def.contextCheckpoint === "GOAL" && { goal: true }),
     };
   });
@@ -158,9 +193,13 @@ export function summarizeBatch(outcome: BatchOutcome, registry: ToolRegistry) {
       (!r.goalEvidence || r.goalEvidence === "HISTORICAL") &&
       !r.stillWaiting && !r.skillActivation && !r.planCheckpoint && !r.goalCheckpoint),
     waited: outcome.attempts.some((a) => waiting.has(a.actionId) && (a.finishedAt ?? a.startedAt) - a.startedAt >= 1_000),
-    requiredPassed: outcome.verifications.some((v) => v.required && v.status === "PASSED"),
-    // 观察已过期且明确未投递时不算一次工具失败。
-    failed: outcome.rejectedInputs.length > 0 || outcome.attempts.some((a) =>
-      a.status === "FAILED" && !(a.error?.retryability === "AFTER_REOBSERVATION" && a.sideEffectState === "NOT_STARTED")),
+    // 必需的只读查询可以证明拿到回执。只有独立回读通过才能重置非文件类失败。
+    requiredPassed: outcome.verifications.some((v) => v.required && v.mode === "REOBSERVE" && v.status === "PASSED"),
+    failed: outcome.rejectedInputs.length > 0 || failed.length > 0 || policyDenied,
+    cleanRead,
+    outsideReads: cleanRead && observed.every((a) => a.resolvedEffect.riskFacts.includes("OUTSIDE_WORKSPACE")),
+    readFailure: !policyDenied && !outcome.rejectedInputs.length && failed.length > 0 && failed.every((a) =>
+      files.has(a.actionId) && a.sideEffectState === "NO_EFFECT" && a.error?.retryability === "AFTER_MODEL_CORRECTION" &&
+      (a.error.category === "NOT_FOUND" || a.error.category === "VALIDATION")),
   };
 }

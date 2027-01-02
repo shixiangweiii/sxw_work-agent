@@ -38,6 +38,7 @@ import {
   NullTraceSink,
   asId,
   assertResumeExecutionPrivilegeMatches,
+  assertReadScopeMatches,
   assertResumeWorkspaceMatches,
   budgetSnapshot,
   executionPrivilegeOf,
@@ -48,7 +49,7 @@ import {
   readRunFacts,
   stopPausedRun,
 } from "@workagent/harness-runtime";
-import type { ExecutionPrivilege } from "@workagent/harness-runtime";
+import type { ExecutionPrivilege, ReadScope } from "@workagent/harness-runtime";
 import { SqliteArtifactStore, SqliteRunStore, SqliteTranscriptStore, openDb } from "@workagent/store-sqlite";
 import { diskDeliveryCheck, type HandoffChannel, type QuestionChannel } from "@workagent/tools-common";
 import { connectMcpServers } from "@workagent/tools-mcp";
@@ -94,7 +95,7 @@ import {
   parseEndpointArg,
   type EndpointChoice,
 } from "./endpoints.js";
-import { assertKnownArgs, argValue, parseSkillsDir, RUN_VALUE_FLAGS } from "./entry-args.js";
+import { assertKnownArgs, argValue, parseReadScope, parseSkillsDir, RUN_VALUE_FLAGS, MEMORY_HELP, MEMORY_SWITCHES, parseMemoryOptions } from "./entry-args.js";
 import { FileTraceSink, traceRunFields } from "./trace/file-sink.js";
 import { finishRendering, renderEvent, renderGoal } from "./render.js";
 import { executionPlan, readExecutionPreferences, parseBudgetOptions } from "./execution-budgets.js";
@@ -130,6 +131,7 @@ interface Args {
    * 的分工那张表：合并这两层的第一个后果就是把边界拆掉。
    */
   sandbox: ExecutionPrivilege;
+  readScope: ReadScope;
   /** undefined = --no-trace；true = 按 runId 定名；string = 显式 --trace 路径。 */
   trace: true | string | undefined;
   dbPath: string;
@@ -157,6 +159,7 @@ interface Args {
    */
   mcpConfig: string;
   skillsDir?: string;
+  memory?: ReturnType<typeof parseMemoryOptions>;
   dwsConfig?: string;
   /**
    * `cloud-sandbox.json` 的路径（ADR-0016）。默认 `.workagent-state/cloud-sandbox.json`。
@@ -179,11 +182,12 @@ interface Args {
 const recoveryFlags = ["recovery-checkpoint", "recovery-decision", "recovery-note"];
 const cliFlags = {
   valueFlags: ["thinking-effort", ...START_BUDGET_FLAGS, ...RESUME_BUDGET_FLAGS, "task", "goal", "trace", "db", "resume", ...recoveryFlags],
-  switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers"],
+  switches: ["meeting", "no-trace", "list-runs", "computer-allow-browsers", ...MEMORY_SWITCHES],
   help: "  --goal <验收目标>                 同 --task '/goal <验收目标>'，沿用所选预算\n" +
     "  --approval confirm|default|auto   审批档位（默认 default）\n" +
     "  --thinking-effort off|low|high|max  新任务思考档位（支持时默认 high）\n" +
-    "  --skills-dir <目录>               任务开头用 /名称 或 /名称1 /名称2 点名已审阅的技能，也支持 $名称\n" +
+    "  --skills-dir <目录>               任务开头用 /名称 或 /名称1 /名称2 点名已审阅的技能，也支持 $名称\n" + MEMORY_HELP +
+    "  --read-scope host|workspace       本地文件工具读取范围（默认 host，不含 Shell、MCP）\n" +
     "  --sandbox  on|off                 执行特权（默认 on）",
 };
 
@@ -195,12 +199,12 @@ function assertModeArgs(argv: string[], mode: Mode): void {
   const allowed: Record<Mode, string[]> = {
     list: [...common, "list-runs"],
     start: [
-      ...common, "meeting", "thinking-effort",
+      ...common, "meeting", "thinking-effort", ...MEMORY_SWITCHES,
       "task", "goal", "trace", "no-trace", "computer-allow-browsers", ...RUN_VALUE_FLAGS,
       ...BUDGET_VALUE_FLAGS, ...START_BUDGET_FLAGS,
     ],
     resume: [
-      ...common, "meeting",
+      ...common, "meeting", ...MEMORY_SWITCHES,
       ...RESUME_BUDGET_FLAGS, "failure-guard", "resume", "trace", "no-trace", ...recoveryFlags,
       "computer-allow-browsers", ...RUN_VALUE_FLAGS,
     ],
@@ -243,6 +247,8 @@ function parseArgs(argv: string[]): Args {
     throw new Error("恢复时只有转长任务可以设置连续失败保护");
   }
   const meeting = argv.includes("--meeting");
+  const memory = parseMemoryOptions(argv);
+  if (meeting && memory) throw new Error("会后跟进使用受限工具，不能启用长期记忆。");
   if (meeting && ["--task", "--goal", "--computer", "--mcp-config", "--cloud-sandbox-config", "--skills-dir", "--computer-apps",
     "--computer-allow-browsers", "--sandbox"].some((flag) => argv.includes(flag))) {
     throw new Error("会后跟进使用固定任务和文件、计划、待办工具，不接受额外任务或执行环境选项。");
@@ -282,6 +288,7 @@ function parseArgs(argv: string[]): Args {
     // 决 3：默认放行（有限 auto-grant）。ADR-0012 起它是三档轴的中间一档。
     approval: parseApprovalMode(get("approval")),
     sandbox: parseSandboxArg(get("sandbox")),
+    readScope: parseReadScope(argv),
     /**
      * 【定】默认开着。
      *
@@ -299,6 +306,7 @@ function parseArgs(argv: string[]): Args {
     thinkingEffort: get("thinking-effort"),
     dwsConfig: get("dws-config"),
     skillsDir,
+    memory,
     mcpConfig: get("mcp-config") ?? defaultMcpConfigPath(),
     cloudSandboxConfig: get("cloud-sandbox-config") ?? defaultCloudSandboxConfigPath(),
     budgets: parseBudgetFlags(argv),
@@ -681,7 +689,7 @@ function recoveryCommand(argv: string[], runId: string): string | undefined {
     const value = argValue(argv, name);
     if (value !== undefined) parts.push("--" + name, value);
   }
-  for (const flag of ["--computer-allow-browsers", "--no-trace"]) {
+  for (const flag of ["--computer-allow-browsers", "--no-trace", ...MEMORY_SWITCHES.map((name) => "--" + name)]) {
     if (argv.includes(flag)) parts.push(flag);
   }
   parts.push("--resume", runId);
@@ -733,6 +741,7 @@ async function prepareResume(
     }
     assertResumeWorkspaceMatches(frozen.workspace, args.workspace);
     assertResumeExecutionPrivilegeMatches(executionPrivilegeOf(frozen.agentSpec), args.sandbox);
+    assertReadScopeMatches(frozen.agentSpec.readScope, args.readScope);
     const entries = await new SqliteTranscriptStore(db).readForInspection(runId);
     const facts = readRunFacts(entries);
     if (!facts) throw new Error("缺少初始运行事实，无法安全恢复。");
@@ -864,7 +873,7 @@ async function main(): Promise<void> {
    * 这里此前是一段三分支的字面量 —— 它是 `autoGrantVerdict` 的第二事实来源，
    * 档位改了它会悄悄漂移（S4-6 在 Web 侧记的是同一个形态）。
    */
-  console.log(`modes    : ${describeModes(args.approval, args.sandbox)}`);
+  console.log(`modes    : ${describeModes(args.approval, args.sandbox, args.readScope)}`);
   /**
    * 【定】UNRESTRICTED 必须响一声，AUTO ＋ UNRESTRICTED 要说出「没有任何闸门」。
    * 一次对用户可见的边界让渡而不打印，等于没通知（决 3 那次改默认档位
@@ -1002,6 +1011,7 @@ async function main(): Promise<void> {
           const transcript = new SqliteTranscriptStore(db);
           const gen = stopPausedRun({
             workspaceRoot: args.workspace, currentExecutionPrivilege: args.sandbox,
+            currentReadScope: args.readScope,
             ports: {
               runs: new SqliteRunStore(db), transcript, trace, clock: Date,
               artifacts: new SqliteArtifactStore(db), deliveryCheck: diskDeliveryCheck(args.workspace),
@@ -1065,6 +1075,7 @@ async function main(): Promise<void> {
     if (sigint.signal.aborted) return;
     const composed = compose({
       mcp, dws, skillsCatalog,
+      memory: args.memory,
       meeting: args.meeting,
       workspaceRoot: args.workspace,
       approvalDecider: interactiveApproval(
@@ -1082,6 +1093,7 @@ async function main(): Promise<void> {
       ...(cloudSandboxConfig ? { cloudSandbox: { config: cloudSandboxConfig } } : {}),
       // ADR-0012：第二条轴。冻结进 RunSpec 的就是这个值。
       executionPrivilege: args.sandbox,
+      readScope: args.readScope,
       trace,
       subagentExcludedPaths: typeof traceTarget === "string" ? [resolve(traceTarget)] : [],
       // 显式 --trace 只指定父文件。并发子任务仍各写自己的默认路径，--no-trace 同时关闭两者。

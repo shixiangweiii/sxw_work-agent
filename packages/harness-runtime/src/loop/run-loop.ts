@@ -215,6 +215,7 @@ export async function* runLoop(
       // 【定】读**冻结的那一份**（ADR-0012 二次评审 P2-5）。事件流是 trace 的
       // 唯一内容，少了它，拿到一份 JSONL 的人答不出「这个 Run 当时有没有沙箱」。
       executionPrivilege: executionPrivilegeOf(spec.agentSpec),
+      readScope: spec.agentSpec.readScope,
     });
     state = {
       ...state,
@@ -399,7 +400,7 @@ export async function* runLoop(
       };
       state = { ...state, messages: await appendAndPush(state.messages, {
         role: "user", origin: "RUNTIME", turn: state.turnCount, content: [{ type: "text", text }],
-      }, progress.afterGoalReview(resumed), snapshotFacts()) };
+      }, progress.afterGoalReview(resumed, goal.steps?.some((s) => s.status !== "completed")), snapshotFacts()) };
     }
     const pendingProgress = progress.checkpoint.pending;
     if (pendingProgress) {
@@ -543,6 +544,7 @@ export async function* runLoop(
       steps: goal?.steps, jobs, agents: agents.length, failed: state.consecutiveFailures,
       recovery: recoveryItems.length, checked: artifactChecks.length,
       deliveryGap: hasMissingDelivery(completionSignals, artifactChecks),
+      outsideReads: spec.agentSpec.readScope === "host" && progress.remindOutsideReads,
     }, pending.length > 0, reviewedGoal);
     yield await emit("TurnStarted", { turn: state.turnCount + 1 });
     if (interrupts.aborted) return yield* finish({ reason: "ABORTED_TOOLS" });
@@ -568,6 +570,7 @@ export async function* runLoop(
       toolSnapshots: spec.agentSpec.toolSnapshots,
       skillSnapshots: spec.agentSpec.skillSnapshots,
       explicitSkills: spec.input.explicitSkills,
+      memory: spec.input.memory,
       pendingJobIds: jobs.map((job) => job.id),
       pendingAgentIds: agents,
       decisionNotice: inputRetry ? undefined : decision.notice,
@@ -760,6 +763,7 @@ export async function* runLoop(
       fixedOverheadTokens: frame.fixedOverheadTokens,
       compacted: compiled.compactionApplied.length > 0,
       ...(frame.history ? { history: frame.history } : {}),
+      ...(frame.memoryDigests && { memoryDigests: frame.memoryDigests }),
       ...(frame.skills ? { skills: frame.skills } : {}),
       // 【定】不可信内容流入是**审计事实**，必须落在 Trace 上（见事件类型的注释）。
       // 这里只是把 compile 已经算好的摘要转述出去 —— 循环不做任何 trust 判定。

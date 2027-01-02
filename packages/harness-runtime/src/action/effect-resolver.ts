@@ -117,6 +117,7 @@ function riskFactsFor(
   const facts: string[] = [];
 
   if (rule.scopeKind === "FILE" || rule.scopeKind === "DIRECTORY") {
+    if (rule.readsTarget) facts.push("READS_TARGET");
     if (!isPathInsideWorkspace(workspaceRoot, scopeValue)) {
       facts.push("OUTSIDE_WORKSPACE");
     }

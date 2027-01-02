@@ -384,7 +384,7 @@ async function verifyFailedFollowUp() {
     workspaceRoot, endpoint: "bailian", modelCatalog: catalog, approvalMode: "DEFAULT",
     composeOverrides: {
       modelPortOverride,
-      tools: DEFAULT_TOOLS.filter((t) => ["now", "stat", "read_file", "read_resource"].includes(t.definition.name)),
+      tools: DEFAULT_TOOLS.filter((t) => ["now", "stat", "read_file", "read_resource", "declare_unmet"].includes(t.definition.name)),
     },
   });
   const path = "旧调用参数.txt";
@@ -443,6 +443,31 @@ async function verifyFailedFollowUp() {
     handoff === stopped.outcome?.summary && [note, ref, index].every((s) => handoff.includes(s)) &&
     ![path, secret, scratch].some((s) => handoff.includes(s)),
   "G3 上下文停止交接随失败终态保存，重启无 Trace 仍可查到阶段正文和证据引用");
+
+  // G4 删除 excerpt 中的 outcomeKind，状态仍是 FAILED，追问会丢失真实原因。
+  verdict(prior?.status === "FAILED" && prior.outcomeKind === "CONTEXT_EXHAUSTED" &&
+    firstRequest.includes("CONTEXT_EXHAUSTED"), "G4 失败状态和具体结算原因分别带入追问");
+  await service.close();
+  const partial = new ScriptedModelPort([
+    { toolCalls: ["第一项" + "甲".repeat(200), "第二项", "第三项", "第四项"].map((requirement, i) => ({
+      name: "declare_unmet", toolCallId: "gap" + i, input: { requirement, status: "NOT_DONE", why: "缺少附件" },
+    })) },
+    { toolCalls: [], text: "我已全部完成。" },
+    { toolCalls: [], text: "收到" },
+  ]);
+  service = await local(partial);
+  const attempt = (await submit("核对四项材料")).data;
+  const settled = await waitForRun(attempt.runId);
+  const current = await waitForRun((await submit("上轮都做完了吗？", attempt.conversationId)).data.runId);
+  const excerpt = current.history?.[0];
+  const request = JSON.stringify(partial.requestBodies.at(-1));
+  fact("运行状态 / 结算 / 缺口长度", [excerpt?.status, excerpt?.outcomeKind, excerpt?.incompleteItems?.map((s) => s.length)]);
+  // G5 把 gaps.slice(0, 3) 改为 gaps，第四条会进入追问。
+  verdict(settled.outcome?.incompleteItems.length === 4 && excerpt?.status === "COMPLETED" &&
+    excerpt.outcomeKind === "COMPLETED_WITH_LIMITS" && excerpt.reply === "我已全部完成。" &&
+    excerpt.truncated && excerpt.incompleteItems?.length === 3 && excerpt.incompleteItems[0]?.length === 160 &&
+    request.includes("COMPLETED_WITH_LIMITS") && request.includes("第三项") && !request.includes("第四项"),
+  "G5 正常收尾仍带入有界缺口，区分模型自述与结算，逐项和总条数均有截断标记");
 }
 
 await runVerify(async () => {

@@ -21,6 +21,7 @@
  */
 
 import { existsSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import type { ExecutionPrivilege } from "@workagent/harness-runtime";
 import {
   DENIED_BASENAMES,
@@ -105,6 +106,7 @@ function escapeRegex(s: string): string {
 }
 
 export interface SandboxProfileOptions {
+  protectedFiles?: readonly string[];
   /** 唯一允许写入的目录（已 resolve 的绝对路径）。 */
   workspaceRoot: string;
   /** 额外允许写入的临时目录 —— 很多工具（zip / tar / git）要写 tmp 才能工作。 */
@@ -148,6 +150,20 @@ export interface SandboxProfileOptions {
  */
 export function buildSandboxProfile(opts: SandboxProfileOptions): string {
   const lines: string[] = ["(version 1)", "(allow default)"];
+  // 宿主已按真实路径绑定记忆。两档都在通用 allow 之后拒绝覆盖、删除或替换专管文件。
+  const protect = () => {
+    const parents = new Set<string>();
+    for (const file of opts.protectedFiles ?? []) {
+      lines.push(`(deny file-write* (literal ${sbplString(file)}))`);
+      // 单独保护文件还允许把父目录整体移走。只禁止移走祖先目录，兄弟文件仍可正常读写。
+      for (let p = dirname(file); p !== dirname(p); p = dirname(p)) parents.add(p);
+    }
+    for (const dir of parents) {
+      lines.push(`(deny file-write-unlink (literal ${sbplString(dir)}))`);
+      // 缺失的父目录只能由宿主建立。仅约束目录节点本身，不禁止现有目录内的普通兄弟文件。
+      if (!existsSync(dir)) lines.push(`(deny file-write-create (literal ${sbplString(dir)}))`);
+    }
+  };
 
   /**
    * ── ADR-0012：UNRESTRICTED 只保留读黑名单那一段 ────────────────────────
@@ -158,6 +174,7 @@ export function buildSandboxProfile(opts: SandboxProfileOptions): string {
    * "判错就真的没有边界"的地方，它的可读性是安全属性的一部分。
    */
   if (opts.executionPrivilege === "UNRESTRICTED") {
+    protect();
     for (const rule of toSandboxDenyRules()) {
       lines.push(`(deny file-read* ${rule})`);
     }
@@ -187,6 +204,7 @@ export function buildSandboxProfile(opts: SandboxProfileOptions): string {
   lines.push('(allow file-write* (regex #"^/dev/(null|zero|stdout|stderr|tty|fd/)"))');
 
   // ── 读：凭证黑名单 ──
+  protect();
   for (const rule of toSandboxDenyRules()) {
     lines.push(`(deny file-read* ${rule})`);
   }

@@ -34,7 +34,7 @@
 
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { WorkspaceId } from "../types/ids.js";
 import { asId } from "../types/ids.js";
 import type { ExecutionPrivilege, WorkspaceExecutionSnapshot } from "../types/run.js";
@@ -64,6 +64,32 @@ export function safeRealpath(path: string): string | undefined {
 /** 身份展示可回退到绝对路径，权限判断必须使用严格的 safeRealpath。 */
 export function canonicalWorkspacePath(root: string): string {
   return safeRealpath(root) ?? resolve(root);
+}
+
+/** 交付身份采用磁盘确认的拼写。只有文件系统自己解析为同一路径时才合并大小写或 Unicode 别名。
+ * 链接必须保留请求路径，让复核仍能拒绝它。此函数不提供读写授权。 */
+export function fileLogicalId(root: string, path: string): string {
+  const target = resolve(root, path);
+  const requested = relative(root, target);
+  if (!requested || requested === ".." || requested.startsWith(".." + sep)) return requested;
+  const base = safeRealpath(root);
+  const actual = safeRealpath(target);
+  if (!base || !actual) return requested;
+  const disk = relative(base, actual);
+  if (disk === requested || !disk || disk === ".." || disk.startsWith(".." + sep)) return requested;
+  let probe = base;
+  try {
+    for (const part of requested.split(sep)) {
+      probe = join(probe, part);
+      const entry = lstatSync(probe, { throwIfNoEntry: false });
+      if (!entry) break;
+      if (entry.isSymbolicLink()) return requested;
+    }
+    // 路径可能在判定期间被换链，不能把上一次解析出的旧目标当作当前文件。
+    return safeRealpath(target) === actual ? disk : requested;
+  } catch {
+    return requested;
+  }
 }
 
 /** 风险事实和交付物归属统一按真实路径判定。执行器另行检查词法范围和特权档位。 */

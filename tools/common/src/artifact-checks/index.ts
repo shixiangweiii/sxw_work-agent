@@ -208,7 +208,9 @@ export interface CommonArtifactCheckerOptions {
 export class CommonArtifactChecker implements ArtifactCheckerPort {
   constructor(private readonly opts: CommonArtifactCheckerOptions) {}
 
-  async check(record: ArtifactRecord, content: ArtifactContent): Promise<ArtifactCheckOutcome> {
+  async check(
+    record: Pick<ArtifactRecord, "path" | "logicalId" | "kind" | "contentHash">, content: ArtifactContent,
+  ): Promise<ArtifactCheckOutcome> {
     const checksRun: string[] = [];
     const failures: string[] = [];
 

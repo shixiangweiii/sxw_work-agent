@@ -68,6 +68,14 @@ export function executionPrivilegeOf(agentSpec: AgentSpecSnapshot): ExecutionPri
   );
 }
 
+/** 只约束本地文件、目录的读取。进程、外部服务各有独立的权限边界。 */
+export type ReadScope = "host" | "workspace";
+
+export function assertReadScopeMatches(frozen: ReadScope, current: ReadScope): void {
+  if (frozen !== "host" && frozen !== "workspace") throw new Error("RunSpec 缺少有效的 readScope，不能执行。");
+  if (frozen !== current) throw new Error(`文件读取范围不同，请使用 --read-scope ${frozen} 恢复此 Run。`);
+}
+
 export interface ModelConfigurationSnapshot {
   endpointId: EndpointId;
   modelId: string;
@@ -77,6 +85,8 @@ export interface ModelConfigurationSnapshot {
 
 export interface AgentSpecSnapshot {
   skillSnapshots?: SkillSnapshot[];
+  /** 存储位置和读写授权的指纹，不含文件正文。恢复只校验绑定，内容取本 Run 冻结快照。 */
+  memoryBinding?: string;
   agentSpecId: AgentSpecId;
   version: string;
   model: ModelConfigurationSnapshot;
@@ -96,6 +106,7 @@ export interface AgentSpecSnapshot {
    * fail-fast；不能靠 TypeScript 断言把损坏的 JSON 当成合法快照。
    */
   executionPrivilege: ExecutionPrivilege;
+  readScope: ReadScope;
   toolSnapshots: ToolSnapshot[];
   contextPolicy: ContextBudgetPolicy;
   loopPolicy: LoopPolicySnapshot;
@@ -299,7 +310,12 @@ export interface ResumableRunFacts {
 
 /** 一条落了盘的完成信号：工具说了什么、是哪次调用说的。 */
 export interface CompletionSignalFact {
-  kind: "UNDECLARED_FILE_WRITE" | "MISSING_DELIVERY" | "HUMAN_STEP_NOT_DONE" | "HUMAN_STEP_DONE" | "MODEL_DECLARED_UNMET";
+  kind: "UNDECLARED_FILE_WRITE" | "VERIFIED_FILE_EDIT" | "MISSING_DELIVERY" | "COMPLETED_WITHOUT_ARTIFACT"
+    | "HUMAN_STEP_NOT_DONE" | "HUMAN_STEP_DONE" | "MODEL_DECLARED_UNMET";
+  /** 独立回读已通过的写入才留摘要，供同 Run 补登记。 */
+  contentHash?: string;
+  /** 本信号产生前累计检查数。同毫秒的前后两次调用也必须严格区分。 */
+  priorChecks?: number;
   detail: string;
   note?: string;
   actionId: string;
@@ -315,6 +331,10 @@ export interface CompletionSignalFact {
  */
 export interface ArtifactCheckFact {
   artifactId: string;
+  /** 文件生成后检查确认与此版本同路径的早先缺口，结算不再查询磁盘推测历史。 */
+  deliveryAliases?: string[];
+  /** 只保留已核验的文件版本摘要，跨批、恢复都按已配对的事实判断来源。 */
+  contentHash?: string;
   logicalId: string;
   role: "DELIVERABLE" | "INTERMEDIATE";
   ok: boolean;
@@ -352,6 +372,9 @@ export type RunOrigin =
 export interface RunHistoryEntry {
   runId: string;
   status: RunStatus;
+  /** 正常停止调用工具也可能被交付验收判为 FAILED，保留与运行状态独立的结算。 */
+  outcomeKind?: RunOutcome["kind"];
+  incompleteItems?: string[];
   user: string[];
   reply: string;
   /** 失败执行可带回有限的工具记录和恢复引用，不带工具入参、回执正文或授权。 */
@@ -360,7 +383,23 @@ export interface RunHistoryEntry {
   truncated: boolean;
 }
 
+export interface MemorySnapshot {
+  scope: "project" | "user";
+  label: string;
+  content: string;
+  contentHash: string;
+  bytes: number;
+}
+
+export type MemoryDigest = Pick<MemorySnapshot, "scope" | "contentHash" | "bytes">;
+
+export function memoryDigests(memory: readonly MemorySnapshot[]): MemoryDigest[] {
+  return memory.map(({ scope, contentHash, bytes }) => ({ scope, contentHash, bytes }));
+}
+
 export interface RunInput {
+  /** 仅由入口按显式启用的作用域提供，不能从对话摘录、子任务或模型参数取得授权。 */
+  memory?: MemorySnapshot[];
   /** 显式启用的目标以 task 为原文，沿用同一 Run 的权限和预算。 */
   goal?: true;
   /** 研究分支的来源。历史只能作为证据，新 Run 独立计量，不承接旧租约、工具或审批。 */
