@@ -1,5 +1,5 @@
 /**
- * `cloud_shell` 的受信任 Resolver（ADR-0016）。
+ * 【机制工具】`cloud_shell` 的受信任 Resolver。审批必须区分持久卷和隔离租约。
  *
  * 【定】它住在 `tools/` 而不是 Runtime 的 `action/` —— 与 `ShellEffectResolver`
  * 同一条理由，而边界 grep 第 16 条抓的正是这个文件不得搬进 packages / adapters。
@@ -7,18 +7,40 @@
 
 import { createHash } from "node:crypto";
 import type { JsonValue, ResolvedEffect, TrustedEffectResolver } from "@workagent/harness-runtime";
-import { parseLines, parseNetwork, parseOutputs, type NetworkSpec } from "./input.js";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, NAS_OPERATION, nasWorkdir } from "./definitions.js";
+import { parseInput } from "./input.js";
 
 /** scope.value 的前缀，审批与自动放行都按它识别本工具的 effect。 */
 const CLOUD_SCOPE_PREFIX = "cloud:";
 
 export class CloudShellEffectResolver implements TrustedEffectResolver {
-  resolve(normalizedInput: JsonValue, _workspaceRoot: string): ResolvedEffect {
-    const input = (normalizedInput ?? {}) as Record<string, JsonValue>;
-    const command = typeof input.command === "string" ? input.command : "";
-    const inputs = parseLines(input.inputs);
-    const outputs = parseOutputs(input.outputs);
-    const net: NetworkSpec = parseNetwork(input.network);
+  constructor(private readonly nas?: { userId: string; version: string }) {}
+
+  resolve(normalizedInput: JsonValue, workspaceRoot: string): ResolvedEffect {
+    const input = parseInput((normalizedInput ?? {}) as Record<string, unknown>, {
+      defaultTimeoutMs: DEFAULT_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS,
+    });
+    const { command, inputs, outputs, network: net } = input;
+
+    // 即使没有 inputs 和 outputs，命令仍能读写已挂载的整卷。临时租约的断网证明不适用。
+    if (this.nas) {
+      const value = `nas-agenticfs:${this.nas.userId}:${nasWorkdir(workspaceRoot)}`;
+      return {
+        effectType: "EXECUTE",
+        operation: NAS_OPERATION,
+        scope: { kind: "REMOTE_SANDBOX", value },
+        reversibility: "IRREVERSIBLE",
+        riskFacts: ["MUTATES_EXTERNAL_STATE", "DATA_LEAVES_HOST", "IRREVERSIBLE"],
+        dataMovement: {
+          destination: "阿里云 Agent Sandbox + NAS AgenticFS",
+          scope: `发送云命令，上传 ${inputs.length} 个工作区文件，取回 ${outputs.length} 个文件。命令可读写整卷，卷内更改持久保留。`,
+        },
+        digest: createHash("sha256")
+          .update(JSON.stringify([NAS_OPERATION, this.nas.version, value, command, inputs, outputs, net.label,
+            input.timeoutMs, input.artifactPath, input.artifactRole]))
+          .digest("hex").slice(0, 32),
+      };
+    }
 
     const riskFacts: string[] = ["MUTATES_EXTERNAL_STATE"];
     /**
@@ -129,6 +151,7 @@ export function isProvablyContained(
    * 判别力由「两道同摘」那条注入承担。
    */
   if (effect.effectType !== "EXECUTE") return false;
+  if (effect.operation !== "cloud_sandbox.exec") return false;
   if (effect.scope.kind !== "REMOTE_SANDBOX") return false;
   if (!effect.scope.value.startsWith(CLOUD_SCOPE_PREFIX)) return false;
   // 断网这一档在 resolver 里就是 `net=none`；认不出来的档位一律按「不是断网」处理

@@ -1,33 +1,8 @@
 /**
- * `@workagent/tools-cloud-sandbox` —— 云沙箱执行（ADR-0016）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 研究问题：**当副作用的范围可以被机械地证明为「只有声明过的那几个文件」，
- * EXECUTE 还需要逐次审批吗？**
- *
- * 一台断网 ＋ 没有输入 ＋ 用完即销毁的云 VM，对用户拥有的任何东西，
- * durable effect 与「往 workspace 写那几个文件」等价 —— 而后者按决 3
- * 可在 DEFAULT 模式下自动放行。上传另需明确配置为信任该池（ADR-0017/0018）。
- * per-call 让审批面是**完备的** —— 命令能看到什么，inputs 上全列着。
- *
- * ── 三层，各管一件事 ─────────────────────────────────────────────────
- *
- *   Runtime        —— 不认识「云沙箱」，只看见一个 EXECUTE 工具；
- *   本包（TS）     —— 工具定义、入参解析、**全部判定**（读黑名单、路径边界、
- *                     出网回显核对、产物登记）；
- *   沙箱池（HTTP） —— 只供原语（借、执行、传文件、还），并**另外**也核对一次回显。
- *
- * 边界 16 守着第二层不下沉：借用客户端不得进 `packages/` 与 `adapters/`。
- *
- * ── 代价，逐条写在 ADR-0016 里，一条都不许假装没有 ───────────────────────
- *
- *   ① 依赖集合在模板构建时就定死（模型要别的包只能重建模板或开网）；
- *   ② 大输入每次重传（池子上传上限 64MB）；
- *   ③ 没有成本轴 —— 这是 Atlas 第一个按秒计费的工具；
- *   ④ 池子的 commands 不流式，长命令期间模型拿不到任何输出；
- *   ⑤ inputs 非空 = 数据离开本机，**断网也照记**；
- *   ⑥ 「内网不可达」实测分不出是平台拦的还是没路由 —— 不依赖它，自己下发全禁。
- * ══════════════════════════════════════════════════════════════════════
+ * 【场景工具】办公、开发和聊天共用的云端命令。
+ * 默认 Agent Sandbox + NAS AgenticFS。实例随调用结束而销毁，用户卷保留。
+ * 只有显式选择的无卷临时租约适用 ADR-0017/0018 的断网自动审批。
+ * 每次装配只冻结一种工具定义，避免审批时声明临时执行、实际访问持久卷。
  */
 
 import type {
@@ -40,14 +15,14 @@ import type {
 import { describeCloudShellForApproval, type CloudShellApprovalView } from "./approval.js";
 import { PoolClient } from "./client.js";
 import type { CloudSandboxConfig } from "./config.js";
-import { CLOUD_SHELL_RESOLVER_ID, cloudShellDefinition, cloudShellSnapshot } from "./definitions.js";
+import { CLOUD_SHELL_RESOLVER_ID, cloudShellSnapshot, nasShellSnapshot } from "./definitions.js";
 import { CloudShellHandler } from "./handler.js";
 import { CloudShellEffectResolver } from "./resolver.js";
 import { CloudSandboxVerifier } from "./verifier.js";
 
 export * from "./config.js";
 export { PoolClient } from "./client.js";
-export { cloudShellDefinition } from "./definitions.js";
+export { cloudShellDefinition, isNasAction, nasWorkdir } from "./definitions.js";
 export { CloudShellHandler, egressRequest, verifyEgress } from "./handler.js";
 export { CloudShellEffectResolver, isProvablyContained } from "./resolver.js";
 export { CloudSandboxVerifier } from "./verifier.js";
@@ -86,29 +61,39 @@ export interface CreateCloudSandboxOptions {
 }
 
 export function createCloudSandbox(opts: CreateCloudSandboxOptions): CloudSandboxRuntime {
+  const { config } = opts;
+  const nas = config.storage === "agenticfs";
+  const snapshot = nas ? nasShellSnapshot(config.baseUrl, config.userId, config.apiKey) : cloudShellSnapshot;
   const client = new PoolClient({
-    baseUrl: opts.config.baseUrl,
-    ...(opts.config.apiKey ? { apiKey: opts.config.apiKey } : {}),
-    waitTimeoutMs: opts.config.waitTimeoutMs,
-    requestTimeoutMs: opts.config.requestTimeoutMs,
+    userId: nas ? config.userId : undefined,
+    baseUrl: config.baseUrl,
+    ...(config.apiKey ? { apiKey: config.apiKey } : {}),
+    waitTimeoutMs: config.waitTimeoutMs,
+    requestTimeoutMs: config.requestTimeoutMs,
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   });
-  const handler = new CloudShellHandler({ client });
+  const resolver = new CloudShellEffectResolver(nas ? { userId: config.userId, version: snapshot.version } : undefined);
+  const handler = new CloudShellHandler({ client, resolver });
   const resolvers = new Map<string, TrustedEffectResolver>([
-    [`${CLOUD_SHELL_RESOLVER_ID}@${cloudShellDefinition.version}`, new CloudShellEffectResolver()],
+    [`${CLOUD_SHELL_RESOLVER_ID}@${snapshot.version}`, resolver],
   ]);
 
-  /**
-   * 【定】这条提示放 `text`（常驻），不放 `detail`：它是**每个**用到云沙箱的
-   * Run 都会撞上的事实，不是一次性配置信息（「分界线是用户什么时候需要它」）。
-   *
-   * 两件事必须常驻说出口：钱，以及「断网是默认」。后者如果只写在工具
-   * description 里，人在审批那一刻看不到它 —— 而他要批的正是「这次要不要开网」。
-   */
-  const notices: CloudSandboxNotice[] = [
+  // 可访问的持久数据、网络和费用必须在常驻提示中说清楚。
+  const notices: CloudSandboxNotice[] = nas ? [
     {
       text:
-        `☁️ 云沙箱已接入（${opts.config.baseUrl}）：cloud_shell 每次调用借一台一次性 Linux 沙箱，` +
+        `☁️ 云沙箱已接入（${config.baseUrl}） · Agent Sandbox + NAS AgenticFS。` +
+        "cloud_shell 按次创建计费实例，用完请求销毁。命令可读写整卷，上传和卷内更改长期保留。" +
+        "仅放行 NAS 存储域名，DNS 可用。默认审批逐次确认。",
+      detail:
+        "· 以本地工作区路径区分 NAS 项目目录，目录之间不隔离。取消或执行失败也不会回滚写入。\n" +
+        "· 仅 inputs 会从本地上传，只有 outputs 会写回本地。同名文件可能被覆盖。\n" +
+        "· 不注入模型或 MCP 凭据。trustUploadsToPool 仅适用于无卷临时租约。",
+    },
+  ] : [
+    {
+      text:
+        `☁️ 云沙箱已接入（${config.baseUrl}）：cloud_shell 每次调用借一台一次性 Linux 沙箱，` +
         `跑完归还并核对销毁回执。**默认完全断网**，要联网必须在调用里显式声明域名。` +
         `⚠️ 它按秒计费，而 Atlas 没有成本预算轴 —— 长任务请另行留意用量。`,
       detail:
@@ -123,7 +108,7 @@ export function createCloudSandbox(opts: CreateCloudSandboxOptions): CloudSandbo
    * 【定】开了信任声明就**常驻**说出来（ADR-0018）。它让 workspace 里的文件
    * 在无人过问下上传到云上 —— 一次对用户可见的边界让渡而不打印，等于没通知。
    */
-  if (opts.config.trustUploadsToPool) {
+  if (!nas && config.trustUploadsToPool) {
     notices.push({
       text:
         `⚠️ 已声明信任这个池子（trustUploadsToPool）：断网的 cloud_shell 即使上传 workspace 文件` +
@@ -133,7 +118,7 @@ export function createCloudSandbox(opts: CreateCloudSandboxOptions): CloudSandbo
   }
 
   return {
-    snapshots: [cloudShellSnapshot],
+    snapshots: [snapshot],
     handler,
     verifier: new CloudSandboxVerifier(),
     resolvers,

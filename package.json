@@ -67,6 +67,7 @@
     "probe:reasoning-tokens": "tsx apps/cli/src/verify/reasoning-tokens.ts",
     "probe:binary-chain": "tsx apps/cli/src/verify/probe-binary-chain.ts",
     "probe:requirement-extraction": "tsx apps/cli/src/verify/requirement-extraction.ts",
+    "probe:cloud-nas": "tsx apps/cli/src/verify/probe-cloud-nas.ts",
     "probe:cloud-live": "tsx apps/cli/src/verify/probe-cloud-live.ts",
     "verify:langfuse": "tsx apps/cli/src/verify/langfuse.ts",
     "eval:meeting": "tsx eval/suite/meeting-main.ts",

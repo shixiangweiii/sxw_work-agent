@@ -63,6 +63,11 @@ const executionRules = [
   "  没声明的文件系统不会检查它，也不会把它算作这次任务的交付；草稿与临时文件不要声明；",
 ];
 
+export const NAS_SANDBOX_PROMPT =
+  "云端执行默认使用 cloud_shell（Agent Sandbox + NAS AgenticFS）。需要 Linux 计算或跨调用保留云端文件时优先用它，" +
+  "同一项目沿用 NAS 工作目录。进程不会跨调用保留，按顺序执行，先核实已有文件。不要在持久卷运行不受信任的脚本。" +
+  "本地项目仍用本地文件工具。只上传任务所需且获准的 inputs，不要擅自把本地目录同步到云端。挂载失败时报告原因，不擅自改用其他环境。";
+
 export const DEFAULT_SYSTEM_PROMPT = [
   ...executionRules,
   /**

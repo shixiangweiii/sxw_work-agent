@@ -1,5 +1,5 @@
 /**
- * `cloud_shell` 的审批展示（ADR-0016）。CLI 与 Web **共用这一份**。
+ * 【机制工具】`cloud_shell` 的审批展示。CLI 与 Web 共用云端权限和文件去向。
  *
  * ══════════════════════════════════════════════════════════════════════
  * 【定】不复用 `PROCESS` 那一支的展示。它是 `run_shell` 专属的，会打印
@@ -8,7 +8,7 @@
  * 的注释里记着：展示按 scope 泛化，内容却按工具特化）。
  *
  * 【定】人在这一刻最需要知道的四件事，一件都不能省：
- *   ① 哪些本地文件会**离开本机**（inputs）—— 这是唯一不可撤销的那部分；
+ *   ① 哪些本地文件会离开本机（inputs），云上还能改写哪些持久文件；
  *   ② 跑什么（命令原文）；
  *   ③ 哪些文件会落回 workspace（outputs），会覆盖什么；
  *   ④ 有没有网、能到哪儿。
@@ -18,7 +18,7 @@
 
 import type { PreparedAction } from "@workagent/harness-runtime";
 import { parseInput } from "./input.js";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, SANDBOX_WORKDIR } from "./definitions.js";
+import { DEFAULT_TIMEOUT_MS, isNasAction, MAX_TIMEOUT_MS, SANDBOX_WORKDIR } from "./definitions.js";
 
 export interface CloudShellApprovalView {
   /** 一行摘要，用于列表与标题。 */
@@ -45,34 +45,34 @@ export function describeCloudShellForApproval(action: PreparedAction): CloudShel
     maxTimeoutMs: MAX_TIMEOUT_MS,
   });
 
-  const network =
-    input.network.kind === "none"
+  const nas = isNasAction(action);
+  const network = nas
+    ? input.network.kind === "none"
+      ? "仅放行 NAS 存储域名，DNS 可用"
+      : "NAS 模式不支持请求的额外出网，执行前会拒绝"
+    : input.network.kind === "none"
       ? "完全断网（连 DNS 都不通）"
       : input.network.kind === "open"
         ? "⚠️ 整个公网 —— 无法排除任意数据外发"
         : `只放行：${input.network.allow.join("、")}`;
 
-  const boundaries = [
-    "一次性的云端 Linux 沙箱，命令结束后请求归还销毁；它看不到你的 workspace。",
-    `出网：${network}。`,
-    input.outputs.length > 0
-      ? `取回后会写进 workspace：${input.outputs.join("、")}（同名文件会被覆盖）。`
-      : "没有声明 outputs —— 这次执行不会有任何文件落回本机。",
-  ].filter((s): s is string => Boolean(s));
-
+  const boundaries = nas
+    ? [
+        `云端身份和工作目录：${action.resolvedEffect.scope.value}`,
+        "命令可读写整个 NAS AgenticFS 卷。项目目录不隔离其他文件。实例用完销毁，卷内写入长期保留，取消或失败也不会回滚。",
+      ]
+    : [`工作目录：${SANDBOX_WORKDIR}（临时云沙箱）。命令结束后请求归还销毁。`];
   if (input.inputs.length > 0) {
-    boundaries.splice(
-      1,
-      0,
-      `⚠️ 这些文件会**离开本机**上传到云沙箱：${input.inputs.join("、")}。` +
-        `即使命令断网，文件本身也已经到了云上。`,
-    );
+    boundaries.push(nas
+      ? "上传文件会离开本机，覆盖 NAS 上的同名文件并持久保留。"
+      : "上传文件会离开本机，即使命令断网也会传到云上。");
   }
+  if (input.outputs.length > 0) boundaries.push("取回文件将覆盖本地工作区中的同名文件。");
 
   return {
     summary:
       `在云沙箱里执行${input.description ? `：${input.description}` : ""}` +
-      `（${input.network.kind === "none" ? "断网" : input.network.kind === "open" ? "全网" : "白名单"}` +
+      `（${nas ? "NAS AgenticFS 持久卷" : input.network.kind === "none" ? "断网" : input.network.kind === "open" ? "全网" : "白名单"}` +
       `，上传 ${input.inputs.length} 个、取回 ${input.outputs.length} 个）`,
     command: input.command,
     ...(input.description ? { description: input.description } : {}),
@@ -88,7 +88,7 @@ export function describeCloudShellForApproval(action: PreparedAction): CloudShel
 /** CLI 用的纯文本渲染。Web 卡片读上面那个结构化对象。 */
 export function renderCloudShellApproval(v: CloudShellApprovalView): string {
   const lines = [
-    `  工作目录：${SANDBOX_WORKDIR}（云沙箱内）`,
+    ...v.boundaries.map((line) => "  " + line),
     `  命令：${v.command}`,
   ];
   if (v.uploads.length) lines.push(`  上传（离开本机）：${v.uploads.join("、")}`);

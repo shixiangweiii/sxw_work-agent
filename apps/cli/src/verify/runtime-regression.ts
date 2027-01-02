@@ -1,6 +1,7 @@
 /** 用内存 SQLite、脚本化模型及 SDK 进程内 SSE 重放评审反例，全程不连接真实服务。 */
 import { utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseCloudSandboxConfig } from "@workagent/tools-cloud-sandbox";
 import { RunHistory } from "../../../workagent-service/src/run-history.js";
 import { makeFakePool } from "./fixtures/fake-sandbox-pool.js";
 import {
@@ -611,7 +612,7 @@ async function crashWindows() {
     const c = fixture([{ toolCalls: [{ name: "cloud_shell", input, toolCallId: "cloud" }, list] }, done], {
       approvalDecider: async () => ({ approved: true }),
       cloudSandbox: {
-        config: { baseUrl: "http://pool.invalid", requestTimeoutMs: 1000, waitTimeoutMs: 1000, trustUploadsToPool: false },
+        config: { storage: "ephemeral", baseUrl: "http://pool.invalid", requestTimeoutMs: 1000, waitTimeoutMs: 1000, trustUploadsToPool: false },
         fetchImpl: pool.fetchImpl,
       },
     });
@@ -637,7 +638,7 @@ async function crashWindows() {
     const c = fixture([{ toolCalls: [{ name: "cloud_shell", input, toolCallId: "proof" }] }, done], {
       approvalDecider: async () => ({ approved: true }),
       cloudSandbox: {
-        config: { baseUrl: "http://pool.invalid", requestTimeoutMs: 1000, waitTimeoutMs: 1000, trustUploadsToPool: false },
+        config: { storage: "ephemeral", baseUrl: "http://pool.invalid", requestTimeoutMs: 1000, waitTimeoutMs: 1000, trustUploadsToPool: false },
         fetchImpl: pool.fetchImpl,
       },
     });
@@ -656,6 +657,34 @@ async function crashWindows() {
     "X04c 只认领有完整回执且内容相符的输出，不重放，不把离线新建或仅改时间当成交付");
   // X04d observe 忽略按调用增加的核验义务会得到 SUCCESS。
   verdict(results[4] === "missing,COMPLETED_WITH_LIMITS,0,0", "X04d 声明交付却没有写回时，恢复保留必需缺口");
+
+  const requests: string[] = [];
+  const nas = fixture([{ toolCalls: [
+    { name: "cloud_shell", input: { command: "touch persisted" }, toolCallId: "persist" }, list,
+  ] }, done], {
+    approvalDecider: async () => ({ approved: true }),
+    cloudSandbox: {
+      config: parseCloudSandboxConfig({ baseUrl: "http://pool.invalid", userId: "demo", apiKey: "fixture" }, "fixture"),
+      fetchImpl: async (_url, init) => {
+        const workspace_id = "00000000-0000-4000-8000-000000000001";
+        requests.push(init!.method!);
+        if (init?.method === "DELETE") return Response.json({ workspace_id, destroyed: true });
+        const body = JSON.parse(String(init?.body));
+        if (body.cmd) throw new Error("模拟命令已送达后断连");
+        return Response.json({
+          workspace_id, state: "WORKSPACE", storage_backend: "agenticfs", persistent_directory: "/mnt/agenticfs",
+          cwd: "/mnt/agenticfs/atlas/" + body.workspace, network: "storage-only", expires_at: Date.now() / 1000 + 420,
+        });
+      },
+    },
+  });
+  const spec = nas.makeRunSpec("持久化云命令中断");
+  const lost = await drive(nas.runtime.start(spec));
+  fact("NAS 断连 / 请求 / 尝试", [lost.terminal.reason, requests.join("/"), nas.trace.byType("AttemptStarted").length]);
+  // 注入 X04e：去掉 NAS 工具定义的 pauseOnUncertainEffect，下一项会继续运行。
+  verdict(spec.agentSpec.systemPrompt.includes("NAS AgenticFS") && lost.terminal.reason === "RECOVERY_REQUIRED" &&
+    requests.join() === "POST,POST,DELETE" && nas.trace.byType("AttemptStarted").length === 1,
+  "X04e 持久写回执丢失后回收实例，暂停整批，不重发命令");
 }
 
 async function recovery() {

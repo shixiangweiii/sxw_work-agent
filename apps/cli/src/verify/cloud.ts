@@ -39,6 +39,7 @@ import {
   renderCloudShellApproval,
   verifyEgress,
 } from "@workagent/tools-cloud-sandbox";
+import { verifyNas } from "./cloud-nas.js";
 import { autoGrantVerdict } from "../execution-policy.js";
 import { banner, fact, runVerify, section, tempWorkspace, verdict } from "./harness.js";
 import { makeFakePool, type FakePool, type FakePoolOptions } from "./fixtures/fake-sandbox-pool.js";
@@ -737,7 +738,7 @@ async function main(): Promise<void> {
   // ════════════════════════════════ J. 两个入口装的是同一份工具
   section("J. CLI 与 Web 是同一套装配 —— 配了池子，两个入口都得有 cloud_shell");
   const cfgFile = join(root, "cloud-sandbox.json");
-  writeFileSync(cfgFile, JSON.stringify({ baseUrl: "http://127.0.0.1:1" }));
+  writeFileSync(cfgFile, JSON.stringify({ baseUrl: "http://127.0.0.1:1", userId: "demo", apiKey: "fixture" }));
   const port = 18000 + Math.floor(Math.random() * 2000);
   const common = ["--workspace", join(root, "svc-ws"), "--port", String(port), "--mcp-config", join(root, "no-mcp.json")];
   const withCfg = await serviceBanner([...common, "--cloud-sandbox-config", cfgFile]);
@@ -750,7 +751,7 @@ async function main(): Promise<void> {
   fact("没配：工具数", toolsLine(withoutCfg) ?? "(没打出来)");
   fact("配了池子：横幅里有云沙箱提示", withCfg.includes("云沙箱已接入"));
   verdict(
-    withCfg.includes("云沙箱已接入") &&
+    withCfg.includes("Agent Sandbox + NAS AgenticFS") &&
       !withoutCfg.includes("云沙箱已接入") &&
       Number(toolsLine(withCfg)) === Number(toolsLine(withoutCfg)) + 1,
     "⚠️ 这一条是事后补上的缺口：第一版只在 CLI 加载了 cloud-sandbox.json，" +
@@ -788,12 +789,12 @@ async function main(): Promise<void> {
 
   const parseTrust = (v: unknown) => {
     try {
-      return String(parseCloudSandboxConfig({ baseUrl: "http://x", trustUploadsToPool: v }, "t").trustUploadsToPool);
+      return String(parseCloudSandboxConfig({ storage: "ephemeral", baseUrl: "http://x", trustUploadsToPool: v }, "t").trustUploadsToPool);
     } catch (e) {
       return `拒绝：${(e as Error).message.slice(0, 40)}`;
     }
   };
-  const tAbsent = String(parseCloudSandboxConfig({ baseUrl: "http://x" }, "t").trustUploadsToPool);
+  const tAbsent = String(parseCloudSandboxConfig({ storage: "ephemeral", baseUrl: "http://x" }, "t").trustUploadsToPool);
   const tTrue = parseTrust(true);
   const tStr = parseTrust("true");
   const tOne = parseTrust(1);
@@ -818,6 +819,7 @@ async function main(): Promise<void> {
     configRejected.includes("apikey"),
     "配置里不认识的键必须报错并点名。静默忽略的后果：那行配置看起来生效了、实际什么都没变（M-5 那条教训）",
   );
+  await verifyNas(root);
 }
 
 void runVerify(main, () => ws?.cleanup());

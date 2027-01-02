@@ -301,8 +301,8 @@ export const BOUNDARIES: Boundary[] = [
      * —— 与第 13 / 15 条一样，把盲区写下来，不扩成噪音模式。
      */
     id: "16",
-    desc: "★ADR-0016：云沙箱借用客户端不得进 Runtime / 适配器",
-    pattern: "PoolClient|cloud_shell|v1/leases|lease_id|CloudShellHandler|tools-cloud-sandbox",
+    desc: "★ADR-0016：云沙箱工作区及租约客户端不得进 Runtime / 适配器",
+    pattern: "PoolClient|cloud_shell|v1/leases|v1/agents/|agenticfs|lease_id|CloudShellHandler|tools-cloud-sandbox",
     paths: ["packages", "adapters"],
     allowed: [],
   },

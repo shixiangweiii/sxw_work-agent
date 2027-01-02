@@ -2214,9 +2214,8 @@ function approvalCard(p) {
    * 是哪一档都不在沙箱内，并进 `a.command` 那支就会给出一句方向相反的保证。
    */
   if (a.cloud !== undefined) {
-    // 云沙箱（ADR-0016）。【定】uploads 要显著画出来 —— 它是这次操作里
-    // 唯一不可撤销的部分（文件已经到了云上），而它在 scope.value 里只是个数字。
-    card.appendChild(el("div", { class: "kv", text: "即将在云沙箱里执行：" + a.cloud.summary }));
+    // 上传清单与可读写的持久卷范围均由审批卡展示。
+    card.appendChild(el("div", { class: "kv", text: a.cloud.summary }));
     card.appendChild(el("pre", { text: a.cloud.command }));
     if (a.cloud.uploads.length > 0) {
       card.appendChild(

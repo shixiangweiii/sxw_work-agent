@@ -1,5 +1,5 @@
 /**
- * 云沙箱池的配置（ADR-0016）。
+ * 【场景工具】办公、开发和聊天共用的云沙箱部署配置。
  *
  * ── 【定】放 `.workagent-state/`，跨 workspace ──────────────────────────
  *
@@ -9,16 +9,14 @@
  *   这里放那里是因为它是**部署配置** —— 池子地址与调用方 Key 属于这台机器
  *            怎么接那个服务，与「正在做哪个项目」无关。
  *
- * 配置内容无效时启动失败。连接推迟到首次借用，以免启动就占用沙箱。
+ * 配置内容无效时启动失败。连接推迟到首次执行，以免启动就占用沙箱。
  */
 
 import { readFileSync } from "node:fs";
 
-export interface CloudSandboxConfig {
+interface GatewayConfig {
   /** 池子的基地址，例如 http://127.0.0.1:8000 */
   baseUrl: string;
-  /** 调用方 API Key（池子开了鉴权时必填）。**是凭证**，不进任何展示面。 */
-  apiKey?: string;
   /** 借用等待上限（毫秒）。池子那边也有上限，取小。 */
   waitTimeoutMs: number;
   /** 普通 HTTP 请求超时（毫秒）。执行类请求另按命令超时放宽。 */
@@ -26,11 +24,17 @@ export interface CloudSandboxConfig {
   /**
    * 部署者显式声明「我信任我自己的池子」（ADR-0018）。默认 false。
    *
-   * 为 true 时，**断网**的 cloud_shell 即使带 inputs 也自动放行；开了网的照旧不放行。
+   * 仅对无卷临时租约生效。为 true 时，断网命令即使带 inputs 也可自动放行。
    * 事实表不变：DATA_LEAVES_HOST 与 dataMovement 照记 —— 放行了不等于没发生。
    */
   trustUploadsToPool: boolean;
 }
+
+// 短租约不能挂卷。缺少具名身份时不能悄悄换成临时文件系统。
+export type CloudSandboxConfig = GatewayConfig & (
+  | { storage: "agenticfs"; userId: string; apiKey: string }
+  | { storage: "ephemeral"; userId?: never; apiKey?: string }
+);
 
 export const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
@@ -56,8 +60,9 @@ export function loadCloudSandboxConfig(path: string): CloudSandboxConfig | undef
   let obj: unknown;
   try {
     obj = JSON.parse(raw);
-  } catch (e) {
-    throw new CloudSandboxConfigError(`云沙箱配置 ${path} 不是合法 JSON：${(e as Error).message}`);
+  } catch {
+    // JSON.parse 的错误可能带有配置片段，不能把调用方 Key 带到启动日志里。
+    throw new CloudSandboxConfigError(`云沙箱配置 ${path} 不是合法 JSON`);
   }
   return parseCloudSandboxConfig(obj, path);
 }
@@ -67,7 +72,7 @@ export function parseCloudSandboxConfig(obj: unknown, source: string): CloudSand
     throw new CloudSandboxConfigError(`云沙箱配置 ${source} 必须是一个对象`);
   }
   const o = obj as Record<string, unknown>;
-  const known = new Set(["baseUrl", "apiKey", "waitTimeoutMs", "requestTimeoutMs", "trustUploadsToPool"]);
+  const known = new Set(["baseUrl", "apiKey", "userId", "storage", "waitTimeoutMs", "requestTimeoutMs", "trustUploadsToPool"]);
   const unknownKeys = Object.keys(o).filter((k) => !known.has(k));
   if (unknownKeys.length > 0) {
     // 【定】未知键报错而不是忽略：拼错的键看起来生效了、实际什么都没变
@@ -77,19 +82,37 @@ export function parseCloudSandboxConfig(obj: unknown, source: string): CloudSand
   }
   const baseUrl = typeof o.baseUrl === "string" ? o.baseUrl.trim().replace(/\/+$/, "") : "";
   if (!baseUrl) throw new CloudSandboxConfigError(`云沙箱配置 ${source} 缺少 baseUrl`);
-  if (!/^https?:\/\//.test(baseUrl)) {
-    throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的 baseUrl 必须以 http:// 或 https:// 开头`);
+  const url = URL.parse(baseUrl);
+  if (!url || !/^https?:\/\//.test(baseUrl) || url.username || url.password || /[?#\x00-\x1f]/.test(baseUrl)) {
+    throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的 baseUrl 应为不含凭据、查询串和片段的 HTTP(S) 网关地址`);
   }
   if (o.apiKey !== undefined && typeof o.apiKey !== "string") {
     throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的 apiKey 必须是字符串`);
   }
-  return {
+  const gateway = {
     baseUrl,
-    ...(typeof o.apiKey === "string" && o.apiKey ? { apiKey: o.apiKey } : {}),
     waitTimeoutMs: positive(o.waitTimeoutMs, DEFAULT_WAIT_TIMEOUT_MS, "waitTimeoutMs", source),
     requestTimeoutMs: positive(o.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, "requestTimeoutMs", source),
     trustUploadsToPool: strictBool(o.trustUploadsToPool, "trustUploadsToPool", source),
   };
+  const apiKey = o.apiKey?.trim();
+  // fetch 遇到非法请求头可能在异常中回显整个 Bearer 值。先做本地校验，报错不带原文。
+  if (apiKey && /[^\x21-\x7e]/.test(apiKey)) {
+    throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的 apiKey 必须是无空白的可打印 ASCII 字符串`);
+  }
+  if (o.storage === "ephemeral") {
+    if (o.userId !== undefined) throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的临时租约不能指定 userId`);
+    return { ...gateway, storage: "ephemeral", apiKey };
+  }
+  if (o.storage !== undefined && o.storage !== "agenticfs") {
+    throw new CloudSandboxConfigError(`云沙箱配置 ${source} 的 storage 只支持 agenticfs 或 ephemeral`);
+  }
+  const userId = o.userId;
+  if (typeof userId !== "string" || userId !== userId.trim() || !userId || userId.length > 128 ||
+      userId === "." || userId === ".." || /[\\/\x00-\x1f\x7f]/.test(userId) || !apiKey) {
+    throw new CloudSandboxConfigError(`云沙箱配置 ${source} 默认使用 NAS AgenticFS，需要有效的 userId 和网关 apiKey`);
+  }
+  return { ...gateway, storage: "agenticfs", userId, apiKey };
 }
 
 /**

@@ -512,18 +512,18 @@ export function interactiveApproval(
      * MCP 那批（EXTERNAL_TOOL）踩过同一个坑。
      *
      * 【定】人在这一刻最需要知道的是**哪些本地文件会离开本机** ——
-     * 那是这次操作里唯一不可撤销的部分，而它在 `scope.value` 里只是一个数字。
+     * 持久模式还须提示整卷可见、写入不随实例销毁而回滚。
      * 与 Web 审批卡是同一份内容的两处（`describeCloudShellForApproval` 唯一给出），
      * 必须一起改。
      */
     if (e.scope.kind === "REMOTE_SANDBOX") {
       const view = describeCloudShellForApproval(a);
       if (view) {
-        console.log(`\n  \x1b[33m即将在云沙箱里执行\x1b[0m：${forTerminal(view.summary)}`);
+        console.log(`\n  \x1b[33m${forTerminal(view.summary)}\x1b[0m`);
         console.log(forTerminal(renderCloudShellApproval(view)));
         if (view.uploads.length > 0) {
           console.log(
-            `  \x1b[31m这些文件会离开本机\x1b[0m（即使命令断网，文件本身也已经到了云上）。`,
+            `  \x1b[31m这些文件会离开本机\x1b[0m，请核对上传清单。`,
           );
         }
       }

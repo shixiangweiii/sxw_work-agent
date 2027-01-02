@@ -1,14 +1,15 @@
-/** 【场景工具】在一次性云沙箱处理办公材料、执行代码或完成对话中的文件转换。 */
+/** 【场景工具】用 NAS 工作区或显式临时沙箱处理办公材料、执行代码和文件转换。 */
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, posix } from "node:path";
 import {
   makeError, type PreparedAction, type ProducedArtifact, type ToolExecutionContext,
   type ToolExecutionOutcome, type ToolHandlerPort,
 } from "@workagent/harness-runtime";
 import { checkReadAllowed, isInsideWorkspace, openSingleLinkFile, readStableBytes, resolveToolPath, safeRealpath } from "@workagent/tools-common";
-import { PoolClient, PoolError, type EgressEcho, type EgressRequest, type Lease } from "./client.js";
-import { DEFAULT_TIMEOUT_MS, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS, SANDBOX_WORKDIR } from "./definitions.js";
+import { PoolClient, PoolError, type CloudSession, type EgressEcho, type EgressRequest } from "./client.js";
+import { DEFAULT_TIMEOUT_MS, isNasAction, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS, nasWorkdir, SANDBOX_WORKDIR } from "./definitions.js";
+import type { CloudShellEffectResolver } from "./resolver.js";
 import { outputArtifact, parseInput, validArtifactRole, type CloudShellInput, type NetworkSpec } from "./input.js";
 
 const MiB = 1024 * 1024;
@@ -18,6 +19,11 @@ const cleanupNote = {
   DESTROYED: "租约已结束，实例已销毁。",
   RELEASED: "租约已结束，实例销毁待确认。",
   UNCONFIRMED: "未确认租约已归还，请检查池中实例。不要因此重跑命令。",
+};
+const nasCleanupNote = {
+  DESTROYED: "计算实例已销毁，NAS 卷内更改已保留。",
+  RELEASED: "已请求回收，实例销毁待确认。NAS 更改不会回滚。",
+  UNCONFIRMED: "未确认工作区实例已回收，请检查网关。NAS 更改不会回滚，不要因此重跑命令。",
 };
 
 function refused(code: string, safeMessage: string): ToolExecutionOutcome {
@@ -46,6 +52,13 @@ function failed(code: string, message: string, state: ToolExecutionOutcome["side
 function target(root: string, path: string): string | undefined {
   const absolute = resolveToolPath(root, path);
   return !isAbsolute(path) && isInsideWorkspace(root, absolute) ? absolute : undefined;
+}
+
+// 本地目录名和云端项目摘要不同。../同名目录 在本机可能仍落回原项目，拼到 NAS 上却会越界。
+function validNasFile(path: string): boolean {
+  const rel = posix.normalize(path);
+  return !posix.isAbsolute(rel) && rel !== "." && rel !== ".." && !rel.startsWith("../") &&
+    !rel.endsWith("/") && !/[\\\x00-\x1f]/.test(path);
 }
 
 type Upload = [string, Uint8Array];
@@ -120,7 +133,7 @@ async function saveOutput(ctx: ToolExecutionContext, rel: string, data: Uint8Arr
 }
 
 export class CloudShellHandler implements ToolHandlerPort {
-  constructor(private readonly opts: { client: PoolClient }) {}
+  constructor(private readonly opts: { client: PoolClient; resolver?: CloudShellEffectResolver }) {}
 
   handles(name: string): boolean {
     return name === "cloud_shell";
@@ -129,42 +142,59 @@ export class CloudShellHandler implements ToolHandlerPort {
   async execute(action: PreparedAction, ctx: ToolExecutionContext): Promise<ToolExecutionOutcome> {
     const input = parseInput((action.normalizedInput ?? {}) as Record<string, unknown>,
       { defaultTimeoutMs: DEFAULT_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS });
-    const { client } = this.opts;
+    const { client, resolver } = this.opts;
+    const nas = client.userId !== undefined;
+    if (nas !== isNasAction(action) || (nas &&
+        resolver?.resolve(action.normalizedInput, ctx.workspaceRoot).digest !== action.resolvedEffect.digest)) {
+      return refused("TOOL_CLOUD_SCOPE_CHANGED", "云沙箱身份、工作区或执行模式已变更，请重新确认。");
+    }
+    if (nas && input.network.kind !== "none") {
+      return refused("TOOL_CLOUD_NETWORK_DENIED", "NAS 工作区只放行存储域名，不能申请额外出网。");
+    }
+    if (nas && (!input.inputs.every(validNasFile) || !input.outputs.every(validNasFile))) {
+      return refused("TOOL_PATH_ESCAPE", "inputs 和 outputs 必须是 NAS 工作目录内的相对文件路径。");
+    }
+    const cwd = nas ? nasWorkdir(ctx.workspaceRoot) : SANDBOX_WORKDIR;
     const started = Date.now();
     const seconds = () => Math.round((Date.now() - started) / 1000);
-    let lease: Lease | undefined;
+    let session: CloudSession | undefined;
     let outcome: ToolExecutionOutcome;
     let cleanup: keyof typeof cleanupNote | undefined;
-    let sent = false;
+    // NAS 上传本身就是持久写，不能等到调用 commands 才把结果视为可能生效。
+    let sent: "upload" | "command" | undefined;
     const heartbeat = setInterval(() => ctx.onProgress("云沙箱仍在执行，已 " + seconds() + " 秒", "heartbeat"), 5_000);
     try {
       ctx.signal.throwIfAborted();
       const uploads = await prepare(input, ctx);
       if (!Array.isArray(uploads)) return uploads;
-      ctx.onProgress("借用云沙箱，已准备 " + uploads.length + " 个文件");
-      lease = await client.acquire(egressRequest(input.network), input.timeoutMs + 300_000, ctx.signal);
+      ctx.onProgress((nas ? "按需创建 NAS 工作区" : "借用云沙箱") + "，已准备 " + uploads.length + " 个文件");
+      session = await client.acquire(cwd, egressRequest(input.network), input.timeoutMs + 300_000, ctx.signal);
       const ready = () => {
         ctx.signal.throwIfAborted();
-        if (!lease?.active || !Number.isFinite(lease.expiresAt) || lease.expiresAt - Date.now() < input.timeoutMs) {
-          throw new PoolError("SANDBOX_ERROR", "沙箱租约无效或剩余期限不足以执行命令。");
+        if (!session?.active || !Number.isFinite(session.expiresAt) || session.expiresAt - Date.now() < input.timeoutMs) {
+          throw new PoolError("SANDBOX_ERROR", "沙箱状态、存储、网络或剩余执行时间未通过校验。");
         }
       };
       ready();
-      const mismatch = verifyEgress(input.network, lease.egressPlatform);
+      const mismatch = nas ? undefined : verifyEgress(input.network, session.egressPlatform);
       if (mismatch) {
         outcome = refused("TOOL_CLOUD_EGRESS_UNVERIFIED", "无法确认出网策略。" + mismatch);
       } else {
         for (const [path, bytes] of uploads) {
           ready();
-          await client.upload(lease.leaseId, SANDBOX_WORKDIR + "/" + path, bytes, ctx.signal);
+          if (nas) sent = "upload";
+          await client.upload(session.id, posix.join(cwd, path), bytes, ctx.signal);
         }
         ready();
-        sent = true;
-        outcome = await this.runCommand(lease.leaseId, input, ctx, started);
+        sent = "command";
+        outcome = await this.runCommand(session.id, cwd, input, ctx, started);
       }
     } catch (err) {
       const state = sent ? "UNKNOWN" : "NOT_STARTED";
-      if (ctx.signal.aborted) {
+      if (sent === "upload") {
+        outcome = failed(ctx.signal.aborted ? "TOOL_CANCELLED" : "TOOL_CLOUD_UPLOAD_UNCERTAIN",
+          "尚未投递命令，NAS 输入可能已写入，请先核对卷内文件。", state);
+      } else if (ctx.signal.aborted) {
         outcome = failed("TOOL_CANCELLED", sent ? "云命令已投递，取消后结果未知。" : "云命令投递前已取消。", state);
       } else if (err instanceof PoolError && err.kind === "NOT_ACQUIRED") {
         outcome = failed("TOOL_CLOUD_NO_SANDBOX", "未借到沙箱，可稍后重试。", state);
@@ -173,23 +203,27 @@ export class CloudShellHandler implements ToolHandlerPort {
       }
     } finally {
       clearInterval(heartbeat);
-      if (lease) cleanup = await client.release(lease.leaseId).catch(() => "UNCONFIRMED" as const);
+      if (session) cleanup = await client.release(session.id).catch(() => "UNCONFIRMED" as const);
     }
     if (cleanup) {
       const body = outcome.output ? JSON.parse(outcome.output) : {};
-      outcome.output = JSON.stringify({ ...body, cleanup, note: [body.note, cleanupNote[cleanup]].filter(Boolean).join(" ") });
-      if (cleanup !== "DESTROYED") ctx.onProgress(cleanupNote[cleanup]);
+      const message = (nas ? nasCleanupNote : cleanupNote)[cleanup];
+      outcome.output = JSON.stringify({
+        ...body, ...(nas && session?.active ? { storage: "agenticfs", cwd } : {}),
+        cleanup, note: [body.note, message].filter(Boolean).join(" "),
+      });
+      if (cleanup !== "DESTROYED") ctx.onProgress(message);
     }
     return outcome;
   }
 
-  private async runCommand(id: string, input: CloudShellInput, ctx: ToolExecutionContext, started: number) {
+  private async runCommand(id: string, cwd: string, input: CloudShellInput, ctx: ToolExecutionContext, started: number) {
     const { client } = this.opts;
-    const exec = await client.command(id, input.command, SANDBOX_WORKDIR, input.timeoutMs, ctx.signal);
+    const exec = await client.command(id, input.command, cwd, input.timeoutMs, ctx.signal);
     const timedOut = exec.error?.startsWith("TimeoutError") ?? false;
     const outputs: string[] = [];
     const outputHashes: string[] = [];
-    const saveReceipt = input.network.kind === "none" ? ctx.recordReceipt : undefined;
+    const saveReceipt = client.userId === undefined && input.network.kind === "none" ? ctx.recordReceipt : undefined;
     const missing: string[] = [];
     let artifact: ProducedArtifact | undefined;
     const succeeded = !timedOut && exec.exitCode === 0 && !exec.error;
@@ -200,7 +234,7 @@ export class CloudShellHandler implements ToolHandlerPort {
         continue;
       }
       try {
-        const bytes = await client.download(id, SANDBOX_WORKDIR + "/" + rel, MAX_DOWNLOAD_BYTES, ctx.signal);
+        const bytes = await client.download(id, cwd + "/" + rel, MAX_DOWNLOAD_BYTES, ctx.signal);
         await saveOutput(ctx, rel, bytes, input.artifactPath);
         outputs.push(rel);
         if (saveReceipt && succeeded) {
@@ -216,6 +250,7 @@ export class CloudShellHandler implements ToolHandlerPort {
       await saveReceipt({ outputHashes });
     }
     const note = [
+      client.userId !== undefined && outputs.length > 0 && "已取回 NAS 当前文件，可能包含本次命令之前的内容。",
       timedOut && "命令超时，仅保留已收到的输出。",
       !succeeded && input.artifactPath && "命令未成功，未写回声明的交付物。",
       exec.truncated && `输出被截断，stdout 实际 ${exec.stdoutBytes} 字节、stderr 实际 ${exec.stderrBytes} 字节。`,

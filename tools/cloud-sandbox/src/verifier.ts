@@ -12,7 +12,7 @@ import type {
   VerificationResult,
 } from "@workagent/harness-runtime";
 import { isInsideWorkspace, openSingleLinkFile, readStableBytes, resolveToolPath } from "@workagent/tools-common";
-import { DEFAULT_TIMEOUT_MS, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS } from "./definitions.js";
+import { DEFAULT_TIMEOUT_MS, isNasAction, MAX_DOWNLOAD_BYTES, MAX_TIMEOUT_MS } from "./definitions.js";
 import { outputArtifact, parseInput, validArtifactRole } from "./input.js";
 
 /** 一个 outputs 文件的执行前指纹。与 run_shell 同口径：问的是「命令碰没碰它」。 */
@@ -61,7 +61,8 @@ export class CloudSandboxVerifier implements VerificationPort {
     action: PreparedAction,
     ctx: ToolExecutionContext,
   ): Promise<ObservationResult | undefined> {
-    if (!this.handles(action.toolName)) return undefined;
+    // 本地摘要无法证明 NAS 上其他文件是否被改写。中断后必须人工核实，不能推断为未执行。
+    if (!this.handles(action.toolName) || isNasAction(action)) return undefined;
     const input = parseInput((action.normalizedInput ?? {}) as Record<string, unknown>, {
       defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
       maxTimeoutMs: MAX_TIMEOUT_MS,
@@ -100,7 +101,7 @@ export class CloudSandboxVerifier implements VerificationPort {
     ctx: ToolExecutionContext,
     pre: unknown,
   ): Promise<ObservedEffect | undefined> {
-    if (!this.handles(action.toolName)) return undefined;
+    if (!this.handles(action.toolName) || isNasAction(action)) return undefined;
     if (!Array.isArray(pre) || pre.length === 0) return undefined;
     const input = parseInput((action.normalizedInput ?? {}) as Record<string, unknown>, {
       defaultTimeoutMs: DEFAULT_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS,

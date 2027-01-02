@@ -2,7 +2,7 @@
 import { DEFAULT_STATE_DIR, REPO_ROOT, workspaceStorage } from "./paths.js";
 import { skillPrefix } from "../../skill-commands.js";
 import {
-  DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, goalSystemPrompt, SKILL_PROMPT, PROCESS_PROMPT,
+  DEFAULT_SYSTEM_PROMPT, DELEGATION_PROMPT, COMPUTER_USE_PROMPT, goalSystemPrompt, SKILL_PROMPT, PROCESS_PROMPT, NAS_SANDBOX_PROMPT,
 } from "./system-prompts.js";
 import { SubagentCoordinator, type ChildTrace } from "./subagents.js";
 import { SimpleRedaction } from "./redaction.js";
@@ -174,7 +174,7 @@ export interface ComposeOptions {
   fetchTransport?: FetchTransport;
   mcp?: McpRuntime;
   dws?: ReturnType<typeof createDws>;
-  /** 入口只读配置，首次借用时才连接。没有配置时不注册 cloud_shell。 */
+  /** 入口只读配置，首次执行时才连接。没有配置时不注册 cloud_shell。 */
   cloudSandbox?: { config: CloudSandboxConfig; fetchImpl?: typeof fetch };
   computer?: {
     config: ComputerUseConfig;
@@ -382,6 +382,7 @@ export function compose(opts: ComposeOptions): Composed {
       `多步长任务可用 ${checkpoints[0]!.definition.name} 保存计划。约束或下一步有变化时再更新。计划不能代替用户批准或结果核验。`,
     opts.systemPrompt === undefined && tools.some((t) => t.definition.backgroundControl &&
       tools.some((other) => other.definition.name === t.definition.backgroundControl)) && PROCESS_PROMPT,
+    opts.cloudSandbox?.config.storage === "agenticfs" && NAS_SANDBOX_PROMPT,
     computer && COMPUTER_USE_PROMPT,
     skillSnapshots.length > 0 && SKILL_PROMPT,
     opts.dws?.prompt,

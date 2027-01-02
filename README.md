@@ -6,7 +6,7 @@
 
 **2026-12-26 · 可以给一次执行设置目标。** 在工作台输入 `/goal 目标和验收条件`，或用 CLI 的 `--goal`。收尾未通过时，Agent 会在同一执行里继续工作。[使用说明](#设置目标) · [调研与设计](sxw_aicoding/架构设计/Atlas目标与收尾检查.md)
 
-**2026-12-23 · 父子任务可从 SQLite 接续，人工核实按检查点处理。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可用 `agenttool` 异步派生上下文隔离的子 Agent，或用独立的 `checkpoint` 命令回看决策、创建实验分支。可选工具包括 MCP、桌面、一次性云沙箱及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
+**2026-12-23 · 父子任务可从 SQLite 接续，人工核实按检查点处理。** 多模型 CLI、Atlas 工作台和白盒检查器共用消息级恢复、预算、审批、交付验证和进展检查。可用 `agenttool` 异步派生上下文隔离的子 Agent，或用独立的 `checkpoint` 命令回看决策、创建实验分支。可选工具包括 MCP、桌面、Agent Sandbox 云工作区及本机钉钉。Case 02 用会后行动项验证更正、查重、拒批和未知写入，见下方使用说明。
 
 历史实测覆盖百炼、DeepSeek、跨进程恢复、Web 多轮任务、浏览器、真实桌面键盘操作和云沙箱。范围和限制见[10 月集成报告](sxw_aicoding/验收报告/2026-10-16-Atlas集成fcsandbox全量验收报告.md)。下文列出的日常回归使用本地替身。
 
@@ -164,15 +164,26 @@ MCP 的 `timeout.request` 在 `tools/call` 阶段是空闲时限，默认 120 �
 进程。相应代价是 MCP 的 cwd 固定在 Service 启动时的 workspace；切换 workspace 后，MCP
 写出的相对路径文件仍落在原目录。CLI 会在单次命令结束时关闭 MCP。文本进入结果通道，支持的图片、音频、内嵌资源会生成资源引用。链接只保留元数据，不主动下载。
 
-### 一次性云沙箱
+### Agent Sandbox 与 NAS AgenticFS
 
-在 `.workagent-state/cloud-sandbox.json` 配置 `baseUrl` 和按需使用的 `apiKey`，或用 `--cloud-sandbox-config <path>` 指定。启动只校验配置，首次执行 `cloud_shell` 时借用。云上只能看到明确上传的文件。使用受信任的池时才考虑 `trustUploadsToPool`。
+日常 CLI 和 Web 共用 `.workagent-state/cloud-sandbox.json`，可用 `--cloud-sandbox-config <path>` 指定其他文件。**已接入网关时，云端执行默认使用 Agent Sandbox 极速版和 NAS AgenticFS。** 无配置时不加载 `cloud_shell`，会后跟进预设也不加载。Atlas 启动不创建实例。本地文件工具和 `run_shell` 的执行位置不变。
 
-默认断网。执行前核对平台网络回显、剩余租期和硬截止时间，取消后停止新的投递和写回，归还使用独立超时。输入只接受单链接普通文件，单文件上限 48 MiB，单批 96 MiB。每个输出最多接收 256 MiB。指定 `artifact_path` 时必须把它列在 `outputs`，未取回会记录必需项失败。如果中断后只能确认部分文件已经写回，恢复时会暂停并等待人工核实。
+1. 在配套的 `sxw_fc-sandbox` 仓库运行 `startup_scripts/start_agent_console.sh`。网关须包含 `/v1/agents/{user_id}/workspaces` 接口，并配置支持挂卷的 Gen2 代码解释器模板。操作台不需要点「启动沙箱」，代码池预热数可以保持 0。
+2. 从 [配置示例](cloud-sandbox.example.json) 复制到上述本机配置位置，权限设为 `0600`。使用网关 `POOL_API_KEYS` 对应的普通调用方 Key 和其已授权的 `userId`。不要填管理员、云账号、E2B 或模型密钥。不要将真实配置加入版本库。省略 `storage` 等同于 `"agenticfs"`。
+3. 在 Atlas 运行 `npm run probe:cloud-nas`，只读核对接口、当前存储和占用情况。然后用 `npm run ui` 或 `npm run dev -- --task "请在云工作区运行 pwd"`。两端都应显示 Agent Sandbox + NAS AgenticFS。配置变化后重启入口。
 
-`cloud_shell` 1.2.0 的 `artifact_role` 可选 `DELIVERABLE` 或 `INTERMEDIATE`，省略时默认前者，填写错误会在借用前拒绝。输出路径统一规范化并去重。命令非零退出或超时时仍可带回诊断文件，但不会覆盖声明的交付文件。实际指向同一位置或只有大小写差异的诊断路径也会被跳过。`outputs` 和 `missing` 分别记录已写回和未取回的路径。断网命令全部写回后，按输出顺序保存本次调用的文件摘要。恢复时逐个核对摘要并对声明的交付文件做结构检查。只有本地文件变化、缺少写回回执或内容不符时，不能自动认领为交付物。
+恢复旧 Run 时会核对冻结的工具集合和版本。启用云工具、切换模式、换网关、换用户或轮换调用方 Key 都可能使原 Run 拒绝恢复。可通过 `--cloud-sandbox-config` 指向原配置，为原本没有云工具的 Run 指向不存在的文件。
 
-`cleanup` 分开报告实例确认销毁（DESTROYED）、租约已结束但销毁待确认（RELEASED）、归还未确认（UNCONFIRMED）。命令投递后结果不明或清理失败时，先核对池中状态，避免重放非幂等命令。跨仓离线样本由 FC 项目的 `scripts/lease_contract_sample.py` 生成，验证时将其标准输出与 [七组响应样本](apps/cli/src/verify/fixtures/lease-contract.json) 逐字节比较。真实联调的 `npm run probe:cloud-live` 会消耗云资源，不在常规验收中。
+`cloud_shell` 每次按需创建一台独占实例，挂载已授权的 NAS 并核对网络、挂载及实际读写。命令在 `/mnt/agenticfs/atlas/<项目摘要>` 执行，摘要为本地项目根路径 SHA-256 的前 32 个十六进制字符。项目移动后会使用新目录。同路径重新打开可接续卷内文件，进程和临时目录不保留。工作区与同一身份的常驻 Agent 互斥，休眠实例仍占卷。存储未绑定、已选 OSS、卷被占用、挂载或网络校验失败时停止，不自动换卷或停止已有实例。
+
+- **默认审批逐次确认。** 命令能读写该身份整卷中普通用户有权操作的文件。项目子目录只用于整理文件。上传会覆盖 NAS 同名文件，取消、超时、销毁都不会撤销已完成的写入。仅在可信代码上使用持久模式。网关只放行 NAS 存储域名，DNS 可用，不注入模型或 MCP 凭据。额外联网请求在创建前拒绝。
+- 本机文件只通过 `inputs` 上传，只接受单链接普通文件，单文件最多 48 MiB、单批 96 MiB。每行一个相对路径。只将 `outputs` 列出的文件写回本地，单个最多 256 MiB。已有云文件也能取回，下载成功只能证明其当前内容。要核对本次新生成的文件，请使用新路径或核对内容。
+- `artifact_path` 必须列在 `outputs`，`artifact_role` 可选 `DELIVERABLE`（默认）或 `INTERMEDIATE`。非零退出或超时可以取回诊断文件，不覆盖已声明的本地交付文件。用 `exitCode`、`outputs`、`missing` 和 `cleanup` 分别核对执行、写回、缺失与清理。
+- 清理单独请求销毁实例，返回 `DESTROYED`、`RELEASED`（销毁待确认）或 `UNCONFIRMED`。未取得创建回执时由网关对账、到期回收。上传或命令结果不明会暂停并要求核实，不能用本地摘要推断卷内副作用或重放命令。
+
+需要无卷隔离或显式联网时，配置 `"storage": "ephemeral"` 并移除 `userId`，另将网关代码池补货目标设为正数。该模式只走 `/v1/leases`，默认断网，支持域名白名单和显式公网。仅在此模式下 `trustUploadsToPool` 对断网上传有效，断网命令完整写回时才可用本地文件摘要做恢复核验。两个模式都使用 Agent Sandbox。
+
+`npm run verify:cloud` 是离线回归。临时租约的[七组响应样本](apps/cli/src/verify/fixtures/lease-contract.json)由网关 `scripts/lease_contract_sample.py` 生成。**以下联调会产生费用**。在空闲的测试卷运行 `npm run probe:cloud-nas -- --live`，会顺序创建两台实例，验证上传、取回、销毁重建、无重传回读并清理随机测试文件。若中途中断，按日志中的测试目录和网关实例记录核对。显式临时租约另用 `npm run probe:cloud-live`。
 
 ### 本机钉钉待办（DWS CLI）
 
@@ -271,7 +282,7 @@ npm run verify:langfuse -- --live
 
 | `--approval` | 含义 |
 |---|---|
-| `default`（默认） | 工作区内可逆写入、断网且不上传文件的云命令可自动批准。显式信任池时可自动批准断网上传。开网云命令、本机命令及不可逆写入要确认 |
+| `default`（默认） | 工作区内可逆写入、断网且不上传文件的临时云命令可自动批准。显式信任池时可自动批准临时断网上传。NAS 命令、开网云命令、本机命令及不可逆写入要确认 |
 | `confirm` | 每一个**需要审批的**操作都问（不做有限自动放行）。注意读操作与 `fetch_url` 在任何档位下都不问 —— 那是决 3 的设计，换来的是三条护栏 |
 | `auto` | 一般操作自动批准；需要逐次人工确认的操作（如创建钉钉待办）仍询问，Policy 和沙箱边界仍生效 |
 
@@ -561,7 +572,7 @@ npm run verify:all                 # 运行全部已注册脚本，每条打印�
 | `verify:workspace` | 工作台浏览器内的创建、审批、交付、追问、恢复、白盒定位或窄屏交互失效 |
 | `verify:mcp` | ★ADR-0011：MCP 跑进 Runtime、默认档不保守、开放 schema 被裁剪、分页/失败分流/生命周期/resume 漂移处理失效 |
 | `verify:computer` | ★ADR-0013：图像没进 `tool_result` 或无 vision 也发图、图像 token 算错、活图窗口逐张移出、坐标换算错、执行前复核 / 白名单 / 安全输入失守、失败后同批照常执行、审计落了图像字节、resume 不说「核对不了」；同批截图顶替了复核依据、审批批的应用与执行的应用不是同一个、取消之后照样投递、拖拽终点不比画面、审批只给半截文字、vision 改了照样 resume、助手重连吞掉响应；全程假驱动，不截真屏、不动鼠标 |
-| `verify:cloud` | 云沙箱的配置、出网约束、审批、执行或恢复观察失效（本地假池） |
+| `verify:cloud` | 云端 NAS 工作区与临时租约的配置、出网、审批、执行和恢复（本地替身） |
 | `verify:model-audit` | 实际请求、SDK 解码 Provider 事件或独立错误没有落盘，或审计故障改变了 Run |
 | `verify:dws` | 本地假 DWS 的账号/命令契约、读写审批、回执或崩溃恢复失效 |
 | `verify:resource` | Resource 字节不保真、批量外置失效、二进制泄漏进模型轨道，或原样物化失去来源 |
@@ -633,7 +644,7 @@ tools/mcp/                   通用本地 stdio MCP 客户端；配置、生命�
 tools/computer/              ★ADR-0013。本机 computer use：工具定义、坐标换算与**全部判定**（TS）
   helper/                    Atlas GUI Helper（Swift，只供原语：截图、窗口表、区域比对、投递事件）
 tools/dws/                   本机钉钉待办、契约探测与回执核验
-tools/cloud-sandbox/         一次性云沙箱租约和出网校验
+tools/cloud-sandbox/         按需 NAS 工作区、临时租约和出网校验
 cases/meeting-actions/       Case 02 任务说明、文件范围与审批前置检查
 cases/micro-cases/           append_log 与 slow_write —— **测量工具**，不是能力
 apps/cli/src/compose.ts      装配、恢复检查与 RunSpec 创建
@@ -697,7 +708,7 @@ npm run verify:tools      # A 段机械跑完整表，别手工 grep（表在 ap
 | 13 | ★阶段 4：界面高度不得用“视口减写死常数”计算；MCP notice 让顶栏换行后该假设会失效 |
 | 14 | Resource / Context 生产模块不得含合成归档 Eval 的站点、目录或固定数量语义 |
 | 15 | ★ADR-0013：**屏幕与输入（驱动、助手、坐标换算）不得进 Runtime / 适配器**；Runtime 只认识「模型可见的图像资源」 |
-| 16 | 云沙箱客户端、租约和工具协议只在工具侧实现 |
+| 16 | 云沙箱客户端、NAS 工作区和租约协议只在工具侧实现 |
 
 前两条是研究问题「端点差异能否被完全挡在主循环之外」的机械判据。
 判据要区分**注释、类型定义与真实依赖** —— 这些文件里到处在引用规则本身，

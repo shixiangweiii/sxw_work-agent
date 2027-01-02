@@ -1,27 +1,25 @@
-/**
- * `cloud_shell` 的工具声明（ADR-0016）。
- *
- * ── 【定】它与 `run_shell` 的 description 是**成对**的 ──────────────────
- *
- * ADR-0008 的教训：`request_handoff` 与 `ask_user` 只改一边，模型就会在两者
- * 之间随机选。这里的分水岭**不是**「本机还是云上」—— 那对模型没有操作意义 ——
- * 而是 **两者看不到同一个文件系统**：
- *
- *   run_shell    直接看 workspace，不用声明就能读写里面的任何东西；
- *   cloud_shell  只看得到你在 inputs 里声明过的东西，只带得回 outputs 里声明过的。
- *
- * 这句话两边都要写死。改任一边都要回头看另一边。
- */
-
-import type { JsonSchemaProperty, ToolDefinition, ToolSnapshot } from "@workagent/harness-runtime";
+/** 【场景工具】办公材料、开发和对话中的 Linux 命令。按部署冻结持久卷或临时租约的可见范围。 */
+import { createHash } from "node:crypto";
+import type { JsonSchemaProperty, PreparedAction, ToolDefinition, ToolSnapshot } from "@workagent/harness-runtime";
 import { asId } from "@workagent/harness-runtime";
 
 export const CLOUD_SHELL_RESOLVER_ID = "cloud_shell_effect";
+export const NAS_OPERATION = "cloud_sandbox.agenticfs";
+
+export function isNasAction(action: PreparedAction): boolean {
+  return action.resolvedEffect.operation === NAS_OPERATION;
+}
+
+/** 按项目分目录可避免同名文件无意覆盖。命令仍能读写整卷，目录不是隔离边界。 */
+export function nasWorkdir(workspaceRoot: string): string {
+  const project = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 32);
+  return "/mnt/agenticfs/atlas/" + project;
+}
 
 // 命令失败分类、归还回执和声明输出的核验语义参与恢复契约。
 const IMPL_VERSION = "1.2.0";
 
-/** 命令在沙箱里的工作目录；inputs / outputs 的相对路径都相对它。 */
+/** 临时租约的工作目录。持久模式由 nasWorkdir 按工作区计算。 */
 export const SANDBOX_WORKDIR = "/home/user/workspace";
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -147,3 +145,41 @@ export const cloudShellSnapshot: ToolSnapshot = {
   version: IMPL_VERSION,
   definition: cloudShellDefinition,
 };
+
+/** 同名用户在不同调用方下可绑定不同卷。快照只保留绑定摘要，换 Key 后恢复需重新核对。 */
+export function nasShellSnapshot(baseUrl: string, userId: string, apiKey: string): ToolSnapshot {
+  const identity = createHash("sha256").update(JSON.stringify([baseUrl, userId, apiKey])).digest("hex").slice(0, 16);
+  const version = "2.0.0-nas-" + identity;
+  const definition: ToolDefinition = {
+    ...cloudShellDefinition,
+    version,
+    description:
+      "在阿里云 Agent Sandbox 中运行一条 Linux 命令，工作目录为 NAS AgenticFS 上本项目的 /mnt/agenticfs/atlas/<项目摘要>，用 pwd 查看。" +
+      "实例每次用完销毁，进程不保留。命令可读写整个挂载卷，项目子目录仅用于组织文件。不要在这里运行不受信任的代码。" +
+      "上传的 inputs 和卷内写入跨调用保留，取消或失败也不会回滚。执行前检查同名文件，勿将旧文件当作本次产物。" +
+      "本地工作区用 run_shell 直接操作。cloud_shell 看不到本地工作区，只上传 inputs，只取回 outputs。" +
+      "出网策略只放行 NAS 存储域名，DNS 可用。根据 exitCode、outputs、missing 和 cleanup 核实执行、取回及实例清理结果。结果不明时先核实，避免重复写入。",
+    inputSchema: {
+      ...cloudShellDefinition.inputSchema,
+      properties: {
+        ...properties,
+        inputs: {
+          type: "string",
+          description: "本地工作区内已有的单链接普通文件，每行一个相对路径。上传会覆盖 NAS 工作目录下的同名文件并长期保留。已有的云文件无需重复上传。",
+        },
+        outputs: {
+          type: "string",
+          description: "从 NAS 工作目录取回到本地工作区的文件，每行一个相对路径。本地同名文件将被覆盖。未列出的卷内文件仍会保留。",
+        },
+        network: {
+          type: "string",
+          description: '仅支持 "none"（默认）。出网策略只放行 NAS 存储域名，DNS 可用。不能申请公网或其他域名。',
+        },
+      },
+    },
+    effectResolution: { kind: "RESOLVER", resolverRef: { id: CLOUD_SHELL_RESOLVER_ID, version } },
+    stateOutsideTranscript: true,
+    pauseOnUncertainEffect: true,
+  };
+  return { toolId: definition.id, version, definition };
+}

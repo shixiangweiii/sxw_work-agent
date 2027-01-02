@@ -1,0 +1,6 @@
+{
+  "baseUrl": "http://127.0.0.1:8000",
+  "apiKey": "REPLACE_WITH_GATEWAY_CALLER_KEY",
+  "userId": "demo",
+  "storage": "agenticfs"
+}

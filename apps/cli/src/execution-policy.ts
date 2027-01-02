@@ -2,13 +2,13 @@
 import { resolve } from "node:path";
 import type { BudgetAxis, ExecutionPrivilege, PreparedAction } from "@workagent/harness-runtime";
 import { isInsideWorkspace } from "@workagent/tools-common";
-import { isProvablyContained } from "@workagent/tools-cloud-sandbox";
+import { isNasAction, isProvablyContained } from "@workagent/tools-cloud-sandbox";
 
 export type AutoGrantVerdict = { ok: true } | { ok: false; why: string };
 
 export type ApprovalMode = "CONFIRM" | "DEFAULT" | "AUTO";
 
-const DEFAULT_APPROVAL = "工作区内的可逆写、断网且无上传或已信任上传的云命令自动放行，其他需审批操作逐次确认";
+const DEFAULT_APPROVAL = "工作区内的可逆写、断网且无上传或已信任上传的临时云命令自动放行，NAS 持久卷及其他需审批操作逐次确认";
 
 export function parseApprovalMode(raw: string | undefined): ApprovalMode {
   if (raw === undefined) return "DEFAULT";
@@ -112,6 +112,9 @@ export function autoGrantVerdict(
   // 断网的云命令仍须由执行器独立核对平台回显及写回路径。
   if (e.effectType === "EXECUTE" && e.scope.kind === "REMOTE_SANDBOX") {
     if (isProvablyContained(e, { uploadsTrusted: opts.cloudUploadsTrusted === true })) return { ok: true };
+    if (isNasAction(a)) {
+      return { ok: false, why: "命令可读写整个 NAS AgenticFS 持久卷，实例销毁不会撤销写入。默认审批需逐次确认。" };
+    }
     return {
       ok: false,
       why: !e.riskFacts.includes("DATA_LEAVES_HOST")
